@@ -2,7 +2,7 @@
 
 **A native, non-emulated port of _Ratchet: Gladiator_ (PAL / Europe, SCES-53285 — known as _Ratchet: Deadlocked_ in North America) to Windows PC, with a PS Vita port planned on the same code.**
 
-Status: **work in progress, playable from the disc to in-game combat and cutscenes on PC.** No game files are included or distributed — you need your own copy of the game.
+Status: **work in progress, playable from the disc to in-game combat and cutscenes on PC, now at 60 FPS in the heaviest arena scenes.** No game files are included or distributed — you need your own copy of the game.
 
 [Русская версия ниже ↓](#русский)
 
@@ -12,27 +12,27 @@ Status: **work in progress, playable from the disc to in-game combat and cutscen
 
 ---
 
-## What already works (as of 16 November 2026)
+## What already works (as of 29 November 2026)
 
 | Area | State |
 |---|---|
 | **Boot from your own disc image** | ✅ The port starts from the user's ISO: logos → main menu → New Game → difficulty → level 1 (DreadZone Station). No PCSX2 savestate, no BIOS. |
 | **Game code** | ✅ The game's MIPS (EE) code is **statically recompiled to native code** (~17 000 functions); the remaining parts run through a runtime with an interpreter fallback. |
 | **Gameplay** | ✅ Level 1 plays: movement, camera, weapons, enemies, pickups, HUD, combat challenges, in-engine cutscenes. |
-| **Graphics** | ✅ Own **GPU renderer** (wgpu, Direct3D 12 / Vulkan) that executes the PS2 Graphics Synthesizer stream on the GPU: render targets, texture-from-target effects, CLUT/palette formats (incl. PSMT8H), destination alpha test, the exact GS blend/LOD/texture-function maths. Internal 3× resolution, **native 16:9** (the game's own widescreen mode, locked on). |
+| **Graphics** | ✅ Own **GPU renderer** (wgpu, Direct3D 12 / Vulkan) that executes the PS2 Graphics Synthesizer stream on the GPU: render targets, texture-from-target effects, CLUT/palette formats (incl. PSMT8H), destination alpha test, the exact GS blend/LOD/texture-function maths. Internal 2–3× resolution, **MSAA ×4–×8**, **anisotropic filtering**, **native 16:9** (the game's own widescreen mode, locked on). Effects that redraw a model through the frame now keep the full resolution and anti-aliasing (see below). |
 | **Input** | ✅ Keyboard + mouse (mouse camera), gamepad report emulated natively. |
 | **Pause menu, memory card** | ✅ Pause menu with its live background (GS → EE readback), memory card through a native libmc path. |
-| **Performance** | 🟡 50 fields/s (full PAL game speed) in most of level 1 on an RX 5700 XT; heavy combat scenes drop to ~30. Optimisation is ongoing. |
+| **Performance** | ✅ The game's own **60 Hz mode**; on an RX 5700 XT the heaviest arena scenes of a recorded session now run at **59–60 FPS** (they were at 20). Single frame-time spikes remain and are being removed. VU1 microprograms compiled ahead of time, faster GS capture, fewer GPU passes. |
 | **Testing tools** | ✅ Headless test runner: replays a recorded play session field-by-field **deterministically** (bit-identical instruction counts), renders any field on the GPU and compares it with a software GS reference. |
 
 ## Known problems (being fixed)
 
-- Some textures go missing on characters in a few scenes (models drawn in vertex colour only).
-- Rare graphics glitches: a green full-screen flash, square artefacts in explosions, discoloured enemies.
-- A render-thread crash on some cutscenes (cause found 16.11.2026: a texture with more mip levels than the GPU allows — fix in testing).
-- Skeleton/bone glitches on Ratchet in some animations (VU0 maths precision — same class of bug as on the PS4 PS2-Classics emulator).
-- No sound output yet, FMV movies are skipped, the game runs in its 50 Hz PAL mode (60 Hz planned).
-- No anti-aliasing yet.
+- Light bloom around lamps is shifted when the picture is upscaled (cause found 29.11.2026: half-pixel offsets of the bloom chain add up at higher resolution; fix: draw the bloom buffers at native scale).
+- Some reflective objects look black; some textures go missing under the player in a few places.
+- In 60 Hz mode the minimap frame is drawn too high (correct in 50 Hz).
+- Skeleton/bone glitches on Ratchet in some animations (still being traced).
+- Single frame-time spikes in heavy scenes.
+- No sound output yet, FMV movies are skipped.
 
 ## Roadmap
 
@@ -74,7 +74,7 @@ Gladiator EE code (MIPS R5900) ──► static recompiler ──► native code
 ## Credits and related projects
 
 - **[rac-rs](https://github.com/AsobiCodes/rac-rs)** (AsobiCodes, GPL-3.0) — the static-recompilation runtime and generator this port is built on (originally for Ratchet & Clank 1).
-- **[OpenRAC](https://github.com/OpenRAC/OpenRAC)** — matching decompilations and PC ports of the series. Their [_Ratchet: Deadlocked_ (NTSC-U) decomp](https://github.com/OpenRAC/rac-deadlocked-decomp) gave us the function list we map to PAL. A related project with the same goal, taking a different route (decompilation); as of 16.11.2026 their Deadlocked decomp covers the NTSC-U release only. We hope to share findings and help each other.
+- **[OpenRAC](https://github.com/OpenRAC/OpenRAC)** — matching decompilations and PC ports of the series. Their [_Ratchet: Deadlocked_ decomp](https://github.com/OpenRAC/rac4-decomp) gave us the function list we map to PAL; it now covers our PAL release (SCES-53285) too. A related project with the same goal, taking a different route (decompilation). We hope to share findings and help each other.
 - **PCSX2** — reference for PS2 behaviour; **ps2-native-recomp** and **RAC-Native** — ideas.
 - The **PS4 track** of this project: [ratchet-deadlocked-gladiator-ps4](https://github.com/NickPlexus/ratchet-deadlocked-gladiator-ps4) (configs and Lua patches for the PS2-Classics emulator).
 
@@ -86,6 +86,12 @@ Gladiator EE code (MIPS R5900) ──► static recompiler ──► native code
 | 08.11.2026 | **Cold boot from the ISO** to the main menu and into level 1 — no savestate. Recompiled code on cold boot; dl-play window mode with keyboard and mouse. |
 | 13–14.11.2026 | Cold-boot rules built into the runtime (guarded by code hashes); floor-glow (PSMT8H) rendering fixed. |
 | 16.11.2026 | Deterministic replay of real play sessions; render-thread crash on cutscenes traced to GPU mip-level limits. |
+| 18–20.11.2026 | Ratchet's face in cutscenes fixed (XGKICK timing), black arena screens fixed, MSAA, destination-alpha shadows, 60 Hz mode. |
+| 22.11.2026 | FPS drops traced to VU1 microprograms falling back to the interpreter; ahead-of-time VU1 code regenerated. |
+| 23.11.2026 | Staircase edges fixed: effects that redraw models through the frame now sample it at full resolution, so upscaling and MSAA survive. Renderer split into its own crate (rebuild in ~25 s instead of hours). |
+| 27–29.11.2026 | Anisotropic filtering, stale-texture fix after VRAM writes, experimental ROV shadows (140 → 28 GPU passes), faster GS capture: heavy arena scenes at 60 FPS. |
+
+![Ratchet before (left) and after (right) the full-resolution fix, 2× internal resolution + MSAA ×4](docs/img/ratchet_aa_before_after.png)
 
 ---
 
@@ -94,16 +100,17 @@ Gladiator EE code (MIPS R5900) ──► static recompiler ──► native code
 
 **Нативный порт _Ratchet: Gladiator_ (PAL, Европа, SCES-53285; в США — _Ratchet: Deadlocked_) на ПК. Это не эмулятор. Потом будет порт на PS Vita на том же коде.**
 
-Состояние на **16.11.2026**:
+Состояние на **29.11.2026**:
 - Игра запускается **с твоего ISO**: логотипы → главное меню → новая игра → уровень 1 (станция DreadZone). Сейвстейт и BIOS не нужны.
 - Код игры (MIPS EE) **статически рекомпилирован** в нативный код (~17 тыс. функций).
-- Свой **GPU-рендер** (wgpu: Direct3D 12 / Vulkan) исполняет поток PS2 GS на видеокарте. Внутреннее разрешение ×3, **родной 16:9**.
+- Свой **GPU-рендер** (wgpu: Direct3D 12 / Vulkan) исполняет поток PS2 GS на видеокарте. Внутреннее разрешение ×2–×3, **сглаживание MSAA**, **анизотропная фильтрация**, **родной 16:9**.
+- Режим **60 Гц**; самые тяжёлые сцены арены идут **59–60 FPS** на RX 5700 XT (было 20).
 - Уровень 1 играбелен: бой, оружие, враги, HUD, катсцены на движке. Работают пауза и карта памяти. Управление клавиатурой и мышью.
 - Есть инструменты: детерминированный повтор записанной игры по полям и сравнение GPU-рендера с эталонным программным GS.
 
-**Известные проблемы:** местами пропадают текстуры на персонажах; редкие артефакты (зелёная вспышка, квадраты во взрывах); падение рендера на некоторых катсценах (причина найдена, исправление проверяется); кости Ратчета в некоторых анимациях. Пока нет звука и роликов, игра идёт в режиме 50 Гц, сглаживания нет.
+**Известные проблемы:** свечение ламп смещено при увеличении картинки (причина найдена 29.11); некоторые отражающие предметы чёрные; в режиме 60 Гц рамка миникарты стоит слишком высоко; кости Ратчета в некоторых анимациях; одиночные рывки в тяжёлых сценах. Пока нет звука и роликов.
 
-**Планы:** стабильный рендер → сглаживание MSAA ×8 и настройки графики в меню игры → 60 FPS → звук, ролики, сохранения → все уровни → **больше скинов** (мультиплеерные, перекрашенные под сюжет, потом модели из других частей) с выбором скина в меню → **обновлённые текстуры** → **улучшенное освещение** → **русский перевод** в духе официальной локализации серии → **порт на PS Vita**.
+**Планы:** свет и отражения → без рывков → **144 FPS** (дорисовка кадров между тиками) → настройки графики в меню игры → звук, ролики, сохранения → все уровни → **больше скинов** (мультиплеерные, перекрашенные под сюжет, потом модели из других частей) с выбором скина в меню → **обновлённые текстуры** → **улучшенное освещение** → **русский перевод** в духе официальной локализации серии → **порт на PS Vita**.
 
 **Родственный проект:** [OpenRAC](https://github.com/OpenRAC/OpenRAC) (декомпиляция серии). Цель у нас общая, путь разный. Будем рады обмениваться находками.
 
