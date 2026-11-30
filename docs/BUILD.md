@@ -11,6 +11,7 @@ Take the [release](../../releases): `Setup.bat` asks for the image, checks it an
 - Windows 10/11 x64.
 - **Visual Studio Build Tools** with "Desktop development with C++" (the MSVC linker and the Windows SDK).
 - **Rust** via [rustup](https://rustup.rs): the stable MSVC toolchain. Tested with Rust 1.98.1.
+- **CMake** for the bundled SDL2 gamepad library. With CMake 4, set `$env:CMAKE_POLICY_VERSION_MINIMUM = '3.5'` before building.
 - About 30 GB free for the build directory.
 
 ## 2. Build

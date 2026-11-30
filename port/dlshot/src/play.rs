@@ -1,5 +1,5 @@
 //! Deadlocked player: the recompiled game in a window, drawn by rac-rs's software GS pipeline (`gsfull`, threaded),
-//! with keyboard + mouse mapped onto the DualShock 2 report the game reads (scePadRead, oracle_dl cpu.rs).
+//! with gamepad or keyboard + mouse mapped onto the DualShock 2 report the game reads (scePadRead).
 //!
 //!   dl-play [STATE_DIR]      (default: states/s01; run from the port folder, stubs.txt is read from there)
 //!
@@ -9,6 +9,7 @@
 #![windows_subsystem = "windows"]
 use dlcore::gsfull;
 use dlhw as hw;
+mod gamepad;
 mod prof;
 
 use ee_oracle::cpu::Cpu;
@@ -738,7 +739,9 @@ fn run() {
             unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(std::ptr::null()) };
             std::panic::resume_unwind(Box::new(Quit));
         }
-        let start = win.is_key_down(Key::Escape) || win.is_key_down(Key::Enter);
+        let pad = if pad_replay.is_none() { gamepad::poll(win.is_active()) } else { None };
+        let start = win.is_key_down(Key::Escape) || win.is_key_down(Key::Enter)
+            || pad.as_ref().is_some_and(|pad| pad.buttons & gamepad::START != 0);
         if start && !start_was && win.is_active() && pad_replay.is_none() {
             // the press that pauses releases the mouse, the press that resumes takes it back
             paused_guess = !paused_guess;
@@ -767,6 +770,16 @@ fn run() {
                 inp.buttons &= !0x8; // the click that took the mouse back does not fire
             } else {
                 swallow_lmb = false;
+            }
+        }
+        if let Some(pad) = pad {
+            inp.buttons |= pad.buttons;
+            // A deflected physical stick takes precedence over its mouse or keyboard counterpart.
+            for offset in [0, 2] {
+                let pair = &pad.sticks[offset..offset + 2];
+                if pair != [0x80; 2] {
+                    inp.sticks[offset..offset + 2].copy_from_slice(pair);
+                }
             }
         }
         if inp.quit {
