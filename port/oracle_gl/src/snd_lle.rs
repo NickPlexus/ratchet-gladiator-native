@@ -74,6 +74,9 @@ fn boot(ee: &[u8]) -> Option<Lle> {
 
 fn apply_dma(l: &mut Lle, ee: &mut [u8]) {
     for (dst, bytes) in l.k.ee_writes.drain(..) {
+        if l.k.log {
+            eprintln!("snd_lle: SIF DMA -> EE {dst:#x} {} bytes {:02x?}", bytes.len(), &bytes[..bytes.len().min(16)]);
+        }
         let a = (dst & 0x01ff_fff0) as usize;
         if a + bytes.len() <= ee.len() {
             ee[a..a + bytes.len()].copy_from_slice(&bytes);
@@ -118,6 +121,11 @@ pub fn rpc(ee: &mut [u8], client: u32, fno: u32, send: u32, ssize: u32, recv: u3
         Some(b) => {
             if recv != 0 && rsize > 0 {
                 let a = (recv & 0x01ff_ffff) as usize;
+                let mut b = b;
+                // DL_SND_LLE_RES=1: the HLE driver's init replies carry -1 as the result; try that with the real driver
+                if fno == 42 && b.len() >= 8 && std::env::var("DL_SND_LLE_RES").is_ok() {
+                    b[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+                }
                 if a + b.len() <= ee.len() {
                     ee[a..a + b.len()].copy_from_slice(&b);
                 }

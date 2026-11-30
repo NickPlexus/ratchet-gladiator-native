@@ -1,20 +1,75 @@
 use super::{Draw, Tg, V};
 use std::borrow::Cow;
+use wgpu::util::DeviceExt;
 use wgpu::*;
 
+fn shadow_bounds(draws: &[Draw], size: [u32; 2], scale: u32) -> Option<[u32; 4]> {
+    let mut union = [size[0], size[1], 0, 0];
+    for draw in draws {
+        let [x, y, right, bottom] = draw.sc;
+        let mut bounds = [
+            x * scale,
+            y * scale,
+            (right + 1) * scale,
+            (bottom + 1) * scale,
+        ];
+        if draw.bb.iter().all(|v| v.is_finite()) {
+            // Leave a full native pixel around the projected triangle bounds.
+            // The ROV pass still uses the GS scissor and per-sample coverage.
+            let [x0, y0, x1, y1] = draw.bb;
+            let sc = scale as f32;
+            bounds[0] = bounds[0].max(((x0 - 1.0) * sc).floor() as u32);
+            bounds[1] = bounds[1].max(((y0 - 1.0) * sc).floor() as u32);
+            bounds[2] = bounds[2].min(((x1 + 1.0) * sc).ceil() as u32);
+            bounds[3] = bounds[3].min(((y1 + 1.0) * sc).ceil() as u32);
+        }
+        bounds[2] = bounds[2].min(size[0]);
+        bounds[3] = bounds[3].min(size[1]);
+        if bounds[0] < bounds[2] && bounds[1] < bounds[3] {
+            union[0] = union[0].min(bounds[0]);
+            union[1] = union[1].min(bounds[1]);
+            union[2] = union[2].max(bounds[2]);
+            union[3] = union[3].max(bounds[3]);
+        }
+    }
+    (union[0] < union[2] && union[1] < union[3]).then_some(union)
+}
+
 pub(super) struct ShadowRov {
+    packed_format: TextureFormat,
     seed: ComputePipeline,
     volume: RenderPipeline,
     writeback: RenderPipeline,
-    scratch: Option<([u32; 2], TextureView)>,
+    scratch: Option<ShadowScratch>,
+}
+
+struct ShadowScratch {
+    size: [u32; 2],
+    view: TextureView,
+    depth: TextureView,
+    volume: BindGroup,
+    writeback: BindGroup,
 }
 
 impl ShadowRov {
-    pub(super) fn new(dev: &Device) -> Option<Self> {
+    pub(super) fn new(dev: &Device, packed_format: TextureFormat) -> Option<Self> {
+        let compact = packed_format == TextureFormat::Rg32Uint;
+        let transfer_source = include_str!("shadow_rov.wgsl");
+        let transfer_source = if compact {
+            Cow::Owned(transfer_source.replace("rgba32uint", "rg32uint"))
+        } else {
+            Cow::Borrowed(transfer_source)
+        };
+        let volume_source = include_str!("shadow_rov.hlsl");
+        let volume_source = if compact {
+            Cow::Owned(format!("#define SHADOW_VALUE uint2\n{volume_source}"))
+        } else {
+            Cow::Borrowed(volume_source)
+        };
         let scope = dev.push_error_scope(ErrorFilter::Validation);
         let transfer = dev.create_shader_module(ShaderModuleDescriptor {
             label: Some("GS shadow alpha transfer"),
-            source: ShaderSource::Wgsl(include_str!("shadow_rov.wgsl").into()),
+            source: ShaderSource::Wgsl(transfer_source),
         });
         let seed = dev.create_compute_pipeline(&ComputePipelineDescriptor {
             label: Some("GS shadow alpha seed"),
@@ -28,7 +83,7 @@ impl ShadowRov {
         // The draw uses the existing V layout and only the bindings below.
         let shader = unsafe {
             dev.create_shader_module_passthrough(ShaderModuleDescriptorPassthrough {
-                hlsl: Some(Cow::Borrowed(include_str!("shadow_rov.hlsl"))),
+                hlsl: Some(volume_source),
                 entry_points: Cow::Owned(
                     ["VS", "PS"]
                         .map(|name| PassthroughShaderEntryPoint {
@@ -49,7 +104,7 @@ impl ShadowRov {
                     count: None,
                     ty: BindingType::StorageTexture {
                         access: StorageTextureAccess::ReadWrite,
-                        format: TextureFormat::Rgba32Uint,
+                        format: packed_format,
                         view_dimension: TextureViewDimension::D2,
                     },
                 },
@@ -140,10 +195,11 @@ impl ShadowRov {
             ColorWrites::ALPHA,
         );
         if let Some(error) = pollster::block_on(scope.pop()) {
-            eprintln!("hw: ROV shadow unavailable: {error}");
+            eprintln!("hw: ROV shadow {packed_format:?} unavailable: {error}");
             return None;
         }
         Some(Self {
+            packed_format,
             seed,
             volume,
             writeback,
@@ -161,51 +217,91 @@ impl ShadowRov {
         scale: u32,
     ) {
         let size = [target.w, target.h];
-        let old = self.scratch.take().filter(|(old, _)| *old == size);
-        let (_, scratch) = self.scratch.insert(old.unwrap_or_else(|| {
-            let texture = dev.create_texture(&TextureDescriptor {
-                label: Some("GS shadow packed alpha and coverage"),
-                size: Extent3d {
-                    width: size[0],
-                    height: size[1],
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: TextureDimension::D2,
-                format: TextureFormat::Rgba32Uint,
-                usage: TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING,
-                view_formats: &[],
-            });
-            (size, texture.create_view(&Default::default()))
-        }));
-        let color = target.ms_color_view.as_ref().expect("ROV requires MSAA");
-        let bind = |layout: &BindGroupLayout, views: &[&TextureView]| {
-            let entries: Vec<_> = views
-                .iter()
-                .enumerate()
-                .map(|(binding, view)| BindGroupEntry {
-                    binding: binding as u32,
-                    resource: BindingResource::TextureView(view),
-                })
-                .collect();
-            dev.create_bind_group(&BindGroupDescriptor {
-                label: None,
-                layout,
-                entries: &entries,
-            })
+        let Some([left, top, right, bottom]) = shadow_bounds(draws, size, scale) else {
+            return;
         };
-        let seed = bind(&self.seed.get_bind_group_layout(0), &[color, scratch]);
-        let volume = bind(
-            &self.volume.get_bind_group_layout(0),
-            &[scratch, &target.depth_only_view],
-        );
-        let writeback = bind(&self.writeback.get_bind_group_layout(0), &[scratch]);
+        let (width, height) = (right - left, bottom - top);
+        if self
+            .scratch
+            .as_ref()
+            .is_none_or(|scratch| scratch.size != size || scratch.depth != target.depth_only_view)
+        {
+            let view = dev
+                .create_texture(&TextureDescriptor {
+                    label: Some("GS shadow packed alpha and coverage"),
+                    size: Extent3d {
+                        width: size[0],
+                        height: size[1],
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: self.packed_format,
+                    usage: TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default());
+            let volume = dev.create_bind_group(&BindGroupDescriptor {
+                label: Some("GS shadow volume bindings"),
+                layout: &self.volume.get_bind_group_layout(0),
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureView(&view),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::TextureView(&target.depth_only_view),
+                    },
+                ],
+            });
+            let writeback = dev.create_bind_group(&BindGroupDescriptor {
+                label: Some("GS shadow writeback bindings"),
+                layout: &self.writeback.get_bind_group_layout(0),
+                entries: &[BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&view),
+                }],
+            });
+            self.scratch = Some(ShadowScratch {
+                size,
+                view,
+                depth: target.depth_only_view.clone(),
+                volume,
+                writeback,
+            });
+        }
+        let scratch = self.scratch.as_ref().unwrap();
+        let color = target.ms_color_view.as_ref().expect("ROV requires MSAA");
+        let bounds = dev.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("GS shadow seed rectangle"),
+            contents: bytemuck::cast_slice(&[left, top, right, bottom]),
+            usage: BufferUsages::UNIFORM,
+        });
+        let seed = dev.create_bind_group(&BindGroupDescriptor {
+            label: Some("GS shadow seed bindings"),
+            layout: &self.seed.get_bind_group_layout(0),
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(color),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::TextureView(&scratch.view),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: bounds.as_entire_binding(),
+                },
+            ],
+        });
         {
             let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
             pass.set_pipeline(&self.seed);
             pass.set_bind_group(0, &seed, &[]);
-            pass.dispatch_workgroups(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
         }
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
@@ -222,15 +318,15 @@ impl ShadowRov {
                 ..Default::default()
             });
             pass.set_pipeline(&self.volume);
-            pass.set_bind_group(0, &volume, &[]);
+            pass.set_bind_group(0, &scratch.volume, &[]);
             pass.set_vertex_buffer(0, vertices.slice(..));
             let mut remaining = draws;
             while let Some((draw, rest)) = remaining.split_first() {
                 let [x, y, right, bottom] = draw.sc;
-                let left = (x * scale).min(size[0]);
-                let top = (y * scale).min(size[1]);
-                let right = ((right + 1) * scale).min(size[0]);
-                let bottom = ((bottom + 1) * scale).min(size[1]);
+                let draw_left = (x * scale).max(left);
+                let draw_top = (y * scale).max(top);
+                let draw_right = ((right + 1) * scale).min(left + width);
+                let draw_bottom = ((bottom + 1) * scale).min(top + height);
                 let mut end = draw.first + draw.n;
                 remaining = rest;
                 while let Some((next, tail)) = remaining.split_first() {
@@ -240,8 +336,13 @@ impl ShadowRov {
                     end += next.n;
                     remaining = tail;
                 }
-                if left < right && top < bottom {
-                    pass.set_scissor_rect(left, top, right - left, bottom - top);
+                if draw_left < draw_right && draw_top < draw_bottom {
+                    pass.set_scissor_rect(
+                        draw_left,
+                        draw_top,
+                        draw_right - draw_left,
+                        draw_bottom - draw_top,
+                    );
                     pass.draw(draw.first..end, 0..1);
                 }
             }
@@ -261,7 +362,8 @@ impl ShadowRov {
                 ..Default::default()
             });
             pass.set_pipeline(&self.writeback);
-            pass.set_bind_group(0, &writeback, &[]);
+            pass.set_bind_group(0, &scratch.writeback, &[]);
+            pass.set_scissor_rect(left, top, width, height);
             pass.draw(0..3, 0..1);
         }
     }

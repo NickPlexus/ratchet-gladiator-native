@@ -786,7 +786,7 @@ impl Cpu {
             }
         }
         #[cfg(feature = "ee-trace")]
-        crate::ee_trace::dynamic_fallback(t, ret);
+        let trace_start = crate::ee_trace::interpreter_steps();
         let frame = if from_tail {
             self.rec.as_ref().and_then(|table| table.gap_frame(t, &self.mem)).unwrap_or(0)
         } else {
@@ -796,9 +796,13 @@ impl Cpu {
         let up = sp.wrapping_add(frame);
         while !(self.pc == ret && (self.r[29] as u32 == sp || self.r[29] as u32 == up)) {
             if self.stop.is_some() || self.unwind_wait() {
-                return;
+                break;
             }
             self.step_rec_impl::<true>();
+        }
+        #[cfg(feature = "ee-trace")]
+        if let Some(start) = trace_start {
+            crate::ee_trace::dynamic_fallback(t, ret, start);
         }
     }
 

@@ -87,7 +87,12 @@ fn main() {
                 let data = unhex(it.next().unwrap_or(""));
                 let sid = if client == 0x1bd500 { 0x123456 } else { 0x123457 };
                 rpcs += 1;
-                if k.rpc(&mut cpu, sid, fno, &data, rsize).is_none() {
+                let reply = k.rpc(&mut cpu, sid, fno, &data, rsize);
+                if rpcs <= 12 {
+                    let hex: String = reply.as_deref().unwrap_or(&[]).iter().map(|b| format!("{b:02x}")).collect();
+                    eprintln!("rpc #{rpcs} client {client:x} fno {fno} send {} B -> reply {hex}", data.len());
+                }
+                if reply.is_none() {
                     failed += 1;
                     if failed <= 10 {
                         eprintln!("field {fields}: rpc client {client:x} fno {fno} FAILED");

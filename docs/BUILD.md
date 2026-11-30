@@ -49,7 +49,8 @@ $env:DL_MSAA = 4; $env:DL_ANISO = 4; $env:DL_BORDERLESS = 1
 | `DL_DISPLAY_GAIN` | brightness of dark areas (1 = original) |
 | `DL_MOUSE` | mouse sensitivity |
 | `DL_DATA_DIR` | where saves go (default `%APPDATA%\Gladiator`) |
-| `DL_HD_DIR` | folder with HD texture replacements (`port/tools/hd_texture_pack.py`, docs below) |
+| `DL_PCSX2_HD_DIR` | folder with a PCSX2-format texture replacement pack (default: a `replacements` folder next to `dl-play.exe`); the release has a ready pack, `replacements-hd-pack.zip` (community work, not ours): unpack it next to the game |
+| `DL_HD_DIR` | folder with our own PNG-by-id replacements (`port/tools/hd_texture_pack.py`) |
 
 The game writes `dl-play.log` (FPS and per-stage timings every second) and `dl-play.pad`, the recording of all input of the session.
 
@@ -87,4 +88,4 @@ The function table `fn_bounds_gl.tsv` comes from the North-American decompilatio
 powershell -ExecutionPolicy Bypass -File launcher\apply_ru_patch.ps1 <original.iso> <Gladiator_RU.iso> <gladiator_ru.dpatch>
 ```
 
-The result is byte-identical to our reference Russian image (SHA-1 `db684d2868c1b57a0cd27c9e77144c4bf8fca5af`). In the game pick the language in the main menu.
+The result is byte-identical to our reference Russian image (SHA-1 `a6eb0ab7533625bc377b71ac2d13c849a4822e6d`). In the game pick the language in the main menu.

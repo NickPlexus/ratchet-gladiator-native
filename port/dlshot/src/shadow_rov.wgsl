@@ -1,12 +1,14 @@
 @group(0) @binding(0) var scene: texture_multisampled_2d<f32>;
 @group(0) @binding(1) var packed_alpha: texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(2) var<uniform> seed_bounds: vec4<u32>;
 
 @compute @workgroup_size(8, 8)
 fn seed(@builtin(global_invocation_id) id: vec3<u32>) {
-    if any(id.xy >= textureDimensions(scene)) {
+    let pixel = seed_bounds.xy + id.xy;
+    if any(pixel >= seed_bounds.zw) {
         return;
     }
-    let p = vec2<i32>(id.xy);
+    let p = vec2<i32>(pixel);
     var packed = 0u;
     for (var sample = 0u; sample < 4u; sample++) {
         let a = clamp(textureLoad(scene, p, i32(sample)).a * 128.0, 0.0, 255.0);
@@ -33,3 +35,4 @@ fn write_alpha(@builtin(position) pos: vec4<f32>, @builtin(sample_index) sample:
     let a = (entry.x >> shift) & 255u;
     return vec4(0.0, 0.0, 0.0, f32(a) / 128.0);
 }
+

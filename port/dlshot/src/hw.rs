@@ -396,7 +396,7 @@ pub struct Hw {
     surface: Option<(wgpu::Surface<'static>, Option<(wgpu::SurfaceConfiguration, wgpu::RenderPipeline)>)>,
     adapter: wgpu::Adapter,
     /// GPU textures by `Tex::key`: bind group, last field used, HD replacement flag.
-    texs: HashMap<u64, (Arc<wgpu::BindGroup>, u64, bool)>,
+    texs: HashMap<u64, (Arc<wgpu::BindGroup>, u64, u32)>,
     /// Match HD uploads across GS keys without extending the regular texture cache lifetime.
     hd_texs: HashMap<String, Weak<wgpu::BindGroup>>,
     hd_pack: Option<hd_textures::Pack>,
@@ -588,18 +588,20 @@ impl Hw {
             && color.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)).unwrap_or(1);
         let request_rov = std::env::var_os("DL_SHADOW_ROV").is_some_and(|v| v == "1");
         let use_rov = request_rov && samples == 4 && ad.get_info().backend == wgpu::Backend::Dx12
-            && ad.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
-            && ad.get_texture_format_features(wgpu::TextureFormat::Rgba32Uint)
-                .flags.contains(wgpu::TextureFormatFeatureFlags::STORAGE_READ_WRITE);
+            && ad.features().contains(wgpu::Features::PASSTHROUGH_SHADERS);
+        let rov_formats = [wgpu::TextureFormat::Rg32Uint, wgpu::TextureFormat::Rgba32Uint]
+            .into_iter().filter(|&format| use_rov
+                && ad.get_texture_format_features(format).flags
+                    .contains(wgpu::TextureFormatFeatureFlags::STORAGE_READ_WRITE));
         let mut required_features = if samples > 1 { feature } else { wgpu::Features::empty() };
-        if use_rov {
+        if rov_formats.clone().next().is_some() {
             required_features |= wgpu::Features::PASSTHROUGH_SHADERS;
         }
         eprintln!("hw: MSAA {samples}x (requested {requested}x)");
         let (dev, q) = pollster::block_on(ad.request_device(&wgpu::DeviceDescriptor { label: Some("hw gs"), required_features, ..Default::default() })).ok()?;
         // validation errors are logged, not fatal: one bad draw must not kill the render thread
         dev.on_uncaptured_error(std::sync::Arc::new(|e| eprintln!("wgpu error: {e}")));
-        let shadow_rov = use_rov.then(|| ShadowRov::new(&dev)).flatten();
+        let shadow_rov = rov_formats.into_iter().find_map(|format| ShadowRov::new(&dev, format));
         if request_rov {
             eprintln!("hw: DX12 ROV shadow {}", if shadow_rov.is_some() { "enabled" } else { "unavailable" });
         }
@@ -1212,26 +1214,44 @@ impl Hw {
         let ts = |f: u32| if native.contains(&f) { 1 } else { scale };
         let (w, h) = (t.w * scale, t.h * scale);
         self.stats = stats;
-        let mut gtex: HashMap<i32, wgpu::BindGroup> = HashMap::new();
-        let mut hd = HashSet::new();
+        // Draws reference the capture's dense texture indices.
+        let mut gtex = vec![None; cap.textures.len()];
+        let mut hd = vec![0; cap.textures.len()];
+        let mut has_hd = false;
         let t1 = std::time::Instant::now();
         self.frame += 1;
         for d in &draws {
-            if d.tex >= 0 && !gtex.contains_key(&d.tex) {
-                let t = &cap.textures[d.tex as usize];
+            let index = d.tex as usize;
+            if d.tex >= 0 && gtex[index].is_none() {
+                let t = &cap.textures[index];
                 if !self.texs.contains_key(&t.key) {
-                    let matched = self.hd_pack.as_ref().and_then(|pack| pack.find(t));
+                    let custom = self.hd_pack.as_ref().and_then(|pack| pack.find(t));
+                    let pcsx2 = t.pcsx2_replacement.filter(|_| custom.is_none());
+                    let extended = t.pcsx2_extended.as_ref().filter(|_| pcsx2.is_some());
+                    let source = extended.unwrap_or(&t.levels);
+                    let mut hd_flags = 1 << 22;
+                    if let Some(levels) = extended {
+                        let (w, h, _) = levels[0];
+                        hd_flags |= (1 << 23) | w.ilog2() << 24 | h.ilog2() << 28;
+                    }
+                    let pcsx2_key = pcsx2.map(|entry| {
+                        format!("{}:{:?}:{}", entry.path.display(), entry.rect, hd_textures::content_key(source))
+                    });
+                    let matched = custom.map(|(key, path)| (key, path, None)).or_else(|| {
+                        pcsx2.zip(pcsx2_key.as_deref()).map(|(entry, key)| (key, entry.path, Some(entry.rect)))
+                    });
                     if let Some(bg) = matched
-                        .and_then(|(key, _)| self.hd_texs.get(key))
+                        .and_then(|(key, _, _)| self.hd_texs.get(key))
                         .and_then(Weak::upgrade)
                     {
-                        gtex.insert(d.tex, bg.as_ref().clone());
-                        self.texs.insert(t.key, (bg, self.frame, true));
-                        hd.insert(d.tex);
+                        gtex[index] = Some(bg.as_ref().clone());
+                        self.texs.insert(t.key, (bg, self.frame, hd_flags));
+                        hd[index] = hd_flags;
+                        has_hd = true;
                         continue;
                     }
-                    let replacement = matched.and_then(|(_, path)| {
-                        hd_textures::load(path, t, self.dev.limits().max_texture_dimension_2d.min(4096))
+                    let replacement = matched.and_then(|(_, path, rect)| {
+                        hd_textures::load(path, source, self.dev.limits().max_texture_dimension_2d.min(4096), rect)
                     });
                     let levels = replacement.as_ref().unwrap_or(&t.levels);
                     let (tw, th, _) = levels[0];
@@ -1257,31 +1277,35 @@ impl Hw {
                     }
                     let view = tx.create_view(&Default::default());
                     let bg = Arc::new(self.dev.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.bgl1, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }] }));
-                    if let Some((key, _)) = matched.filter(|_| replacement.is_some()) {
+                    if let Some((key, _, _)) = matched.filter(|_| replacement.is_some()) {
                         self.hd_texs.insert(key.to_owned(), Arc::downgrade(&bg));
                     }
-                    self.texs.insert(t.key, (bg, 0, replacement.is_some()));
+                    self.texs.insert(t.key, (bg, 0, if replacement.is_some() { hd_flags } else { 0 }));
                     self.stats.tex_uploads += 1;
                 }
                 let e = self.texs.get_mut(&t.key).unwrap();
                 e.1 = self.frame;
-                if e.2 {
-                    hd.insert(d.tex);
+                if e.2 != 0 {
+                    hd[index] = e.2;
+                    has_hd = true;
                 }
-                gtex.insert(d.tex, e.0.as_ref().clone());
+                gtex[index] = Some(e.0.as_ref().clone());
             }
         }
-        if !hd.is_empty() {
+        if has_hd {
             for (index, &texture) in cap.state_tex.iter().enumerate() {
-                if hd.contains(&texture) {
-                    sts[index * 2].0[11] |= 1 << 22;
-                    sts[index * 2 + 1].0[11] |= 1 << 22;
+                if let Some(&flags) = hd.get(texture as usize) {
+                    sts[index * 2].0[11] |= flags;
+                    sts[index * 2 + 1].0[11] |= flags;
                 }
             }
         }
         // forget textures unused for 120 fields
         let f = self.frame;
         self.texs.retain(|_, e| f - e.1 < 120);
+        if f % 120 == 0 {
+            self.hd_texs.retain(|_, texture| texture.strong_count() > 0);
+        }
         self.stats.ms_tex = t1.elapsed().as_secs_f32() * 1e3;
         let t2 = std::time::Instant::now();
         static TRACE_RENDER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1752,7 +1776,7 @@ impl Hw {
                     let tb = match src {
                         Some(s) if s == fbp => snapshot_bg,
                         Some(s) => self.targets.get(&s).map_or(&self.dummy_bg, |t| &t.color_bg),
-                        None if d.tex >= 0 => &gtex[&d.tex],
+                        None if d.tex >= 0 => gtex[d.tex as usize].as_ref().expect("prepared texture binding"),
                         None => &self.dummy_bg,
                     };
                     pass.set_bind_group(1, tb, &[]);

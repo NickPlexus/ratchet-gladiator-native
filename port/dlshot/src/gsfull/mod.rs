@@ -6,6 +6,7 @@
 pub mod crtc;
 pub mod gs;
 pub mod gs_mem;
+mod pcsx2_textures;
 pub mod gs_queue;
 pub mod gs_raster;
 pub mod pipe;

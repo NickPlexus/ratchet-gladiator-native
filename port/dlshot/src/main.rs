@@ -209,7 +209,9 @@ fn run() {
             }
         }
         // DL_POKE=addr=val,addr=val (hex): RAM bytes written every field (finding settings flags)
-        if let Ok(v) = std::env::var("DL_POKE") {
+        // DL_POKE_FROM=N: start DL_POKE at field N
+        let poke_from: u64 = std::env::var("DL_POKE_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        if let Some(v) = std::env::var("DL_POKE").ok().filter(|_| n >= poke_from) {
             for e in v.split(',') {
                 if let Some((a, b)) = e.split_once('=') {
                     cpu.mem.ram[usize::from_str_radix(a, 16).unwrap()] = u8::from_str_radix(b, 16).unwrap();
@@ -271,7 +273,8 @@ fn run() {
         if seq_on && !hw_field {
             let cap = gs.capture.take().unwrap_or_default();
             // DL_PRIMDUMP=N: field N's triangles as text (state, TBP0, three vertices x y z in GS 12.4 / z) for offline fits
-            if std::env::var("DL_PRIMDUMP").ok().and_then(|v| v.parse::<u64>().ok()) == Some(n + 1) {
+            // DL_PRIMDUMP=N[,M,...]
+            if std::env::var("DL_PRIMDUMP").ok().is_some_and(|v| v.split(',').any(|x| x.trim().parse::<u64>().ok() == Some(n + 1))) {
                 use std::fmt::Write as _;
                 let mut o = String::new();
                 for (ty, vs, si) in &cap.prims {
@@ -289,6 +292,56 @@ fn run() {
                     o.push('\n');
                 }
                 let _ = std::fs::write(format!("dl-primdump-{}.txt", n + 1), o);
+                // dl-primtex-N.txt: per GS state used by triangles: screen area, texture index, size, content hash; the biggest
+                // textures as dl-primtex-N-<rank>.ppm (which texture a draw really samples)
+                let mut area: std::collections::HashMap<u32, f64> = Default::default();
+                let mut bbox: std::collections::HashMap<u32, [f32; 4]> = Default::default();
+                for (ty, vs, si) in &cap.prims {
+                    if *ty >= 3 && vs.len() >= 3 {
+                        let (a, b, c) = (&vs[0], &vs[1], &vs[2]);
+                        let ar = (((b.x - a.x) as f64) * ((c.y - a.y) as f64) - ((c.x - a.x) as f64) * ((b.y - a.y) as f64)).abs() / 512.0;
+                        *area.entry(*si).or_default() += ar;
+                        let bb = bbox.entry(*si).or_insert([f32::MAX, f32::MAX, f32::MIN, f32::MIN]);
+                        for v in &vs[..3] {
+                            let (x, y) = ((v.x as f32 - 28672.0) / 16.0, (v.y as f32 - 29184.0) / 16.0);
+                            bb[0] = bb[0].min(x);
+                            bb[1] = bb[1].min(y);
+                            bb[2] = bb[2].max(x);
+                            bb[3] = bb[3].max(y);
+                        }
+                    }
+                }
+                let mut rows: Vec<_> = area.into_iter().collect();
+                rows.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                let mut t = String::new();
+                for (rank, (si, ar)) in rows.iter().take(60).enumerate() {
+                    let ti = cap.state_tex.get(*si as usize).copied().unwrap_or(-1);
+                    if ti >= 0 && (ti as usize) < cap.textures.len() {
+                        let (w, h, px) = &cap.textures[ti as usize].levels[0];
+                        let mut hsh = 0xcbf29ce484222325u64;
+                        for b in px.iter() {
+                            hsh = (hsh ^ *b as u64).wrapping_mul(0x100000001b3);
+                        }
+                        let st = &cap.states[*si as usize];
+                        let c = ((st[0] >> 9) & 1) as usize;
+                        let tbp = hw::reg(st, 0x06 + c) & 0x3fff;
+                        let bb = bbox[si];
+                        let _ = writeln!(t, "{rank} si {si} area {ar:.0} bbox {:.0},{:.0}-{:.0},{:.0} tbp {tbp:#x} tex {ti} {w}x{h} hash {hsh:016x}", bb[0], bb[1], bb[2], bb[3]);
+                        if rank < 8 {
+                            let mut f = format!("P6
+{w} {h}
+255
+").into_bytes();
+                            for q in px.chunks(4) {
+                                f.extend_from_slice(&q[..3]);
+                            }
+                            let _ = std::fs::write(format!("dl-primtex-{}-{rank}.ppm", n + 1), f);
+                        }
+                    } else {
+                        let _ = writeln!(t, "{rank} si {si} area {ar:.0} no texture");
+                    }
+                }
+                let _ = std::fs::write(format!("dl-primtex-{}.txt", n + 1), t);
             }
             if hwseq.is_none() {
                 hwseq = hw::Hw::new();
@@ -407,6 +460,56 @@ fn run() {
                         let np = cap.prims.iter().filter(|p| p.2 as usize == i).count();
                         eprintln!("hw: state {i} samples target fbp {fbp:#x}: tbp {tbp:#x} psm {:#x} draws into fbp {:#x}, {np} prims, alpha {:#x}", (st[1 + c] >> 20) & 0x3f, st[29 + c] & 0x1ff, st[20 + c]);
                     }
+                }
+            }
+            // DL_TEXPPM=i,j,..: textures i, j of the field as tex_<i>.ppm (level 0, RGB)
+            if let Ok(v) = std::env::var("DL_TEXPPM") {
+                for i in v.split(',').filter_map(|x| x.trim().parse::<usize>().ok()) {
+                    if let Some(t) = cap.textures.get(i) {
+                        let (w, h, px) = &t.levels[0];
+                        let mut f = format!("P6
+{w} {h}
+255
+").into_bytes();
+                        for q in px.chunks(4) {
+                            f.extend_from_slice(&q[..3]);
+                        }
+                        let _ = std::fs::write(format!("tex_{i}.ppm"), f);
+                    }
+                }
+            }
+            // DL_PRIMRANGE=a-b: prims a..b of the field: type, state, sampled texture (index, size, hash), tbp, screen box
+            if let Some((a, b)) = std::env::var("DL_PRIMRANGE").ok().and_then(|v| v.split_once('-').map(|(x, y)| (x.parse::<usize>().unwrap_or(0), y.parse::<usize>().unwrap_or(0)))) {
+                let mut hashes: std::collections::HashMap<i32, u64> = Default::default();
+                for (i, (ty, vs, si)) in cap.prims.iter().enumerate() {
+                    if i < a || i >= b {
+                        continue;
+                    }
+                    let ti = cap.state_tex.get(*si as usize).copied().unwrap_or(-1);
+                    let hsh = if ti >= 0 && (ti as usize) < cap.textures.len() {
+                        *hashes.entry(ti).or_insert_with(|| {
+                            let mut h = 0xcbf29ce484222325u64;
+                            for byte in cap.textures[ti as usize].levels[0].2.iter() {
+                                h = (h ^ *byte as u64).wrapping_mul(0x100000001b3);
+                            }
+                            h
+                        })
+                    } else {
+                        0
+                    };
+                    let st = &cap.states[*si as usize];
+                    let c = ((st[0] >> 9) & 1) as usize;
+                    let tbp = hw::reg(st, 0x06 + c) & 0x3fff;
+                    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                    for v in vs.iter() {
+                        let (x, y) = ((v.x as f32 - 28672.0) / 16.0, (v.y as f32 - 29440.0) / 16.0);
+                        x0 = x0.min(x);
+                        y0 = y0.min(y);
+                        x1 = x1.max(x);
+                        y1 = y1.max(y);
+                    }
+                    let dims = if ti >= 0 && (ti as usize) < cap.textures.len() { let l = &cap.textures[ti as usize].levels[0]; format!("{}x{}", l.0, l.1) } else { "-".into() };
+                    eprintln!("primrange {i} ty {ty} nv {} si {si} tex {ti} {dims} hash {hsh:016x} tbp {tbp:#x} box {x0:.0},{y0:.0}-{x1:.0},{y1:.0}", vs.len());
                 }
             }
             let mut hwr = hw::Hw::new().expect("no GPU");

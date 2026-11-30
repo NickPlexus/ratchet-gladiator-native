@@ -95,6 +95,13 @@ fn rd_f32(b: &[u8], o: usize) -> f32 {
     f32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
 
+fn mesh_end(bytes: &[u8], offset: usize, count: usize, stride: usize) -> Result<usize, String> {
+    count.checked_mul(stride)
+        .and_then(|size| offset.checked_add(size))
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| format!("hero skin mesh.bin: incomplete section at byte {offset}"))
+}
+
 fn inv3(m: &[[f32; 3]; 3]) -> [[f32; 3]; 3] {
     let c = |r: usize, k: usize| {
         let (r1, r2, k1, k2) = ((r + 1) % 3, (r + 2) % 3, (k + 1) % 3, (k + 2) % 3);
@@ -111,7 +118,12 @@ impl Asset {
             return Err("hero skin mesh.bin: not an HSKN v3 file (bake with export_hero_skin3.py)".into());
         }
         let nj = rd_u32(&m, 8) as usize;
+        if nj == 0 {
+            return Err("hero skin mesh.bin: missing joints".into());
+        }
         let mut o = 12;
+        let joint_end = mesh_end(&m, o, nj, 32)?;
+        mesh_end(&m, joint_end, 1, JOINTS * 48 + 4)?;
         let (mut joints, mut grow, mut blend) = (Vec::with_capacity(nj), Vec::with_capacity(nj), Vec::with_capacity(nj));
         for _ in 0..nj {
             let parent = rd_u32(&m, o) as i32;
@@ -132,11 +144,15 @@ impl Asset {
         }
         let n = rd_u32(&m, o) as usize;
         o += 4;
+        mesh_end(&m, o, n, 12)?;
         let mut subs = Vec::with_capacity(n);
         let mut ntex = 0;
         for _ in 0..n {
+            mesh_end(&m, o, 1, 12)?;
             let (tex, nv, ni) = (rd_u32(&m, o), rd_u32(&m, o + 4) as usize, rd_u32(&m, o + 8) as usize);
             o += 12;
+            let index_start = mesh_end(&m, o, nv, 64)?;
+            mesh_end(&m, index_start, ni, 4)?;
             ntex = ntex.max(tex as usize + 1);
             let mut verts = Vec::with_capacity(nv);
             for _ in 0..nv {
@@ -150,9 +166,11 @@ impl Asset {
             subs.push((tex, verts, idx));
         }
         let mut ik = Vec::new();
-        if m.len() >= o + 8 && &m[o..o + 4] == b"IKC2" {
+        if m.get(o..o + 4) == Some(b"IKC2") {
+            mesh_end(&m, o, 1, 8)?;
             let n = rd_u32(&m, o + 4) as usize;
             o += 8;
+            mesh_end(&m, o, n, 24)?;
             for _ in 0..n {
                 let c: [u32; 6] = std::array::from_fn(|k| rd_u32(&m, o + 4 * k));
                 if (c[0].max(c[1]).max(c[2]) as usize) < nj && (c[3].max(c[4]) as usize) < JOINTS {
@@ -165,14 +183,19 @@ impl Asset {
         let subs = subs.into_iter().map(|(tex, verts, idx)| Sub {
             tex, verts, idx: std::sync::Arc::new(idx), rig: rig.clone(),
         }).collect();
-        let mut textures = Vec::with_capacity(ntex);
+        let mut textures = Vec::new();
         for i in 0..ntex {
-            let t = std::fs::read(dir.join(format!("tex{i}.rgba"))).map_err(|e| format!("hero skin tex{i}.rgba: {e}"))?;
+            let mut t = std::fs::read(dir.join(format!("tex{i}.rgba"))).map_err(|e| format!("hero skin tex{i}.rgba: {e}"))?;
+            let Some(pixels) = t.get(8..) else {
+                return Err(format!("hero skin tex{i}.rgba: incomplete header"));
+            };
             let (w, h) = (rd_u32(&t, 0), rd_u32(&t, 4));
-            if t.len() != 8 + (w * h * 4) as usize {
+            let size = (w as usize).checked_mul(h as usize).and_then(|size| size.checked_mul(4));
+            if w == 0 || h == 0 || size != Some(pixels.len()) {
                 return Err(format!("hero skin tex{i}.rgba: size"));
             }
-            textures.push(Texture { w, h, rgba: t[8..].to_vec() });
+            drop(t.drain(..8));
+            textures.push(Texture { w, h, rgba: t });
         }
         Ok(Asset { subs, textures })
     }
@@ -300,8 +323,12 @@ fn rig_pose(rig: &Rig, pose: &Pose) -> Vec<([f32; 3], [[f32; 3]; 3])> {
             t = add3(t, mul3(&d[tgt as usize], off));
         }
         let st = sub3(t, s);
-        let dist = len3(st).clamp((a - b).abs() + 1.0, (a + b) * 0.999);
-        let u = scale3(st, 1.0 / len3(st).max(1e-6));
+        let target = len3(st);
+        let Some(dist) = ik_distance(a, b, target) else {
+            // Keep the incoming pose when a chain has collapsed or has no target direction.
+            continue;
+        };
+        let u = scale3(st, 1.0 / target);
         let x = (a * a - b * b + dist * dist) / (2.0 * dist);
         let h = (a * a - x * x).max(0.0).sqrt();
         let pv = sub3(xyz(pose.joints[pole as usize][3]), s);
@@ -323,6 +350,15 @@ fn rig_pose(rig: &Rig, pose: &Pose) -> Vec<([f32; 3], [[f32; 3]; 3])> {
         }
     }
     place(rig, pose, &d)
+}
+
+fn ik_distance(first: f32, second: f32, target: f32) -> Option<f32> {
+    let min = (first - second).abs() + 1.0;
+    let max = (first + second) * 0.999;
+    if !max.is_finite() || min > max || !target.is_finite() || target < 1e-6 {
+        return None;
+    }
+    Some(target.clamp(min, max))
 }
 
 fn xyz(a: [f32; 4]) -> [f32; 3] {
@@ -495,6 +531,46 @@ pub fn project(sub: &Sub, pose: &Pose) -> Vec<GsVert> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_sections_must_fit_before_allocating() {
+        let bytes = [0; 24];
+        assert_eq!(mesh_end(&bytes, 12, 3, 4), Ok(24));
+        assert!(mesh_end(&bytes, 12, 4, 4).is_err());
+        assert!(mesh_end(&bytes, 12, usize::MAX, 32).is_err());
+    }
+
+    #[test]
+    fn collapsed_ik_chains_keep_the_incoming_pose() {
+        assert_eq!(ik_distance(0.0, 0.0, 8.0), None);
+        assert_eq!(ik_distance(0.0, 50.0, 8.0), None);
+        assert_eq!(ik_distance(10.0, 10.0, 0.0), None);
+        assert_eq!(ik_distance(10.0, 10.0, f32::NAN), None);
+        assert_eq!(ik_distance(10.0, 10.0, 5.0), Some(5.0));
+        assert_eq!(ik_distance(10.0, 10.0, 30.0), Some(20.0 * 0.999));
+
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let identity4 = std::array::from_fn(|row| {
+            std::array::from_fn(|col| if row == col { 1.0 } else { 0.0 })
+        });
+        let rig = Rig {
+            joints: vec![(-1, 0, [0.0; 3]), (0, 1, [0.0; 3]), (1, 2, [0.0; 3])],
+            grow: vec![1.0; 3],
+            blend: vec![(0, 0.0); 3],
+            dl_s: vec![identity; JOINTS],
+            dl_bind: vec![[0.0; 3]; JOINTS],
+            ik: vec![[0, 1, 2, 3, 4, 0]],
+        };
+        let mut pose = Pose {
+            joints: vec![identity4; JOINTS],
+            rows: identity,
+            pos: [0.0; 3],
+            scale: 1.0,
+            vp: identity4,
+        };
+        pose.joints[3][3][0] = 8.0;
+        assert_eq!(rig_pose(&rig, &pose), vec![([0.0; 3], identity); 3]);
+    }
 
     #[test]
     fn rotation_aligns_opposing_directions() {

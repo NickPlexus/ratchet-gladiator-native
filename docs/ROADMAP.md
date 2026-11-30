@@ -19,7 +19,7 @@
 ## Next
 
 1. **Sound and music.** The game's own 989snd driver running natively (test bench `port/iop989`: kernel, SIF, SPU2 voices, libsd, reverb presets), then output through the system audio.
-2. **FMV movies** (IPU / MPEG-2 decoding).
+2. **FMV movies back on**: they work and are switched off for now to keep testing simple.
 3. **Rare one-frame skeleton twitches** on sharp camera turns: trace the joint matrices on a recorded session.
 4. **Gamepads** (XInput / DualShock / DualSense) and key remapping.
 5. **Multiplayer, co-op and split-screen**: test, emulate a second controller.
@@ -33,7 +33,7 @@
 - **Skins**: the game's multiplayer skins in the story, models from the other Ratchet & Clank games, a skin menu. A replacement-model pass that draws any rigged model on Ratchet's own bones is in development.
 - **Subtitles where the game has none**: arena hosts, Clank's hints, side stories; transcribed, proofread and translated.
 - **Over-the-shoulder aiming** as an option.
-- **HD texture packs**: the loader is in (`DL_HD_DIR`), the packs are next.
+- **HD texture packs**: PCSX2-format packs load in game (`replacements` folder / `DL_PCSX2_HD_DIR`); more coverage is being added.
 - **Water and lava** materials, sharper fonts, high refresh rates.
 
 ## Other platforms

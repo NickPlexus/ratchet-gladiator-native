@@ -62,6 +62,16 @@ fn src_scale(s: St) -> u32 {
     return select(u32(view.z), k, k != 0u);
 }
 
+// TEX0 still defines UV and repeat. A replacement region outside TEX0 has
+// a larger backing texture, with the storage exponents in c.w bits 24..31.
+fn hd_storage_size(s: St, lv: u32, nominal: vec2<u32>) -> vec2<u32> {
+    if (s.c.w & (1u << 23u)) == 0u {
+        return nominal;
+    }
+    let exponents = vec2<u32>((s.c.w >> 24u) & 15u, s.c.w >> 28u);
+    return max((vec2<u32>(1u) << exponents) >> vec2<u32>(lv), vec2<u32>(1u));
+}
+
 fn texel(s: St, x: i32, y: i32, lv: u32) -> vec4<f32> {
     let tw = max(s.a.z >> lv, 1u);
     let th = max(s.a.w >> lv, 1u);
@@ -83,7 +93,9 @@ fn texel(s: St, x: i32, y: i32, lv: u32) -> vec4<f32> {
     }
     var coord = vec2<u32>(min(xx, tw - 1u), min(yy, th - 1u));
     if (s.c.w & (1u << 22u)) != 0u {
-        let ratio = textureDimensions(tex, i32(lv)) / vec2<u32>(tw, th);
+        let storage = hd_storage_size(s, lv, vec2<u32>(tw, th));
+        let ratio = textureDimensions(tex, i32(lv)) / storage;
+        coord = min(vec2<u32>(xx, yy), storage - vec2<u32>(1u));
         coord = coord * ratio + ratio / 2u;
     }
     return floor(textureLoad(tex, coord, i32(lv)) * 255.0 + 0.5);
@@ -143,34 +155,35 @@ fn sample_native(s: St, u: f32, v: f32, lv: u32, bil: bool) -> vec4<f32> {
     return texel(s, i32(floor(u)), i32(floor(v)), lv);
 }
 
-fn hd_axis(mode: u32, p: i32, size: u32, ratio: i32, lo: u32, hi: u32) -> u32 {
+fn hd_axis(mode: u32, p: i32, size: u32, storage: u32, ratio: i32, lo: u32, hi: u32) -> u32 {
     if mode == 1u || mode == 2u {
         let start = i32(select(0u, min(lo, hi), mode == 2u)) * ratio;
-        let end = i32(select(size, min(hi + 1u, size), mode == 2u)) * ratio - 1;
+        let end = i32(select(size, min(hi + 1u, storage), mode == 2u)) * ratio - 1;
         return u32(clamp(p, min(start, end), end));
     }
     let native = i32(floor(f32(p) / f32(ratio)));
-    return min(wrap(mode, native, size, lo, hi), size - 1u) * u32(ratio) + u32(p - native * ratio);
+    return min(wrap(mode, native, size, lo, hi), storage - 1u) * u32(ratio) + u32(p - native * ratio);
 }
 
-fn hd_texel(s: St, p: vec2<i32>, size: vec2<u32>, ratio: vec2<i32>, lv: u32) -> vec3<f32> {
-    let x = hd_axis(s.b.x, p.x, size.x, ratio.x, s.b.z >> lv, s.b.w >> lv);
-    let y = hd_axis(s.b.y, p.y, size.y, ratio.y, s.c.x >> lv, s.c.y >> lv);
+fn hd_texel(s: St, p: vec2<i32>, size: vec2<u32>, storage: vec2<u32>, ratio: vec2<i32>, lv: u32) -> vec3<f32> {
+    let x = hd_axis(s.b.x, p.x, size.x, storage.x, ratio.x, s.b.z >> lv, s.b.w >> lv);
+    let y = hd_axis(s.b.y, p.y, size.y, storage.y, ratio.y, s.c.x >> lv, s.c.y >> lv);
     return textureLoad(tex, vec2<u32>(x, y), i32(lv)).rgb * 255.0;
 }
 
 fn sample_hd_rgb(s: St, uv: vec2<f32>, lv: u32, bil: bool) -> vec3<f32> {
     let size = max(s.a.zw >> vec2<u32>(lv), vec2<u32>(1u));
-    let ratio = vec2<i32>(textureDimensions(tex, i32(lv)) / size);
+    let storage = hd_storage_size(s, lv, size);
+    let ratio = vec2<i32>(textureDimensions(tex, i32(lv)) / storage);
     let scaled = uv * vec2<f32>(ratio);
     if !bil {
-        return floor(hd_texel(s, vec2<i32>(floor(scaled)), size, ratio, lv) + 0.5);
+        return floor(hd_texel(s, vec2<i32>(floor(scaled)), size, storage, ratio, lv) + 0.5);
     }
     let centered = scaled - vec2<f32>(0.5);
     let base = vec2<i32>(floor(centered));
     let fraction = fract(centered);
-    let top = mix(hd_texel(s, base, size, ratio, lv), hd_texel(s, base + vec2<i32>(1, 0), size, ratio, lv), fraction.x);
-    let bottom = mix(hd_texel(s, base + vec2<i32>(0, 1), size, ratio, lv), hd_texel(s, base + vec2<i32>(1, 1), size, ratio, lv), fraction.x);
+    let top = mix(hd_texel(s, base, size, storage, ratio, lv), hd_texel(s, base + vec2<i32>(1, 0), size, storage, ratio, lv), fraction.x);
+    let bottom = mix(hd_texel(s, base + vec2<i32>(0, 1), size, storage, ratio, lv), hd_texel(s, base + vec2<i32>(1, 1), size, storage, ratio, lv), fraction.x);
     return floor(mix(top, bottom, fraction.y) + 0.001);
 }
 

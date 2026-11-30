@@ -74,6 +74,10 @@ pub struct Timer {
 pub const IRQ_STACK: u32 = 0x1e_8000;
 
 pub struct Kernel {
+    /// sceCdCallback: the function the driver wants called when a disc command finishes (cdvdman ord 37), and how many
+    /// finished commands still wait for it (run as an interrupt: `run_cd_callbacks`).
+    pub cd_cb: u32,
+    pub cd_pending: u32,
     pub spu: crate::libsd::Libsd,
     /// The disc image: sceCdRead reads from it.
     pub iso: Option<std::fs::File>,
@@ -145,7 +149,7 @@ impl Kernel {
         for s in [EXIT_STUB, RPC_RET_STUB, IRQ_RET_STUB] {
             cpu.stubs.insert(s, Import { lib: "kernel".into(), ord: s & 0xff });
         }
-        Kernel { spu: crate::libsd::Libsd::new(), iso: None, ee_writes: Vec::new(), timers: Vec::new(), irq_done: false, in_irq: false, irq_finished: false, threads: Vec::new(), cur: None, semas: Vec::new(), heap, now_us: 0, servers: Vec::new(), queues: HashMap::new(), log: false, seq: 0, dirty: false, gp, rpc_result: None, calls: 0, unknown: HashMap::new(), ext: None }
+        Kernel { cd_cb: 0, cd_pending: 0, spu: crate::libsd::Libsd::new(), iso: None, ee_writes: Vec::new(), timers: Vec::new(), irq_done: false, in_irq: false, irq_finished: false, threads: Vec::new(), cur: None, semas: Vec::new(), heap, now_us: 0, servers: Vec::new(), queues: HashMap::new(), log: false, seq: 0, dirty: false, gp, rpc_result: None, calls: 0, unknown: HashMap::new(), ext: None }
     }
 
     /// Runs a module's start function as its own thread (the loader's), highest priority.
@@ -247,6 +251,7 @@ impl Kernel {
 
     /// Runs the handlers of the hardware timers that came due (an interrupt: on its own stack, to completion).
     pub fn fire_timers(&mut self, cpu: &mut Iop) {
+        self.run_cd_callbacks(cpu);
         for ti in 0..self.timers.len() {
             let mut guard = 0;
             while self.timers[ti].running && self.timers[ti].next_us <= self.now_us as f64 && guard < 16 {
@@ -258,6 +263,22 @@ impl Kernel {
                 self.spu.mix(crate::libsd::SAMPLES_PER_TICK);
             }
         }
+    }
+
+    /// Delivers the disc-command-finished interrupts (reason 1 = sceCdRead) to the driver's sceCdCallback function.
+    /// True when at least one ran.
+    pub fn run_cd_callbacks(&mut self, cpu: &mut Iop) -> bool {
+        let mut ran = false;
+        while self.cd_pending > 0 && self.cd_cb != 0 {
+            self.cd_pending -= 1;
+            let cb = self.cd_cb;
+            self.run_irq(cpu, cb, 1);
+            ran = true;
+        }
+        if self.cd_cb == 0 {
+            self.cd_pending = 0;
+        }
+        ran
     }
 
     fn run_irq(&mut self, cpu: &mut Iop, handler: u32, arg: u32) {
@@ -348,6 +369,9 @@ impl Kernel {
             }
             match end {
                 RunEnd::Yield => {
+                    if self.run_cd_callbacks(cpu) {
+                        continue;
+                    }
                     if !self.idle_advance(1000) {
                         eprintln!("iop rpc {sid:#x} fno {fno}: server never finished (all threads wait)");
                         return None;
@@ -572,7 +596,16 @@ impl Kernel {
                 if self.log {
                     eprintln!("  [iop] sceCdRead lsn {:#x} sectors {} -> buf {:#x}: {}", a[0], a[1], a[2], if ok == 1 { "ok" } else { "FAILED" });
                 }
+                if ok == 1 {
+                    self.cd_pending += 1; // the disc interrupt follows: the driver's callback signals the waiting thread
+                }
                 ok
+            }
+            ("cdvdman", 37) => {
+                // sceCdCallback(func): returns the previous callback
+                let prev = self.cd_cb;
+                self.cd_cb = a[0];
+                prev
             }
             ("cdvdman", 11) => 0,
             ("cdvdman", 4) | ("cdvdman", 5) => 1,
@@ -748,7 +781,7 @@ impl Host for Kernel {
             return ImportRes::Yield;
         }
         if self.log && imp.lib != "kernel" && imp.lib != "stdio" {
-            eprintln!("  import {}.{} {} ({:x}, {:x}, {:x}, {:x}) -> {:x}", imp.lib, imp.ord, name_of(&imp.lib, imp.ord), a[0], a[1], a[2], a[3], ret);
+            eprintln!("  import {}.{} {} ({:x}, {:x}, {:x}, {:x}) -> {:x} ra {:x}", imp.lib, imp.ord, name_of(&imp.lib, imp.ord), a[0], a[1], a[2], a[3], ret, cpu.r[31].wrapping_sub(0x40000));
         }
         if !self.dirty || self.in_irq {
             return ImportRes::Ret(ret);

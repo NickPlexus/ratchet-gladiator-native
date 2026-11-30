@@ -23,6 +23,7 @@ if not defined DL_GPU_PREPARE set "DL_GPU_PREPARE=1"
 if not defined DL_HW_RESOLVE_SNAPSHOT set "DL_HW_RESOLVE_SNAPSHOT=1"
 if not defined DL_PRESENT_LATENCY set "DL_PRESENT_LATENCY=3"
 if not defined DL_GS_PACKED_READBACK set "DL_GS_PACKED_READBACK=1"
+if not defined DL_PCSX2_HD_DIR if exist "%~dp0replacements\." set "DL_PCSX2_HD_DIR=%~dp0replacements"
 if not defined DL_BORDERLESS set "DL_BORDERLESS=1"
 if not defined DL_DISPLAY_GAIN set "DL_DISPLAY_GAIN=1.20"
 "%~dp0dl-play.exe" "%DL_GAME_ISO%" 2> dl-play.err

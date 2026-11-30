@@ -626,6 +626,17 @@ fn run() {
     let s_from: Option<u64> = std::env::var("DL_SAMPLE_FROM").ok().and_then(|v| v.parse().ok());
     let s_to: u64 = std::env::var("DL_SAMPLE_TO").ok().and_then(|v| v.parse().ok()).unwrap_or(u64::MAX);
     let pc_win: Option<(u64, u64)> = std::env::var("DL_PCSAMPLE").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))));
+    #[cfg(feature = "ee-trace")]
+    let ee_window = std::env::var("DL_EE_TRACE").ok().map(|value| {
+        let (from, to) = value.split_once(',').expect("DL_EE_TRACE=from,to");
+        let from = from.parse::<u64>().expect("DL_EE_TRACE start field");
+        let to = to.parse::<u64>().expect("DL_EE_TRACE end field");
+        assert!(from < to, "DL_EE_TRACE requires from < to");
+        if from == 0 {
+            ee_oracle::ee_trace::start();
+        }
+        (from, to)
+    });
     let mut sampler: Option<prof::Sampler> = None;
     let mut vu0_profile_start = None;
     // Follow the guest's SetGsCrt mode. DL_HZ remains a diagnostic override of host pacing.
@@ -774,6 +785,14 @@ fn run() {
                 let _ = padlog.write_all(&rep);
             }
             field += 1;
+            #[cfg(feature = "ee-trace")]
+            if let Some((from, to)) = ee_window {
+                if field == from {
+                    ee_oracle::ee_trace::start();
+                } else if field == to {
+                    ee_oracle::ee_trace::report();
+                }
+            }
             if let Some((a, b)) = pc_win {
                 let on = field >= a && field < b;
                 if PC_SAMPLE.swap(on, std::sync::atomic::Ordering::Relaxed) != on {

@@ -39,22 +39,31 @@ impl Pack {
         if !matches!((original.tex0 >> 20) & 63, 0x13 | 0x14) || !original.clut.is_empty() {
             return None;
         }
-        let mut digest = Sha256::new();
-        digest.update(b"gladiator-indexed-rgba-v1\0");
-        for (w, h, rgba) in &original.levels {
-            digest.update(w.to_le_bytes());
-            digest.update(h.to_le_bytes());
-            digest.update((rgba.len() as u32).to_le_bytes());
-            digest.update(rgba);
-        }
         self.0
-            .get_key_value(&format!("{:x}", digest.finalize()))
+            .get_key_value(&content_key(&original.levels))
             .map(|(key, path)| (key.as_str(), path.as_path()))
     }
 }
 
-pub(crate) fn load(path: &Path, original: &Tex, max_dimension: u32) -> Option<Levels> {
-    match load_png(path, original, max_dimension) {
+pub(crate) fn content_key(levels: &[(u32, u32, Vec<u8>)]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"gladiator-indexed-rgba-v1\0");
+    for (w, h, rgba) in levels {
+        digest.update(w.to_le_bytes());
+        digest.update(h.to_le_bytes());
+        digest.update((rgba.len() as u32).to_le_bytes());
+        digest.update(rgba);
+    }
+    format!("{:x}", digest.finalize())
+}
+
+pub(crate) fn load(
+    path: &Path,
+    original: &[(u32, u32, Vec<u8>)],
+    max_dimension: u32,
+    rect: Option<[u32; 4]>,
+) -> Option<Levels> {
+    match load_png(path, original, max_dimension, rect) {
         Ok(levels) => {
             eprintln!(
                 "HD textures: loaded {} ({}x{})",
@@ -73,22 +82,37 @@ pub(crate) fn load(path: &Path, original: &Tex, max_dimension: u32) -> Option<Le
 
 fn load_png(
     path: &Path,
-    original: &Tex,
+    original: &[(u32, u32, Vec<u8>)],
     max_dimension: u32,
+    rect: Option<[u32; 4]>,
 ) -> Result<Levels, Box<dyn std::error::Error>> {
-    let (native_w, native_h, _) = original.levels[0];
+    let (native_w, native_h, _) = original[0];
     let mut decoder = png::Decoder::new(BufReader::new(File::open(path)?));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info()?;
-    let (mut w, mut h) = (reader.info().width, reader.info().height);
-    if w > max_dimension
-        || h > max_dimension
-        || ![2, 4]
+    let (png_w, png_h) = (reader.info().width, reader.info().height);
+    let [rx, ry, rw, rh] = rect.unwrap_or([0, 0, native_w, native_h]);
+    let factor = if rect.is_some() {
+        // Keep the original UV grid and bound VRAM use for oversized art.
+        if png_w > 4096 || png_h > 4096 {
+            return Err("replacement PNG exceeds 4096 pixels on one axis".into());
+        }
+        let desired = png_w.div_ceil(rw).max(png_h.div_ceil(rh));
+        desired.min(4).min(max_dimension / native_w.max(native_h))
+    } else {
+        [2, 4]
             .into_iter()
-            .any(|k| (w, h) == (native_w * k, native_h * k))
-    {
-        return Err("expected a PNG at 2x or 4x the native dimensions within the GPU limit".into());
+            .find(|&k| {
+                png_w <= max_dimension
+                    && png_h <= max_dimension
+                    && (png_w, png_h) == (native_w * k, native_h * k)
+            })
+            .ok_or("expected a PNG at 2x or 4x the native dimensions within the GPU limit")?
+    };
+    if factor == 0 {
+        return Err("replacement texture exceeds the GPU limit".into());
     }
+    let (mut w, mut h) = (native_w * factor, native_h * factor);
     if reader.info().animation_control.is_some() {
         return Err("animated PNGs are unsupported".into());
     }
@@ -101,19 +125,42 @@ fn load_png(
         png::ColorType::Grayscale => 1,
         png::ColorType::Indexed => return Err("PNG palette did not expand".into()),
     };
-    let mut levels = Vec::with_capacity(original.levels.len());
-    for (n, (nw, nh, source)) in original.levels.iter().enumerate() {
+    let pixel = |x, y| {
+        let p = ((y * png_w + x) as usize) * channels;
+        if channels >= 3 {
+            [decoded[p], decoded[p + 1], decoded[p + 2]]
+        } else {
+            [decoded[p]; 3]
+        }
+    };
+    let (left, top, width, height) = (rx * factor, ry * factor, rw * factor, rh * factor);
+    let mut levels = Vec::with_capacity(original.len());
+    for (n, (nw, nh, source)) in original.iter().enumerate() {
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
             for x in 0..w {
                 if n == 0 {
-                    let p = ((y * w + x) as usize) * channels;
-                    let rgb = if channels >= 3 {
-                        [decoded[p], decoded[p + 1], decoded[p + 2]]
+                    if x < left || y < top || x >= left + width || y >= top + height {
+                        let p = ((y / factor * *nw + x / factor) * 4) as usize;
+                        rgba.extend_from_slice(&source[p..p + 3]);
+                    } else if (width, height) == (png_w, png_h) {
+                        rgba.extend(pixel(x - left, y - top));
                     } else {
-                        [decoded[p]; 3]
-                    };
-                    rgba.extend(rgb);
+                        let (dx, dy) = (x - left, y - top);
+                        let (sx, sy) = (dx * png_w / width, dy * png_h / height);
+                        let ex = ((dx + 1) * png_w / width).max(sx + 1);
+                        let ey = ((dy + 1) * png_h / height).max(sy + 1);
+                        let mut sum = [0u32; 3];
+                        for py in sy..ey {
+                            for px in sx..ex {
+                                for (total, value) in sum.iter_mut().zip(pixel(px, py)) {
+                                    *total += u32::from(value);
+                                }
+                            }
+                        }
+                        let count = (ex - sx) * (ey - sy);
+                        rgba.extend(sum.map(|total| ((total + count / 2) / count) as u8));
+                    }
                 } else {
                     let (pw, ph, prev): &(u32, u32, Vec<u8>) = &levels[n - 1];
                     let coords = [

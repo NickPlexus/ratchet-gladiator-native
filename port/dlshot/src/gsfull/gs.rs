@@ -130,15 +130,20 @@ pub struct GifDump {
     pub segments: Vec<(u32, u8, u8)>,
 }
 
+pub type TextureLevels = Vec<(u32, u32, Vec<u8>)>;
+
 /// A decoded texture: TEX0 (no CLD), TEXA, content key, levels 0..=MXL (width, height, RGBA8).
 pub struct Tex {
     pub tex0: u64,
     pub texa: u64,
     pub key: u64,
-    pub levels: Vec<(u32, u32, Vec<u8>)>,
+    pub levels: TextureLevels,
     /// PSMT8H only: the 256 palette entries (RGBA8) at draw time. A texture of this format that lies in a render target is
     /// read by the GPU renderer from the target's alpha byte through this palette (hw.rs); `levels` has no use there.
     pub clut: Vec<[u8; 4]>,
+    pub pcsx2_replacement: Option<super::pcsx2_textures::Replacement>,
+    /// Decoded GS texels for a replacement whose clamp region exceeds TEX0.TW/TH.
+    pub pcsx2_extended: Option<TextureLevels>,
 }
 
 const TEXTURE_CACHE_CAPACITY: usize = 8192;
@@ -887,6 +892,14 @@ impl Gs {
         let psm = ((tex0 >> 20) & 0x3f) as u32;
         let tw = 1u32 << ((tex0 >> 26) & 0xf).min(10);
         let th = 1u32 << ((tex0 >> 30) & 0xf).min(10);
+        let replacements = super::pcsx2_textures::pack().filter(|pack| pack.has_format(tex0));
+        let clamp = replacements.map_or(0, |pack| pack.region_clamp(tex0, self.r[0x08 + ctx]));
+        let (storage_w, storage_h) = if clamp != 0 {
+            super::pcsx2_textures::storage_extent(tw, th, clamp)
+        } else {
+            (tw, th)
+        };
+        let extended = (storage_w, storage_h) != (tw, th);
         let mxl = ((tex1 >> 2) & 7).min(6) as u32;
         let mut levels = [(0, 0); 7];
         levels[0] = ((tex0 & 0x3fff) as u32, ((tex0 >> 14) & 0x3f) as u32);
@@ -898,11 +911,18 @@ impl Gs {
         let lv = &levels[..=mxl as usize];
         let mut hs = std::collections::hash_map::DefaultHasher::new();
         (tex0, texa, &lv).hash(&mut hs);
+        if clamp != 0 {
+            clamp.hash(&mut hs);
+        }
         if matches!(psm, 0x13 | 0x14 | 0x1b | 0x24 | 0x2c) {
             self.clut_hash.hash(&mut hs);
         }
         for (l, &(bp, bw)) in lv.iter().enumerate() {
-            let (lo, hi) = Self::level_span(psm, bp, bw, (tw >> l).max(1), (th >> l).max(1));
+            let (mut lo, hi) = Self::level_span(psm, bp, bw, (storage_w >> l).max(1), (storage_h >> l).max(1));
+            if extended && hi == 0x4000 {
+                // The GS wraps addresses at 4 MiB. Track the wrapped blocks too.
+                lo = 0;
+            }
             let prev = self.span_memo.get(&(lo, hi)).copied();
             if let Some((epoch, _, hash)) = prev {
                 if epoch == self.upload_epoch {
@@ -937,6 +957,15 @@ impl Gs {
             .then(std::time::Instant::now);
         // All mip levels read the same VRAM state. Synchronize once for the whole chain.
         self.sync_texture_vram();
+        let pcsx2_replacement = replacements.and_then(|pack| {
+            pack.find(&self.vram, &self.clut_mirror, tex0, clamp)
+        });
+        let pcsx2_extended = pcsx2_replacement.filter(|entry| {
+            let [x, y, w, h] = entry.rect;
+            x + w > tw || y + h > th
+        }).map(|_| lv.iter().enumerate().map(|(l, &(bp, bw))| {
+            self.decode_level_ready(tex0, texa, bp, bw, (storage_w >> l).max(1), (storage_h >> l).max(1))
+        }).collect());
         let levels = lv.iter().enumerate().map(|(l, &(bp, bw))| {
             self.decode_level_ready(tex0, texa, bp, bw, (tw >> l).max(1), (th >> l).max(1))
         }).collect();
@@ -959,7 +988,7 @@ impl Gs {
             self.tex_evictions += 1;
         }
         let clut = if psm == 0x1b { self.clut_mirror[..256].to_vec() } else { Vec::new() };
-        let t = std::sync::Arc::new(Tex { tex0, texa, key, levels, clut });
+        let t = std::sync::Arc::new(Tex { tex0, texa, key, levels, clut, pcsx2_replacement, pcsx2_extended });
         self.tex_cache.insert(key, CachedTexture { texture: t.clone(), referenced: false });
         self.tex_cache_order.push_back(key);
         t

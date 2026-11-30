@@ -18,7 +18,11 @@ Vertex VS(Input v) {
     return o;
 }
 
-RasterizerOrderedTexture2D<uint4> shadow : register(u0);
+// The first word packs four alpha samples, and the second holds coverage.
+#ifndef SHADOW_VALUE
+#define SHADOW_VALUE uint4
+#endif
+RasterizerOrderedTexture2D<SHADOW_VALUE> shadow : register(u0);
 Texture2DMS<float, 4> scene_depth : register(t0);
 
 float4 PS(Vertex v, uint coverage : SV_Coverage) : SV_Target {
@@ -31,7 +35,7 @@ float4 PS(Vertex v, uint coverage : SV_Coverage) : SV_Target {
         }
     }
     if (mask != 0) {
-        uint4 entry = shadow[p];
+        SHADOW_VALUE entry = shadow[p];
         uint packed = entry.x;
         // Depth and DATE are per sample. Keep the feedback on the same sample
         // so a partially covered face cannot darken an adjacent sample.
