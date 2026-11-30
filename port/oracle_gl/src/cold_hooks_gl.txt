@@ -1,0 +1,30 @@
+# cold-boot hooks for Ratchet: Gladiator PAL (SCES-53285); same rules as cold_hooks.txt (R&C1), at the addresses of this boot
+# code (identical to Deadlocked NTSC-U: Tools/ratchet-project/src/games/dl/config/symbols_core.text.txt)
+# libkernel InitSystemCallTableAddress: FindAddress(0x80000000, 0x80080000, pattern) scans the BIOS kernel image -> skip the
+# whole function (FindAddress alone answering 0 makes its search loop spin)
+ret 12d580 0
+# sceSifInitCmd / sceSifInitRpc wait for the IOP's reply packet -> skip (BindRpc/CallRpc/CheckStatRpc are oracle stubs)
+ret 129660 0
+ret 129d90 0
+# sceSifRebootIop(img) / sceSifSyncIop: IOP "rebooted" at once
+ret 12ce00 1
+ret 12cdb0 1
+# Semaphores: Wait/Poll/iPoll always succeed (IOP callbacks are emulated, not run): `jr ra; move v0,a0` in free low RAM
+w32 12d690 1000 03e00008
+w32 12d690 1004 0080102d
+jmp 126be0 1000
+jmp 126bf0 1000
+jmp 126c00 1000
+# libpad HLE (resident code, not overlay): scePadGetState = stable(6), scePadInfoMode = DualShock2 (7), scePadSetMainMode = ok(1),
+# scePadGetReqState = complete(0); the pad state machine (object 0x1ee680, +0x198) reaches state 99 as in a savestate
+ret 13ba98 6
+ret 13bd50 7
+ret 13be88 1
+ret 13bbd0 0
+# OVERLAY rules (the front end at 0x3c7e00+; a level has other code at the same addresses): guarded by an FNV-1a hash of the code
+# FMV player of the front end (0x4efef8): without it the logo movie loop retries reading LBA 0x8fd forever
+guard 4efef8 4efef8 40 88fa55bc
+ret 4efef8 1
+# the menus read the active pad through the global pointer 0x21de54 (0 after a cold boot; savestates have 0x1ee680)
+guard 490ee0 490ee0 20 2306df39
+w32 490ee0 21de54 1ee680

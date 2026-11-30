@@ -1,0 +1,12 @@
+[package]
+name = "dlcore"
+version = "0.1.0"
+edition = "2021"
+
+# GS / VIF / VU1 pipeline (gsfull) with the generated VU1 programs: the slow crate, rebuilt only when these change
+[lib]
+path = "../src/lib.rs"
+
+[dependencies]
+ee-oracle = { path = "../../oracle_gl" }
+rayon = "1.12.0"

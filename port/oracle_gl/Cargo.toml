@@ -1,0 +1,19 @@
+[package]
+name = "ee-oracle"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ee-core = { path = "core" }
+# the game's own 989snd.irx on an IOP interpreter (DL_SND_LLE=1, src/snd_lle.rs)
+iop989 = { path = "../iop989" }
+
+[features]
+ee-trace = []
+# Speed-hand gate builds only (lane scratch_perf_hs, `--example hsregion --features hs_deny`): `hs_fast::deny_set` lets the
+# region gate refuse every N-th plain-memory access of a hand to test its fallback paths. Never enabled in a game build.
+hs_deny = []
+
+[profile.release]
+opt-level = 3
+debug = 0

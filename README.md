@@ -1,117 +1,97 @@
-# Ratchet: Gladiator — Native PC Port (and PS Vita, later)
+# Ratchet: Gladiator — native PC port
 
-**A native, non-emulated port of _Ratchet: Gladiator_ (PAL / Europe, SCES-53285 — known as _Ratchet: Deadlocked_ in North America) to Windows PC, with a PS Vita port planned on the same code.**
+**Ratchet: Gladiator** (PAL, SCES-53285; *Ratchet: Deadlocked* in North America) running natively on Windows: the game's own code recompiled ahead of time to native code, drawn by our own GPU renderer. Bring your disc image, run `Setup.bat`, play.
 
-Status: **work in progress, playable from the disc to in-game combat and cutscenes on PC, now at 60 FPS in the heaviest arena scenes.** No game files are included or distributed — you need your own copy of the game.
+[Русская версия](README.ru.md) · [Build from source](docs/BUILD.md) · [Roadmap](docs/ROADMAP.md) · [Russian translation](docs/RUSSIAN.md)
 
-[Русская версия ниже ↓](#русский)
+![In-game combat, drawn by the port's GPU renderer](docs/img/combat_arena.png)
 
-![In-game combat, rendered by the port's GPU renderer](docs/img/combat_arena.png)
+## Where we are after one month
 
-*In-game combat in the DreadZone arena, drawn by the port's own GPU renderer (internal 3× resolution). Cold boot from the user's ISO, no emulator, no savestate.*
-
----
-
-## What already works (as of 29 November 2026)
-
-| Area | State |
+| | |
 |---|---|
-| **Boot from your own disc image** | ✅ The port starts from the user's ISO: logos → main menu → New Game → difficulty → level 1 (DreadZone Station). No PCSX2 savestate, no BIOS. |
-| **Game code** | ✅ The game's MIPS (EE) code is **statically recompiled to native code** (~17 000 functions); the remaining parts run through a runtime with an interpreter fallback. |
-| **Gameplay** | ✅ Level 1 plays: movement, camera, weapons, enemies, pickups, HUD, combat challenges, in-engine cutscenes. |
-| **Graphics** | ✅ Own **GPU renderer** (wgpu, Direct3D 12 / Vulkan) that executes the PS2 Graphics Synthesizer stream on the GPU: render targets, texture-from-target effects, CLUT/palette formats (incl. PSMT8H), destination alpha test, the exact GS blend/LOD/texture-function maths. Internal 2–3× resolution, **MSAA ×4–×8**, **anisotropic filtering**, **native 16:9** (the game's own widescreen mode, locked on). Effects that redraw a model through the frame now keep the full resolution and anti-aliasing (see below). |
-| **Input** | ✅ Keyboard + mouse (mouse camera), gamepad report emulated natively. |
-| **Pause menu, memory card** | ✅ Pause menu with its live background (GS → EE readback), memory card through a native libmc path. |
-| **Performance** | ✅ The game's own **60 Hz mode**; on an RX 5700 XT the heaviest arena scenes of a recorded session now run at **59–60 FPS** (they were at 20). Single frame-time spikes remain and are being removed. VU1 microprograms compiled ahead of time, faster GS capture, fewer GPU passes. |
-| **Testing tools** | ✅ Headless test runner: replays a recorded play session field-by-field **deterministically** (bit-identical instruction counts), renders any field on the GPU and compares it with a software GS reference. |
+| **Boots from your disc** | Logos, main menu, new game, difficulty, levels. No BIOS, no savestates, no emulator. |
+| **The whole single-player game is playable** | Story levels, arena challenges, vendor, in-engine cutscenes, pause menu. |
+| **60 FPS** | The game's own 60 Hz mode from boot, 16:9 widescreen, keyboard and mouse. Heavy arena scenes went from 20 to 60 FPS. |
+| **Correct textures** | Floors, palettes (PSMT8H/CLUT), render-target effects, Ratchet's face, glow at native scale, shadows. |
+| **Clean picture** | 2–3× internal resolution, MSAA, anisotropic filtering, no jaggies. |
+| **Animation** | Ratchet's skeleton was fixed after weeks of tracing VU0/VU1 maths. |
+| **Saves** | The memory card is a file in `%APPDATA%\Gladiator\saves`, with a backup copy. Save, quit, come back. |
+| **Stable** | No crashes in long sessions: host stack leak, GPU thread death and the stream-loader hang were fixed. |
+| **Russian** | A sixth in-game language: a literary Russian translation with new fonts (details below). |
 
-## Known problems (being fixed)
+### How it is built — and how it differs from OpenRAC
 
-- Light bloom around lamps is shifted when the picture is upscaled (cause found 29.11.2026: half-pixel offsets of the bloom chain add up at higher resolution; fix: draw the bloom buffers at native scale).
-- Some reflective objects look black; some textures go missing under the player in a few places.
-- In 60 Hz mode the minimap frame is drawn too high (correct in 50 Hz).
-- Skeleton/bone glitches on Ratchet in some animations (still being traced).
-- Single frame-time spikes in heavy scenes.
-- No sound output yet, FMV movies are skipped.
+[OpenRAC](https://github.com/OpenRAC/rac4-decomp) decompiles the whole game back to C, function by function. That is the long road to a clean source tree, and their function list helped us a lot. We took a different one, on purpose:
 
-## Roadmap
+- **The game code is recompiled, not rewritten.** About 17 000 functions of the Emotion Engine code are translated to Rust by a static recompiler (generator: `port/recgen_gl.py`, output: `port/gen_gl`). The game runs as the developers shipped it, from the first day.
+- **We rewrite only the parts that matter.** The PS2 hardware around the code gets native replacements one by one: the GPU renderer instead of the Graphics Synthesizer, ahead-of-time compiled VU0/VU1 microprograms, native memory card, disc reading straight from the ISO, frame pacing, input. Each one makes the port faster or better looking, while the game stays complete and playable.
+- **Every change is checked on recorded play.** All input is recorded; a headless runner (`dl-shot`) replays a session field by field, bit-identically, and renders any moment on the GPU. A bug seen once by a player can be reproduced and fixed without them.
 
-1. **Stability of the GPU renderer** — missing textures, crashes, glitches above.
-2. **Anti-aliasing** (MSAA ×8) and higher internal resolution; graphics options in the game's own settings menu.
-3. **60 FPS** using the game's native 60 Hz mode; later frame interpolation for high-refresh monitors.
-4. **Sound** (989snd → native audio), **FMV movies** (IPU decoding), full save support.
-5. **All levels**, the whole story, multiplayer-mode maps.
-6. **Enhancements**
-   - **Many more skins** for Ratchet: the game's own multiplayer skins (recoloured from team colours for the story), then models from other Ratchet & Clank games, with a skin menu in-game.
-   - **Updated / HD textures** (texture replacement packs).
-   - **Improved lighting** where possible (modern per-pixel lighting on top of the original renderer).
-7. **Russian translation** close to the official Russian localisation style of the series (a separate translation track already runs the 6th language "RUSSIAN" in the PAL build).
-8. **PS Vita port** — the same recompiled code with a Vita renderer; the disc is unpacked once at install, the ISO is not needed on the device.
+This is a separate project with its own code and its own direction. The runtime started from [rac-rs](https://github.com/AsobiCodes/rac-rs) (Ratchet & Clank 1, GPL-3.0) and was adapted to Gladiator's PAL build.
 
-## How it works
+## Play
 
-```
-your ISO ──► disc reader / installer ──► game data (WAD, overlays, sound banks)
-                                              │
-Gladiator EE code (MIPS R5900) ──► static recompiler ──► native code (Rust)
-                                              │
-                    runtime: HLE kernel / SIF / IOP services (CDVD, 989snd, memory card, pad)
-                             VU0 / VU1 (AOT-compiled microprograms + interpreter)
-                             GS stream ──► GPU renderer (wgpu) ──► window, 16:9
-```
+1. Download the latest [release](../../releases) and unpack it anywhere.
+2. Run `Setup.bat`: pick your **Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)** disc image. It is checked by size and SHA-1. The setup can also make the Russian edition next to the game and put a shortcut on the desktop.
+3. Run `Play.bat`.
 
-- **Static recompilation** of the Emotion Engine code: function boundaries mapped from the North-American build to PAL by masked signatures, then split to a fixpoint; overlays (per-level code) are guarded by code hashes.
-- **VU1/VU0 microprograms** are ahead-of-time compiled where possible, interpreted otherwise.
-- **GPU renderer**: the GS command stream is captured each field and drawn on the GPU with the GS's own formulas (render targets kept on the GPU, textures read from targets, palette formats, DATE through the stencil), then scaled to the window.
-- **Deterministic replay**: every play session records its input; the headless runner replays it and can render any field on the GPU to find rendering bugs without the player.
-
-## Legal
-
-- This project contains **no game code, no game assets and no Sony SDK**. Game data and the recompiled game code are produced locally from **your own legally obtained disc**.
-- _Ratchet & Clank_, _Ratchet: Gladiator_ and _Ratchet: Deadlocked_ are trademarks of Sony Interactive Entertainment / Insomniac Games. This is an unofficial fan project, not affiliated with or endorsed by them.
-- Source code of the port's own runtime and renderer will be published here once it is cleaned up (without any game-derived code).
-
-## Credits and related projects
-
-- **[rac-rs](https://github.com/AsobiCodes/rac-rs)** (AsobiCodes, GPL-3.0) — the static-recompilation runtime and generator this port is built on (originally for Ratchet & Clank 1).
-- **[OpenRAC](https://github.com/OpenRAC/OpenRAC)** — matching decompilations and PC ports of the series. Their [_Ratchet: Deadlocked_ decomp](https://github.com/OpenRAC/rac4-decomp) gave us the function list we map to PAL; it now covers our PAL release (SCES-53285) too. A related project with the same goal, taking a different route (decompilation). We hope to share findings and help each other.
-- **PCSX2** — reference for PS2 behaviour; **ps2-native-recomp** and **RAC-Native** — ideas.
-- The **PS4 track** of this project: [ratchet-deadlocked-gladiator-ps4](https://github.com/NickPlexus/ratchet-deadlocked-gladiator-ps4) (configs and Lua patches for the PS2-Classics emulator).
-
-## Timeline
-
-| Date | Milestone |
+| Action | Keys |
 |---|---|
-| 02–03.11.2026 | Gladiator PAL runs natively from a savestate: level 1, GPU renderer, pause menu, memory card. |
-| 08.11.2026 | **Cold boot from the ISO** to the main menu and into level 1 — no savestate. Recompiled code on cold boot; dl-play window mode with keyboard and mouse. |
-| 13–14.11.2026 | Cold-boot rules built into the runtime (guarded by code hashes); floor-glow (PSMT8H) rendering fixed. |
-| 16.11.2026 | Deterministic replay of real play sessions; render-thread crash on cutscenes traced to GPU mip-level limits. |
-| 18–20.11.2026 | Ratchet's face in cutscenes fixed (XGKICK timing), black arena screens fixed, MSAA, destination-alpha shadows, 60 Hz mode. |
-| 22.11.2026 | FPS drops traced to VU1 microprograms falling back to the interpreter; ahead-of-time VU1 code regenerated. |
-| 23.11.2026 | Staircase edges fixed: effects that redraw models through the frame now sample it at full resolution, so upscaling and MSAA survive. Renderer split into its own crate (rebuild in ~25 s instead of hours). |
-| 27–29.11.2026 | Anisotropic filtering, stale-texture fix after VRAM writes, experimental ROV shadows (140 → 28 GPU passes), faster GS capture: heavy arena scenes at 60 FPS. |
+| Move / camera | WASD / mouse |
+| Jump / fire | Space / left mouse |
+| Square, Circle | E, C |
+| Triangle (weapon select) | right mouse or Q |
+| L1, L2, R2, L3, R3 | Shift, Ctrl, F, R, mouse wheel |
+| D-pad, Start, Select | arrows, Enter or Esc, Tab |
+| Mouse capture on/off, quit | F11, Alt+F4 |
 
-![Ratchet before (left) and after (right) the full-resolution fix, 2× internal resolution + MSAA ×4](docs/img/ratchet_aa_before_after.png)
+Requirements: Windows 10/11 x64, a Direct3D 12 or Vulkan GPU (tested on an RX 5700 XT), 8 GB RAM.
 
----
+## Not done yet
 
-<a id="русский"></a>
-## Русский
+- **Music and sound.** The game's sound driver (989snd) is being brought up natively; the game is silent for now.
+- **FMV movies** are skipped.
+- **Rare skeleton twitches**: once in a while Ratchet's pose breaks for a single frame on a sharp camera turn.
+- **Gamepads**: keyboard and mouse only for now.
+- **Multiplayer, co-op and split-screen** have not been tested.
+- Only the EU disc (SCES-53285) is supported; USA and Japan later.
+- Short frame-time spikes in the heaviest scenes.
 
-**Нативный порт _Ratchet: Gladiator_ (PAL, Европа, SCES-53285; в США — _Ratchet: Deadlocked_) на ПК. Это не эмулятор. Потом будет порт на PS Vita на том же коде.**
+## Plans
 
-Состояние на **29.11.2026**:
-- Игра запускается **с твоего ISO**: логотипы → главное меню → новая игра → уровень 1 (станция DreadZone). Сейвстейт и BIOS не нужны.
-- Код игры (MIPS EE) **статически рекомпилирован** в нативный код (~17 тыс. функций).
-- Свой **GPU-рендер** (wgpu: Direct3D 12 / Vulkan) исполняет поток PS2 GS на видеокарте. Внутреннее разрешение ×2–×3, **сглаживание MSAA**, **анизотропная фильтрация**, **родной 16:9**.
-- Режим **60 Гц**; самые тяжёлые сцены арены идут **59–60 FPS** на RX 5700 XT (было 20).
-- Уровень 1 играбелен: бой, оружие, враги, HUD, катсцены на движке. Работают пауза и карта памяти. Управление клавиатурой и мышью.
-- Есть инструменты: детерминированный повтор записанной игры по полям и сравнение GPU-рендера с эталонным программным GS.
+- **Sound and music**, then FMV movies.
+- **Modern lighting**: a switchable, more realistic look with soft shadows, reflections and local lights, drawn from the game's own scene data.
+- **Many more skins**: the game's multiplayer skins in the story, models from other Ratchet & Clank games, a skin menu.
+- **Subtitles where the game has none**: arena hosts, Clank's hints, the side stories.
+- **Over-the-shoulder aiming** as an option.
+- **HD texture packs** (the loader is in, packs to come), graphics settings inside the game's own menu, high refresh rates.
+- **PS Vita**: a separate port on the same recompiled code is already in development; the first level opens.
+- **Android**: the recompiled game is plain Rust and the renderer is wgpu (Vulkan), both of which run on Android; an APK is planned after the PC version.
 
-**Известные проблемы:** свечение ламп смещено при увеличении картинки (причина найдена 29.11); некоторые отражающие предметы чёрные; в режиме 60 Гц рамка миникарты стоит слишком высоко; кости Ратчета в некоторых анимациях; одиночные рывки в тяжёлых сценах. Пока нет звука и роликов.
+Full list: [docs/ROADMAP.md](docs/ROADMAP.md).
 
-**Планы:** свет и отражения → без рывков → **144 FPS** (дорисовка кадров между тиками) → настройки графики в меню игры → звук, ролики, сохранения → все уровни → **больше скинов** (мультиплеерные, перекрашенные под сюжет, потом модели из других частей) с выбором скина в меню → **обновлённые текстуры** → **улучшенное освещение** → **русский перевод** в духе официальной локализации серии → **порт на PS Vita**.
+## Russian translation
 
-**Родственный проект:** [OpenRAC](https://github.com/OpenRAC/OpenRAC) (декомпиляция серии). Цель у нас общая, путь разный. Будем рады обмениваться находками.
+A complete Russian translation added as a sixth language: menus, HUD, subtitles, cutscenes, credits, new Cyrillic fonts in the game's own format. It is literary, not machine: context, jokes, puns and Insomniac's double meanings are carried over; names and terms follow the official Russian localisations from *All 4 One* to *Rift Apart*. More in [docs/RUSSIAN.md](docs/RUSSIAN.md).
 
-Файлов игры в репозитории нет и не будет: нужна своя копия игры.
+## Repository
+
+| Path | What |
+|---|---|
+| `port/oracle_gl` | runtime: EE CPU, HLE kernel and IOP services, memory card, disc, VU0 (AOT + interpreter), sound driver work |
+| `port/dlshot` | `dl-play` (the game window) and `dl-shot` (headless replay and tests); `src/gsfull` VIF/VU1/GS, `src/hw.rs` + `hw.wgsl` GPU renderer |
+| `port/gen_gl` | the recompiled game code (generated by `port/recgen_gl.py` from the function table `port/fn_bounds_gl.tsv`) |
+| `port/iop989` | test bench running the game's own 989snd sound driver natively (sound work in progress) |
+| `port/tools` | function mapping, address tables, HD texture pack tool |
+| `launcher` | `Setup.bat`, `Play.bat`, the Russian patcher (no Python needed) |
+
+## Credits
+
+- **[rac-rs](https://github.com/AsobiCodes/rac-rs)** (AsobiCodes, GPL-3.0): the runtime and recompiler this port grew from.
+- **[OpenRAC](https://github.com/OpenRAC/rac4-decomp)**: their Deadlocked decompilation gave us the function list we mapped to PAL.
+- **PCSX2**: the reference for PS2 behaviour.
+- Related: [Project Solana](https://github.com/vetusmagnus/project-solana) (R&C1 static recompilation), [Wrench](https://github.com/chaoticgd/wrench) (asset tools).
+- PS4 track of this project: [ratchet-deadlocked-gladiator-ps4](https://github.com/NickPlexus/ratchet-deadlocked-gladiator-ps4).
+
+*Ratchet & Clank* and *Ratchet: Gladiator* are trademarks of Sony Interactive Entertainment and Insomniac Games. Unofficial fan project. License: GPL-3.0 (see `LICENSE`).

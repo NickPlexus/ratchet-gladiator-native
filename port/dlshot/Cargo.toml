@@ -1,0 +1,44 @@
+[package]
+name = "dl-shot"
+version = "0.1.0"
+edition = "2021"
+# The shared src/lib.rs belongs to dlcore. Building it here would compile VU1 a second time.
+autolib = false
+
+[dependencies]
+ee-game = { path = "../gen_gl/game" }
+ee-oracle = { path = "../oracle_gl" }
+rayon = "1.12.0"
+minifb = "0.27"
+wgpu = "30.0.1"
+raw-window-handle = "0.6.2"
+pollster = "1.0.1"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse"] }
+cpal = "0.18.2"
+dlcore = { path = "core" }
+dlhw = { path = "hw" }
+
+[features]
+ee-trace = ["ee-oracle/ee-trace"]
+
+[[bin]]
+name = "dl-shot"
+path = "src/main.rs"
+
+[[bin]]
+name = "dl-play"
+path = "src/play.rs"
+
+[workspace]
+members = [".", "core", "hw"]
+
+[profile.release]
+# symbols for the sampling profiler (src/prof.rs, DL_SAMPLE=1); no effect on the code
+debug = "line-tables-only"
+# reuse unchanged modules' machine code between builds (the generated VU1 programs take over an hour to optimise)
+incremental = true
+
+[profile.release.package.dlcore]
+# The large generated VU1 blocks make LLVM's level 3 optimization impractical for regular PC builds.
+opt-level = 1

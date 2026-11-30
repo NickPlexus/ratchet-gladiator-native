@@ -1,0 +1,19 @@
+[package]
+name = "iop989"
+version = "0.1.0"
+edition = "2021"
+
+# Low-level emulation of the PS2 IOP (R3000) running the game's own 989snd.irx.
+# Standalone (no oracle types). The sound driver of Gladiator (989snd, May 2005) differs from the R&C1 one that the HLE
+# in oracle_gl/src/snd989 was written for; running the real module avoids porting its ~107 commands by hand.
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "run989"
+path = "src/bin/run989.rs"
+
+[workspace]
+
+[profile.release]
+debug = "line-tables-only"

@@ -1,0 +1,451 @@
+// Hardware GS renderer (hw.rs): one field's captured prims drawn with the GPU rasterizer.
+// Target: Rgba16Float in GS units (rgb 0..255, alpha a / 128), so the GS blend (A - B) * C / 128 + D maps onto
+// fixed-function blending with C = source alpha, destination alpha or the blend constant (FIX / 128).
+
+override gs_anisotropy: f32 = 1.0;
+
+struct St {
+    // w0 flags: 0 tme, 1 fst, 2 fge, 3 tcc, 4-5 tfx, 6 ate, 7-9 atst, 10-17 aref, 18 invert alpha test (fail ok),
+    // 19 lcm, 20-21 L, 22-24 mxl, 25-27 mmin, 28 mmag, 29 fba, 30 texture = the target, 31 (with 30) PSMT8H through a palette
+    a: vec4<u32>, // flags, K (i32 x 16), tw, th
+    b: vec4<u32>, // wms, wmt, minu, maxu
+    c: vec4<u32>, // minv, maxv, fogcol rgb, palette index (low 16), manual blend / COLCLAMP / PABE (16-18), shadow alignment (19)
+};
+
+@group(0) @binding(0) var<storage, read> sts: array<St>;
+@group(0) @binding(1) var<uniform> view: vec4<f32>; // 2 / (w * scale), 2 / (h * scale), scale, 0
+@group(0) @binding(2) var<storage, read> cluts: array<u32>; // PSMT8H palettes, 256 RGBA8 words each (St c.w = palette number)
+@group(1) @binding(0) var tex: texture_2d<f32>;
+@group(2) @binding(0) var blend_dst: texture_2d<f32>;
+
+struct VIn {
+    @location(0) pos: vec2<f32>,
+    @location(1) z: f32,
+    @location(2) fog: f32,
+    @location(3) rgba: vec4<u32>,
+    @location(4) stq: vec3<f32>,
+    @location(5) st: u32,
+};
+
+struct VOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) rgba: vec4<f32>,
+    @location(1) stq: vec3<f32>,
+    @location(2) fog: f32,
+    @location(3) @interpolate(flat) st: u32,
+};
+
+@vertex
+fn vs(v: VIn, @builtin(instance_index) inst: u32) -> VOut {
+    var o: VOut;
+    let p = v.pos;
+    o.pos = vec4<f32>(p.x, -p.y, v.z, 1.0);
+    o.rgba = vec4<f32>(v.rgba);
+    o.stq = v.stq;
+    o.fog = v.fog;
+    o.st = v.st + inst;
+    return o;
+}
+
+fn wrap(m: u32, c: i32, size: u32, lo: u32, hi: u32) -> u32 {
+    switch m {
+        case 0u: { return u32(c) & (size - 1u); }
+        case 1u: { return u32(clamp(c, 0, i32(size) - 1)); }
+        case 2u: { return u32(max(min(max(c, i32(lo)), i32(hi)), 0)); }
+        default: { return (u32(c) & lo) | hi; }
+    }
+}
+
+// Scale of the target a state samples (St c.w bits 20-21, set by hw.rs; 0 = the pass's own scale).
+fn src_scale(s: St) -> u32 {
+    let k = (s.c.w >> 20u) & 3u;
+    return select(u32(view.z), k, k != 0u);
+}
+
+fn texel(s: St, x: i32, y: i32, lv: u32) -> vec4<f32> {
+    let tw = max(s.a.z >> lv, 1u);
+    let th = max(s.a.w >> lv, 1u);
+    let xx = wrap(s.b.x, x, tw, s.b.z >> lv, s.b.w >> lv);
+    let yy = wrap(s.b.y, y, th, s.c.x >> lv, s.c.y >> lv);
+    if (s.a.x & (1u << 30u)) != 0u {
+        // the target itself (snapshot in GS units: rgb 0..255, alpha a / 128), at the centre of the scaled texel
+        let sc = src_scale(s);
+        let d = textureDimensions(tex);
+        let p = vec2<u32>(min(xx * sc + sc / 2u, d.x - 1u), min(yy * sc + sc / 2u, d.y - 1u));
+        let v = textureLoad(tex, p, 0);
+        let g = floor(vec4<f32>(v.rgb, v.a * 128.0) + 0.001);
+        if (s.a.x & (1u << 31u)) != 0u {
+            // PSMT8H: the target's alpha byte is the palette index
+            let e = cluts[(s.c.w & 65535u) * 256u + (u32(g.a) & 255u)];
+            return vec4<f32>(f32(e & 255u), f32((e >> 8u) & 255u), f32((e >> 16u) & 255u), f32(e >> 24u));
+        }
+        return g;
+    }
+    var coord = vec2<u32>(min(xx, tw - 1u), min(yy, th - 1u));
+    if (s.c.w & (1u << 22u)) != 0u {
+        let ratio = textureDimensions(tex, i32(lv)) / vec2<u32>(tw, th);
+        coord = coord * ratio + ratio / 2u;
+    }
+    return floor(textureLoad(tex, coord, i32(lv)) * 255.0 + 0.5);
+}
+
+// One pixel of a target texture at its own (scaled) resolution, in GS units, clamped to [lo, hi].
+fn target_px(x: i32, y: i32, lo: vec2<i32>, hi: vec2<i32>) -> vec4<f32> {
+    let q = clamp(vec2<i32>(x, y), lo, hi);
+    let v = textureLoad(tex, vec2<u32>(q), 0);
+    return vec4<f32>(v.rgb, v.a * 128.0);
+}
+
+// A target read as a texture at scale > 1: sampled on the target's own pixel grid (the GS texel grid times the scale),
+// so a pass that redraws through the frame (Ratchet's model, full-screen copies) keeps the upscaled, antialiased
+// picture instead of one sample per GS pixel. CLAMP / REGION_CLAMP only (repeat modes use `texel`).
+fn sample_target_hi(s: St, pu: f32, pv: f32, bil: bool) -> vec4<f32> {
+    let sc = i32(src_scale(s));
+    let d = vec2<i32>(textureDimensions(tex)) - vec2<i32>(1);
+    var lo = vec2<i32>(0);
+    var hi = vec2<i32>(min(d.x, i32(s.a.z) * sc - 1), min(d.y, i32(s.a.w) * sc - 1));
+    if s.b.x == 2u {
+        lo.x = i32(s.b.z) * sc;
+        hi.x = min(d.x, (i32(s.b.w) + 1) * sc - 1);
+    }
+    if s.b.y == 2u {
+        lo.y = i32(s.c.x) * sc;
+        hi.y = min(d.y, (i32(s.c.y) + 1) * sc - 1);
+    }
+    let u = pu * f32(sc);
+    let v = pv * f32(sc);
+    if !bil {
+        return floor(target_px(i32(floor(u)), i32(floor(v)), lo, hi) + 0.001);
+    }
+    let uu = u - 0.5;
+    let vv = v - 0.5;
+    let x0 = i32(floor(uu));
+    let y0 = i32(floor(vv));
+    let fx = uu - floor(uu);
+    let fy = vv - floor(vv);
+    let a = mix(target_px(x0, y0, lo, hi), target_px(x0 + 1, y0, lo, hi), fx);
+    let b = mix(target_px(x0, y0 + 1, lo, hi), target_px(x0 + 1, y0 + 1, lo, hi), fx);
+    return floor(mix(a, b, fy) + 0.001);
+}
+
+fn sample_native(s: St, u: f32, v: f32, lv: u32, bil: bool) -> vec4<f32> {
+    if bil {
+        let uu = u - 0.5;
+        let vv = v - 0.5;
+        let x0 = floor(uu);
+        let y0 = floor(vv);
+        let fx = floor((uu - x0) * 16.0);
+        let fy = floor((vv - y0) * 16.0);
+        let a = texel(s, i32(x0), i32(y0), lv) * (16.0 - fx) + texel(s, i32(x0) + 1, i32(y0), lv) * fx;
+        let b = texel(s, i32(x0), i32(y0) + 1, lv) * (16.0 - fx) + texel(s, i32(x0) + 1, i32(y0) + 1, lv) * fx;
+        return floor((a * (16.0 - fy) + b * fy) / 256.0);
+    }
+    return texel(s, i32(floor(u)), i32(floor(v)), lv);
+}
+
+fn hd_axis(mode: u32, p: i32, size: u32, ratio: i32, lo: u32, hi: u32) -> u32 {
+    if mode == 1u || mode == 2u {
+        let start = i32(select(0u, min(lo, hi), mode == 2u)) * ratio;
+        let end = i32(select(size, min(hi + 1u, size), mode == 2u)) * ratio - 1;
+        return u32(clamp(p, min(start, end), end));
+    }
+    let native = i32(floor(f32(p) / f32(ratio)));
+    return min(wrap(mode, native, size, lo, hi), size - 1u) * u32(ratio) + u32(p - native * ratio);
+}
+
+fn hd_texel(s: St, p: vec2<i32>, size: vec2<u32>, ratio: vec2<i32>, lv: u32) -> vec3<f32> {
+    let x = hd_axis(s.b.x, p.x, size.x, ratio.x, s.b.z >> lv, s.b.w >> lv);
+    let y = hd_axis(s.b.y, p.y, size.y, ratio.y, s.c.x >> lv, s.c.y >> lv);
+    return textureLoad(tex, vec2<u32>(x, y), i32(lv)).rgb * 255.0;
+}
+
+fn sample_hd_rgb(s: St, uv: vec2<f32>, lv: u32, bil: bool) -> vec3<f32> {
+    let size = max(s.a.zw >> vec2<u32>(lv), vec2<u32>(1u));
+    let ratio = vec2<i32>(textureDimensions(tex, i32(lv)) / size);
+    let scaled = uv * vec2<f32>(ratio);
+    if !bil {
+        return floor(hd_texel(s, vec2<i32>(floor(scaled)), size, ratio, lv) + 0.5);
+    }
+    let centered = scaled - vec2<f32>(0.5);
+    let base = vec2<i32>(floor(centered));
+    let fraction = fract(centered);
+    let top = mix(hd_texel(s, base, size, ratio, lv), hd_texel(s, base + vec2<i32>(1, 0), size, ratio, lv), fraction.x);
+    let bottom = mix(hd_texel(s, base + vec2<i32>(0, 1), size, ratio, lv), hd_texel(s, base + vec2<i32>(1, 1), size, ratio, lv), fraction.x);
+    return floor(mix(top, bottom, fraction.y) + 0.001);
+}
+
+fn sample_lv(s: St, pu: f32, pv: f32, lv: u32, bil: bool) -> vec4<f32> {
+    // A scaled target with clamped wrap modes is sampled at its own resolution.
+    if (s.a.x & (3u << 30u)) == (1u << 30u) && src_scale(s) > 1u && (s.b.x == 1u || s.b.x == 2u) && (s.b.y == 1u || s.b.y == 2u) {
+        return sample_target_hi(s, pu, pv, bil);
+    }
+    let uv = vec2<f32>(pu, pv) * (1.0 / f32(1u << lv));
+    let native = sample_native(s, uv.x, uv.y, lv, bil);
+    if (s.c.w & (1u << 22u)) != 0u && (s.a.x & (1u << 30u)) == 0u {
+        return vec4<f32>(sample_hd_rgb(s, uv, lv, bil), native.a);
+    }
+    return native;
+}
+
+// Filter the elongated footprint of an ordinary mipmapped texture.
+// The console path still supplies alpha and handles sprites and framebuffer reads.
+fn sample_aniso(s: St, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, mxl: u32, mmin: u32, gs_lod: f32, fallback: vec4<f32>) -> vec4<f32> {
+    let xx = dot(dx, dx);
+    let yy = dot(dy, dy);
+    let major_axis = select(dy, dx, xx >= yy);
+    let major = sqrt(max(xx, yy));
+    if !(major > 1.25 && major < 65536.0) {
+        return fallback;
+    }
+    let minor = max(abs(dx.x * dy.y - dx.y * dy.x) / major, 1.0);
+    if !(major > 1.5 * minor) {
+        return fallback;
+    }
+    let taps = u32(min(gs_anisotropy, ceil(major / minor)));
+    // Honor the game's Q/K mip choice even when the anisotropic footprint is narrower.
+    let lod = clamp(max(gs_lod, log2(max(minor, major / f32(taps)))), 0.0, f32(mxl));
+    let l0 = u32(select(floor(lod + 0.5), floor(lod), mmin == 5u));
+    let fraction = select(0.0, fract(lod), mmin == 5u && l0 < mxl);
+    var rgb = vec3<f32>(0.0);
+    for (var j = 0u; j < taps; j++) {
+        let position = uv + major_axis * ((f32(j) + 0.5) / f32(taps) - 0.5);
+        let a = sample_lv(s, position.x, position.y, l0, true).rgb;
+        if fraction > 0.0 {
+            let b = sample_lv(s, position.x, position.y, l0 + 1u, true).rgb;
+            rgb += mix(a, b, fraction);
+        } else {
+            rgb += a;
+        }
+    }
+    return vec4<f32>(floor(rgb / f32(taps)), fallback.a);
+}
+
+@fragment
+fn fs_shadow_count(i: VOut) -> @location(0) vec4<f32> {
+    let step = select(-1.0, 1.0, i.rgba.a > 128.0);
+    return vec4<f32>(0.0, 0.0, 0.0, step / 128.0);
+}
+
+@fragment
+fn fs(i: VOut) -> @location(0) vec4<f32> {
+    var stq_dx = vec3<f32>(0.0);
+    var stq_dy = vec3<f32>(0.0);
+    if gs_anisotropy > 1.0 {
+        stq_dx = dpdx(i.stq);
+        stq_dy = dpdy(i.stq);
+    }
+    let s = sts[i.st];
+    let fl = s.a.x;
+    var c = clamp(floor(i.rgba), vec4<f32>(0.0), vec4<f32>(255.0));
+    if (fl & 1u) != 0u {
+        var pu: f32;
+        var pv: f32;
+        if (fl & 2u) != 0u {
+            pu = i.stq.x;
+            pv = i.stq.y;
+        } else {
+            pu = i.stq.x / i.stq.z * f32(s.a.z);
+            pv = i.stq.y / i.stq.z * f32(s.a.w);
+        }
+        let mmag = (fl >> 28u) & 1u;
+        let mmin = (fl >> 25u) & 7u;
+        let mxl = (fl >> 22u) & 7u;
+        let k = f32(bitcast<i32>(s.a.y)) / 16.0;
+        var lod = k;
+        if ((fl >> 19u) & 1u) == 0u {
+            lod = -log2(abs(i.stq.z)) * f32(1u << ((fl >> 20u) & 3u)) + k;
+        }
+        var t: vec4<f32>;
+        let native_pixel = (i.pos.xy - vec2<f32>(0.5)) / view.z + vec2<f32>(0.5);
+        if (s.c.w & (1u << 19u)) != 0u && all(abs(vec2<f32>(pu, pv) - native_pixel) <= vec2<f32>(0.125)) {
+            // The console samples the current pixel. Resolve to the corresponding high-resolution
+            // pixel so adjacent native texels don't carry alpha across the shadow edge.
+            let alpha = textureLoad(tex, vec2<i32>(i.pos.xy), 0).a;
+            t = vec4<f32>(0.0, 0.0, 0.0, floor(alpha * 128.0 + 0.001));
+        } else if !(lod > 0.0) {
+            t = sample_lv(s, pu, pv, 0u, mmag == 1u);
+        } else {
+            let lin = mmin == 1u || mmin == 4u || mmin == 5u;
+            let ld = min(lod, 16.0);
+            if mmin == 2u || mmin == 4u {
+                t = sample_lv(s, pu, pv, min(u32(ld + 0.5), mxl), lin);
+            } else if mmin == 3u || mmin == 5u {
+                let l0 = min(u32(ld), mxl);
+                var fr = 0.0;
+                if l0 < mxl {
+                    fr = min(floor((ld - floor(ld)) * 256.0), 255.0);
+                }
+                let t0 = sample_lv(s, pu, pv, l0, lin);
+                if fr == 0.0 {
+                    t = t0;
+                } else {
+                    let t1 = sample_lv(s, pu, pv, min(l0 + 1u, mxl), lin);
+                    t = floor((t0 * (256.0 - fr) + t1 * fr) / 256.0);
+                }
+            } else {
+                t = sample_lv(s, pu, pv, 0u, lin);
+            }
+        }
+        if gs_anisotropy > 1.0 && (fl & ((1u << 30u) | (1u << 19u) | 2u)) == 0u &&
+                mxl > 0u && (mmin == 4u || mmin == 5u) && abs(i.stq.z) > 0.000001 {
+            let texsize = vec2<f32>(f32(s.a.z), f32(s.a.w));
+            let normalized_uv = i.stq.xy / i.stq.z;
+            let dx = (stq_dx.xy - normalized_uv * stq_dx.z) * texsize / i.stq.z;
+            let dy = (stq_dy.xy - normalized_uv * stq_dy.z) * texsize / i.stq.z;
+            t = sample_aniso(s, vec2<f32>(pu, pv), dx, dy, mxl, mmin, lod, t);
+        }
+        let tfx = (fl >> 4u) & 3u;
+        let tcc = (fl & 8u) != 0u;
+        if tfx == 0u {
+            c = vec4<f32>(min(floor(t.rgb * c.rgb / 128.0), vec3<f32>(255.0)), select(c.a, min(floor(t.a * c.a / 128.0), 255.0), tcc));
+        } else if tfx == 1u {
+            c = vec4<f32>(t.rgb, select(c.a, t.a, tcc));
+        } else {
+            let a = c.a;
+            c = vec4<f32>(min(floor(t.rgb * c.rgb / 128.0) + a, vec3<f32>(255.0)), a);
+            if tcc {
+                c.a = select(t.a, min(t.a + a, 255.0), tfx == 2u);
+            }
+        }
+    }
+    if (fl & 4u) != 0u {
+        let f = floor(i.fog);
+        let fc = vec3<f32>(f32(s.c.z & 255u), f32((s.c.z >> 8u) & 255u), f32((s.c.z >> 16u) & 255u));
+        c = vec4<f32>(floor((c.rgb * f + fc * (255.0 - f)) / 256.0), c.a);
+    }
+    if (fl & 64u) != 0u {
+        let aref = f32((fl >> 10u) & 255u);
+        var ok = true;
+        switch (fl >> 7u) & 7u {
+            case 0u: { ok = false; }
+            case 1u: { ok = true; }
+            case 2u: { ok = c.a < aref; }
+            case 3u: { ok = c.a <= aref; }
+            case 4u: { ok = c.a == aref; }
+            case 5u: { ok = c.a >= aref; }
+            case 6u: { ok = c.a > aref; }
+            default: { ok = c.a != aref; }
+        }
+        if ok == ((fl & (1u << 18u)) != 0u) {
+            discard;
+        }
+    }
+    if (s.c.w & (1u << 16u)) != 0u && ((s.c.w & (1u << 18u)) == 0u || c.a >= 128.0) {
+        let dst = vec3<i32>(floor(clamp(textureLoad(blend_dst, vec2<i32>(i.pos.xy), 0).rgb, vec3<f32>(0.0), vec3<f32>(255.0))));
+        let rgb = dst + (((dst - vec3<i32>(c.rgb)) * i32(c.a)) >> vec3<u32>(7u));
+        c = vec4<f32>(vec3<f32>(select(rgb & vec3<i32>(255), clamp(rgb, vec3<i32>(0), vec3<i32>(255)), (s.c.w & (1u << 17u)) != 0u)), c.a);
+    }
+    var a = c.a;
+    if (fl & (1u << 29u)) != 0u {
+        a = max(a, 128.0);
+    }
+    return vec4<f32>(c.rgb, a / 128.0);
+}
+
+// present: the target (GS units) stretched to the window, 0..255 -> 0..1
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+
+struct BOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_blit(@builtin(vertex_index) i: u32) -> BOut {
+    var o: BOut;
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    o.pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    o.uv = vec2<f32>(p.x, 1.0 - p.y);
+    return o;
+}
+
+override display_gain: f32 = 1.0;
+@fragment
+fn fs_blit(i: BOut) -> @location(0) vec4<f32> {
+    let c = textureSample(src, smp, i.uv);
+    let rgb = clamp(floor(c.rgb) / 255.0, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(rgb * display_gain / (1.0 + (display_gain - 1.0) * rgb), 1.0);
+}
+
+// DATE set-up: stencil 1 (pipeline Replace) where the target snapshot's alpha bit (a >= 0x80) equals DATM
+@group(0) @binding(0) var dsnap: texture_2d<f32>;
+
+@fragment
+fn fs_ms_seed(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(dsnap, vec2<i32>(p.xy), 0);
+}
+
+@fragment
+fn fs_date0(@builtin(position) p: vec4<f32>) {
+    if textureLoad(dsnap, vec2<i32>(p.xy), 0).a >= 1.0 {
+        discard;
+    }
+}
+
+@fragment
+fn fs_date1(@builtin(position) p: vec4<f32>) {
+    if textureLoad(dsnap, vec2<i32>(p.xy), 0).a < 1.0 {
+        discard;
+    }
+}
+
+@group(0) @binding(0) var date_ms: texture_multisampled_2d<f32>;
+
+@fragment
+fn fs_date_ms0(@builtin(position) p: vec4<f32>, @builtin(sample_index) sample: u32) {
+    if textureLoad(date_ms, vec2<i32>(p.xy), i32(sample)).a >= 1.0 {
+        discard;
+    }
+}
+
+@fragment
+fn fs_date_ms1(@builtin(position) p: vec4<f32>, @builtin(sample_index) sample: u32) {
+    if textureLoad(date_ms, vec2<i32>(p.xy), i32(sample)).a < 1.0 {
+        discard;
+    }
+}
+
+// Z re-layout (hw.rs zcopy): this target's depth = the main scene's Z buffer read with this target's FBW (GS pages are 64 x 32)
+@group(0) @binding(0) var zsrc: texture_depth_2d;
+@group(0) @binding(0) var zsrc_ms: texture_depth_multisampled_2d;
+@group(0) @binding(1) var<uniform> zpar: vec4<u32>; // main FBW, this FBW, main scale, this target's scale (0: the main's)
+
+fn zcopy_coords(p: vec4<f32>) -> vec2<u32> {
+    let sc = zpar.z;
+    let dc = select(sc, zpar.w, zpar.w != 0u);
+    let X = u32(p.x);
+    let Y = u32(p.y);
+    let x = X / dc;
+    let y = Y / dc;
+    let pg = (y >> 5u) * zpar.y + (x >> 6u);
+    let sx = (pg % zpar.x) * 64u + (x & 63u);
+    let sy = (pg / zpar.x) * 32u + (y & 31u);
+    // the same sub-pixel of the main's scaled pixel (the top-left one when this target is coarser)
+    let qx = sx * sc + min(X % dc, sc - 1u);
+    let qy = sy * sc + min(Y % dc, sc - 1u);
+    return vec2<u32>(qx, qy);
+}
+
+@fragment
+fn fs_zcopy(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
+    let q = zcopy_coords(p);
+    if any(q >= textureDimensions(zsrc)) {
+        return 0.0;
+    }
+    return textureLoad(zsrc, vec2<i32>(q), 0);
+}
+
+@fragment
+fn fs_zcopy_ms(@builtin(position) p: vec4<f32>) -> @builtin(frag_depth) f32 {
+    let q = zcopy_coords(p);
+    if any(q >= textureDimensions(zsrc_ms)) {
+        return 0.0;
+    }
+    // Larger GS depth is closer. Preserve the nearest occluder on the single-sample effect target.
+    var z = 0.0;
+    for (var i = 0u; i < textureNumSamples(zsrc_ms); i++) {
+        z = max(z, textureLoad(zsrc_ms, vec2<i32>(q), i32(i)));
+    }
+    return z;
+}

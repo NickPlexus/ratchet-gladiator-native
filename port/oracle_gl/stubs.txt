@@ -1,0 +1,6 @@
+# addr ret name   (Deadlocked NTSC-U boot code; addresses from projectryno symbols_core.text.txt)
+# SIF RPC (IOP not emulated): calls complete at once, nothing is busy.
+12a918 0 sceSifCheckStatRpc
+12a538 0 sceSifBindRpc
+12a718 0 sceSifCallRpc
+13ba20 32 scePadRead

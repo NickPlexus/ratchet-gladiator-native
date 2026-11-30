@@ -1,0 +1,90 @@
+# Building and running from source
+
+You need your own disc image of **Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)**, SCES-53285, 4 420 075 520 bytes, SHA-1 `092b5cf23f309b8426cdec2b8a871da939c2bbf7`. Everything else is in this repository.
+
+## Just play
+
+Take the [release](../../releases): `Setup.bat` asks for the image, checks it and can make the Russian edition; `Play.bat` starts the game. The steps below are for building the same `dl-play.exe` yourself.
+
+## 1. Tools
+
+- Windows 10/11 x64.
+- **Visual Studio Build Tools** with "Desktop development with C++" (the MSVC linker and the Windows SDK).
+- **Rust** via [rustup](https://rustup.rs): the stable MSVC toolchain. Tested with Rust 1.98.1.
+- About 30 GB free for the build directory.
+
+## 2. Build
+
+```powershell
+git clone https://github.com/NickPlexus/ratchet-gladiator-native
+cd ratchet-gladiator-native\port\dlshot
+$env:CARGO_TARGET_DIR = (Resolve-Path ..\gen_gl).Path + '\target'
+cargo build --release --bins
+```
+
+The first build compiles about 17 000 recompiled game functions (`port/gen_gl/rec`, 75 crates) and the ahead-of-time VU1 programs. It takes a long time: from about 15 minutes on a fast 8-core CPU to over an hour on older ones. Later builds are incremental and take seconds to minutes.
+
+Output in `port\gen_gl\target\release`:
+- `dl-play.exe`: the game in a window;
+- `dl-shot.exe`: headless replay, screenshots and tests (below).
+
+## 3. Run
+
+Copy `dl-play.exe` next to the files from `launcher\` together with `port\gladiator_60hz_hooks.txt` and `port\stubs.txt`. Run `Setup.bat` once, then `Play.bat`. For the Russian edition also put `gladiator_ru.dpatch` from the release there (it is 81 MB, kept out of git).
+
+Or by hand, from the folder with `stubs.txt`:
+
+```powershell
+$env:COLD_HOOKS = "$PWD\gladiator_60hz_hooks.txt"
+$env:DL_MSAA = 4; $env:DL_ANISO = 4; $env:DL_BORDERLESS = 1
+.\dl-play.exe "D:\Games\Ratchet - Gladiator (Europe, Australia) (En,Fr,De,Es,It).iso"
+```
+
+| Variable | Meaning |
+|---|---|
+| `COLD_HOOKS` | boot rules; `gladiator_60hz_hooks.txt` switches the game to its 60 Hz mode at boot |
+| `DL_MSAA`, `DL_ANISO` | anti-aliasing samples, anisotropic filtering |
+| `DL_RENDER_SCALE` | internal resolution multiplier |
+| `DL_BORDERLESS`, `DL_MONITOR` | borderless full screen, which monitor |
+| `DL_DISPLAY_GAIN` | brightness of dark areas (1 = original) |
+| `DL_MOUSE` | mouse sensitivity |
+| `DL_DATA_DIR` | where saves go (default `%APPDATA%\Gladiator`) |
+| `DL_HD_DIR` | folder with HD texture replacements (`port/tools/hd_texture_pack.py`, docs below) |
+
+The game writes `dl-play.log` (FPS and per-stage timings every second) and `dl-play.pad`, the recording of all input of the session.
+
+## 4. Replays and tests (dl-shot)
+
+Every session's `dl-play.pad` can be replayed headless, field by field, with identical results:
+
+```powershell
+$env:COLD_HOOKS = "...\gladiator_60hz_hooks.txt"
+$env:DL_PADLOG = "...\dl-play.pad"
+$env:DL_HW_FROM = 2000; $env:DL_HW_SAVE = 60; $env:DL_HW_SEQSCALE = 2
+.\dl-shot.exe "...\gladiator.iso" out 2700 2700
+```
+
+This draws fields 2000 to 2700 on the GPU and saves every 60th as `hwseq\fNNNNNN.ppm`. Useful extras: `DL_RAMDUMP=N,M` (EE RAM at those fields), `DL_PRIMDUMP=N` (GS primitives), `DL_HW=N` (GPU against the software GS at field N), `DL_SAMPLE=1` (built-in profiler).
+
+## 5. Regenerating the recompiled code
+
+`port/gen_gl` is the output of the generator and does not need to be regenerated to build. To regenerate it (after changing the generator or the function table):
+
+1. Get the EE RAM of level 1 as a 32 MB file `eeMemory.bin` in a folder, for example with `dl-shot` and `DL_RAMDUMP` at a field inside level 1.
+2. Run, in `port`:
+
+```powershell
+python -I recgen_gl.py --src state:<folder> --level 1 --bounds fn_bounds_gl.tsv --out gen_gl --oracle oracle_gl --stubs stubs.txt --no-comments --compact
+```
+
+3. Check that every `gen_gl/**/Cargo.toml` points at `port/oracle_gl` (`ee-oracle`, `ee-core`) as in the committed files, and build as in step 2.
+
+The function table `fn_bounds_gl.tsv` comes from the North-American decompilation's function list mapped to PAL by masked code signatures (`port/tools/map_fn_eu.py`), then split at cross-function jumps to a fixpoint (`port/tools/split_entries.py`). Each generated group checks a hash of the code it was made from; code that does not match (other levels' overlays) runs in the interpreter.
+
+## 6. Russian edition by hand
+
+```powershell
+powershell -ExecutionPolicy Bypass -File launcher\apply_ru_patch.ps1 <original.iso> <Gladiator_RU.iso> <gladiator_ru.dpatch>
+```
+
+The result is byte-identical to our reference Russian image (SHA-1 `db684d2868c1b57a0cd27c9e77144c4bf8fca5af`). In the game pick the language in the main menu.

@@ -1,0 +1,12 @@
+target/
+target_check/
+*.iso
+*.pdb
+*.exe
+*.dpatch
+gladiator.cfg
+dl-play.log
+dl-play.err
+dl-play.pad
+saves/
+__pycache__/

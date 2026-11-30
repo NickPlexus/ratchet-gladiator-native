@@ -1,0 +1,16 @@
+[package]
+name = "dlhw"
+version = "0.1.0"
+edition = "2021"
+
+# GPU renderer (hw.rs + hw.wgsl): kept apart from dlcore so renderer edits rebuild in minutes
+[lib]
+path = "../src/hw.rs"
+
+[dependencies]
+dlcore = { path = "../core" }
+wgpu = "30.0.1"
+pollster = "1.0.1"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+png = "0.18"
+sha2 = "0.10"

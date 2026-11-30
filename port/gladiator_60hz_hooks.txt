@@ -1,0 +1,8 @@
+# Gladiator PAL: select the game's NTSC path before the front-end video reset.
+# Check the original instructions so another overlay at the same address is untouched.
+guard 458e9c 458e9c 20 f3c8711b
+w32 458e9c 171db8 0
+
+# Preserve the selection when the front-end timing is initialized.
+guard 465220 465220 20 5435894d
+w32 465220 171db8 0

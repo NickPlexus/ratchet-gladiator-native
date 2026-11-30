@@ -1,0 +1,2 @@
+# All cold-boot rules for Gladiator PAL are now built into oracle_gl/src/cold_hooks_gl.txt (overlay rules guarded by a code hash).
+# This file is kept empty for experiments: COLD_HOOKS=port/cold_gl_frontend.txt adds extra rules on top.
