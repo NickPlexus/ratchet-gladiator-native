@@ -68,9 +68,7 @@ fn main() {
                 us_acc += 1e6 / hz;
                 let us = us_acc as u64;
                 us_acc -= us as f64;
-                k.advance(us);
-                k.fire_timers(&mut cpu);
-                let _ = k.pump(&mut cpu, 20_000_000);
+                let _ = k.audio_field(&mut cpu, us, 20_000_000);
                 out.extend(k.spu.out.drain(..));
                 k.ee_writes.clear();
                 if fields % 600 == 0 {

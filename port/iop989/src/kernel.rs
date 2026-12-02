@@ -3,7 +3,7 @@
 //! logged and answered with 0.
 
 use crate::{Host, Import, ImportRes, Iop, RunEnd};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Pseudo import stubs (addresses outside RAM, installed in `Iop::stubs`).
 pub const EXIT_STUB: u32 = 0xffff_1000;
@@ -72,18 +72,67 @@ pub struct Timer {
 }
 
 pub const IRQ_STACK: u32 = 0x1e_8000;
+const HEAP_END: u32 = IRQ_STACK - 0x4000;
+
+struct Heap {
+    start: u32,
+    blocks: BTreeMap<u32, u32>,
+}
+
+impl Heap {
+    fn gaps(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        let mut start = self.start;
+        self.blocks.iter().map(|(&address, &size)| (address, size))
+            .chain(std::iter::once((HEAP_END, 0)))
+            .map(move |(address, size)| {
+                let gap = (start, address - start);
+                start = address + size;
+                gap
+            })
+    }
+
+    fn alloc(&mut self, mode: u32, size: u32, address: u32) -> Option<u32> {
+        let size = size.checked_add(63)? & !63;
+        if size == 0 {
+            return None;
+        }
+        let address = {
+            let mut fit = self.gaps().filter(|&(_, free)| free >= size);
+            match mode {
+                0 => fit.next().map(|(start, _)| start),
+                1 => fit.last().map(|(start, free)| start + free - size),
+                2 if address & 63 == 0 => fit
+                    .find(|&(start, free)| address >= start && address <= start + free - size)
+                    .map(|_| address),
+                _ => None,
+            }
+        }?;
+        self.blocks.insert(address, size);
+        Some(address)
+    }
+}
 
 pub struct Kernel {
     /// sceCdCallback: the function the driver wants called when a disc command finishes (cdvdman ord 37), and how many
     /// finished commands still wait for it (run as an interrupt: `run_cd_callbacks`).
     pub cd_cb: u32,
     pub cd_pending: u32,
+    /// SdSetTransIntrHandler per SPU2 core: (handler, argument); `trans_pending` = cores whose transfer just ended
+    pub trans_cb: [(u32, u32); 2],
+    pub trans_pending: Vec<usize>,
+    irq_a1: u32,
+    /// the EE RAM (address, length) while an RPC runs: sceSifGetOtherData pulls from it. Set by the host, 0 = none
+    pub ee_base: usize,
+    pub ee_len: usize,
+    /// sceSifSetDmaIntr completions waiting to run: (handler, argument)
+    pub dma_cbs: Vec<(u32, u32)>,
     pub spu: crate::libsd::Libsd,
     /// The disc image: sceCdRead reads from it.
     pub iso: Option<std::fs::File>,
     /// SIF DMA to the EE (IOP -> EE): (EE address, bytes), for the host to apply.
     pub ee_writes: Vec<(u32, Vec<u8>)>,
-    pub timers: Vec<Timer>,
+    timers: Vec<Option<Timer>>,
+    sample_fraction: u64,
     irq_done: bool,
     in_irq: bool,
     irq_finished: bool,
@@ -91,7 +140,7 @@ pub struct Kernel {
     /// Index into `threads` of the running thread.
     pub cur: Option<usize>,
     pub semas: Vec<Sema>,
-    pub heap: u32,
+    heap: Heap,
     pub now_us: u64,
     pub servers: Vec<Server>,
     pub queues: HashMap<u32, u32>,
@@ -149,14 +198,18 @@ impl Kernel {
         for s in [EXIT_STUB, RPC_RET_STUB, IRQ_RET_STUB] {
             cpu.stubs.insert(s, Import { lib: "kernel".into(), ord: s & 0xff });
         }
-        Kernel { cd_cb: 0, cd_pending: 0, spu: crate::libsd::Libsd::new(), iso: None, ee_writes: Vec::new(), timers: Vec::new(), irq_done: false, in_irq: false, irq_finished: false, threads: Vec::new(), cur: None, semas: Vec::new(), heap, now_us: 0, servers: Vec::new(), queues: HashMap::new(), log: false, seq: 0, dirty: false, gp, rpc_result: None, calls: 0, unknown: HashMap::new(), ext: None }
+        Kernel { cd_cb: 0, cd_pending: 0, trans_cb: [(0, 0); 2], trans_pending: Vec::new(), irq_a1: 0, ee_base: 0, ee_len: 0, dma_cbs: Vec::new(), spu: crate::libsd::Libsd::new(), iso: None, ee_writes: Vec::new(), timers: Vec::new(), sample_fraction: 0, irq_done: false, in_irq: false, irq_finished: false, threads: Vec::new(), cur: None, semas: Vec::new(), heap: Heap { start: heap, blocks: BTreeMap::new() }, now_us: 0, servers: Vec::new(), queues: HashMap::new(), log: false, seq: 0, dirty: false, gp, rpc_result: None, calls: 0, unknown: HashMap::new(), ext: None }
     }
 
     /// Runs a module's start function as its own thread (the loader's), highest priority.
     pub fn spawn_boot(&mut self, entry: u32, stack_top: u32) -> u32 {
+        self.spawn_module(entry, self.gp, stack_top)
+    }
+
+    pub fn spawn_module(&mut self, entry: u32, gp: u32, stack_top: u32) -> u32 {
         let id = self.threads.len() as u32 + 1;
         let mut ctx = Ctx { r: [0; 32], hi: 0, lo: 0, pc: entry, npc: entry + 4 };
-        ctx.r[28] = self.gp;
+        ctx.r[28] = gp;
         ctx.r[29] = stack_top;
         ctx.r[31] = EXIT_STUB;
         self.threads.push(Thread { id, entry, stack: stack_top - 0x4000, stack_size: 0x4000, prio: 1, st: St::Dormant, wakeups: 0, ctx, order: 0, saved_rpc: None });
@@ -165,17 +218,11 @@ impl Kernel {
         id
     }
 
-    fn alloc(&mut self, size: u32) -> u32 {
-        let p = self.heap;
-        self.heap += (size + 63) & !63;
-        p
-    }
-
     fn tidx(&self, tid: u32) -> Option<usize> {
         if tid == 0 {
             return self.cur;
         }
-        self.threads.iter().position(|t| t.id == tid)
+        self.threads.iter().position(|t| t.id == tid && t.stack_size != 0)
     }
 
     fn save(&mut self, cpu: &Iop) {
@@ -222,6 +269,11 @@ impl Kernel {
         self.threads.iter().filter_map(|t| if let St::Wait(Wait::Delay(w)) = t.st { Some(w) } else { None }).min()
     }
 
+    fn next_timer(&self) -> Option<u64> {
+        self.timers.iter().flatten().filter(|t| t.running)
+            .map(|t| t.next_us.ceil() as u64).min()
+    }
+
     /// Runs the machine: threads in priority order until all wait (Idle), `budget` instructions passed, or a halt.
     pub fn pump(&mut self, cpu: &mut Iop, budget: u64) -> RunEnd {
         let start = cpu.icount;
@@ -249,18 +301,42 @@ impl Kernel {
         }
     }
 
+    /// Run one field of IOP work and mix its 48 kHz audio independently of how many timers are active.
+    pub fn audio_field(&mut self, cpu: &mut Iop, mut us: u64, budget: u64) -> RunEnd {
+        let start = cpu.icount;
+        let mut end = RunEnd::Yield;
+        while us > 0 {
+            let step = us.min(4167);
+            us -= step;
+            self.advance(step);
+            self.fire_timers(cpu);
+            let left = budget.saturating_sub(cpu.icount - start);
+            end = self.pump(cpu, left);
+            let total = self.sample_fraction + step * 48_000;
+            self.sample_fraction = total % 1_000_000;
+            self.spu.mix((total / 1_000_000) as usize);
+            if end == RunEnd::Halted {
+                break;
+            }
+        }
+        end
+    }
+
     /// Runs the handlers of the hardware timers that came due (an interrupt: on its own stack, to completion).
-    pub fn fire_timers(&mut self, cpu: &mut Iop) {
+    fn fire_timers(&mut self, cpu: &mut Iop) {
+        if self.in_irq {
+            return;
+        }
         self.run_cd_callbacks(cpu);
         for ti in 0..self.timers.len() {
-            let mut guard = 0;
-            while self.timers[ti].running && self.timers[ti].next_us <= self.now_us as f64 && guard < 16 {
-                guard += 1;
-                let (h, arg) = (self.timers[ti].handler, self.timers[ti].arg);
-                self.timers[ti].next_us += self.timers[ti].period_us;
+            for _ in 0..16 {
+                let Some(t) = self.timers[ti].as_mut() else { break };
+                if !t.running || t.next_us > self.now_us as f64 {
+                    break;
+                }
+                let (h, arg) = (t.handler, t.arg);
+                t.next_us += t.period_us;
                 self.run_irq(cpu, h, arg);
-                // the SPU2 runs on: 200 samples (48 kHz) per 240 Hz tick
-                self.spu.mix(crate::libsd::SAMPLES_PER_TICK);
             }
         }
     }
@@ -269,7 +345,12 @@ impl Kernel {
     /// True when at least one ran.
     pub fn run_cd_callbacks(&mut self, cpu: &mut Iop) -> bool {
         let mut ran = false;
-        while self.cd_pending > 0 && self.cd_cb != 0 {
+        if self.in_irq {
+            return false; // never nest: the interrupt that is running finishes first
+        }
+        let mut guard = 0;
+        while self.cd_pending > 0 && self.cd_cb != 0 && guard < 64 {
+            guard += 1;
             self.cd_pending -= 1;
             let cb = self.cd_cb;
             self.run_irq(cpu, cb, 1);
@@ -277,6 +358,25 @@ impl Kernel {
         }
         if self.cd_cb == 0 {
             self.cd_pending = 0;
+        }
+        // only the completions queued before this call: a handler may queue the next one, and that waits for the next call
+        let batch = self.dma_cbs.len();
+        for _ in 0..batch {
+            let (h, arg) = self.dma_cbs.remove(0);
+            self.irq_a1 = 0;
+            self.run_irq(cpu, h, arg);
+            ran = true;
+        }
+        let batch = self.trans_pending.len();
+        for _ in 0..batch {
+            let ch = self.trans_pending.remove(0);
+            let (h, arg) = self.trans_cb[ch];
+            if h != 0 {
+                self.irq_a1 = arg;
+                self.run_irq(cpu, h, ch as u32);
+                self.irq_a1 = 0;
+                ran = true;
+            }
         }
         ran
     }
@@ -287,6 +387,7 @@ impl Kernel {
         let prev = self.cur;
         self.cur = None;
         cpu.r[4] = arg;
+        cpu.r[5] = self.irq_a1;
         cpu.r[29] = IRQ_STACK;
         cpu.r[31] = IRQ_RET_STUB;
         cpu.pc = handler;
@@ -362,6 +463,9 @@ impl Kernel {
         self.save(cpu);
         self.cur = None;
         let mut guard = 0;
+        // A blocking EE RPC still lets the IOP's interrupts run. In particular,
+        // astrm can wait for work serviced by the 989snd timer thread.
+        let deadline = self.now_us.saturating_add(500_000);
         while self.rpc_result.is_none() {
             let end = self.pump(cpu, 20_000_000);
             if self.rpc_result.is_some() {
@@ -372,10 +476,14 @@ impl Kernel {
                     if self.run_cd_callbacks(cpu) {
                         continue;
                     }
-                    if !self.idle_advance(1000) {
-                        eprintln!("iop rpc {sid:#x} fno {fno}: server never finished (all threads wait)");
+                    let next = self.next_wake().into_iter().chain(self.next_timer()).min();
+                    let Some(next) = next.filter(|&when| when <= deadline) else {
+                        eprintln!("iop rpc {sid:#x} fno {fno}: thread {} still {:?} at {:#x}",
+                            self.threads[ti].id, self.threads[ti].st, self.threads[ti].ctx.pc);
                         return None;
-                    }
+                    };
+                    self.advance(next.saturating_sub(self.now_us));
+                    self.fire_timers(cpu);
                 }
                 RunEnd::Halted => {
                     eprintln!("iop halted in rpc: {:?} pc {:#x}", cpu.halted, cpu.pc);
@@ -427,8 +535,11 @@ impl Kernel {
                 }
                 0
             }
-            ("sysmem", 4) => self.alloc(a[1]),
-            ("sysmem", 5) => 0,
+            ("sysmem", 4) => self.heap.alloc(a[0], a[1], a[2]).unwrap_or(0),
+            ("sysmem", 5) => if self.heap.blocks.remove(&a[0]).is_some() { 0 } else { u32::MAX },
+            ("sysmem", 7) => self.heap.gaps().map(|(_, size)| size).max().unwrap_or(0),
+            ("sysmem", 8) => self.heap.gaps().map(|(_, size)| size).sum(),
+            ("loadcore", 6) => if cpu.link_exports(a[0]) { 0 } else { u32::MAX },
             ("intrman", _) | ("loadcore", _) | ("sifman", 5 | 29) | ("sifcmd", 14) => 0,
             ("stdio", 4) => {
                 let s = cpu.cstr(a[0]);
@@ -465,17 +576,28 @@ impl Kernel {
             ("thbase", 4) => {
                 // ThreadParam: attr, option, thread func, stack size, initial priority
                 let (entry, ssize, prio) = (cpu.rd32(a[0] + 8), cpu.rd32(a[0] + 12), cpu.rd32(a[0] + 16));
-                let stack = self.alloc(ssize.max(0x400));
+                let ssize = ssize.max(0x400);
+                let Some(stack) = self.heap.alloc(0, ssize, 0) else { return u32::MAX };
                 let id = self.threads.len() as u32 + 1;
                 let mut ctx = Ctx { r: [0; 32], hi: 0, lo: 0, pc: entry, npc: entry + 4 };
-                ctx.r[28] = self.gp;
-                ctx.r[29] = stack + ssize.max(0x400) - 16;
+                ctx.r[28] = cpu.r[28];
+                ctx.r[29] = stack + ssize - 16;
                 ctx.r[31] = EXIT_STUB;
                 self.threads.push(Thread { id, entry, stack, stack_size: ssize, prio, st: St::Dormant, wakeups: 0, ctx, order: 0, saved_rpc: None });
                 if self.log {
                     eprintln!("  [iop] thread {id}: entry {entry:#x} prio {prio} stack {ssize:#x}");
                 }
                 id
+            }
+            ("thbase", 5) => {
+                let Some(i) = self.tidx(a[0]) else { return u32::MAX };
+                let t = &mut self.threads[i];
+                if t.st != St::Dormant {
+                    return u32::MAX;
+                }
+                self.heap.blocks.remove(&t.stack);
+                t.stack_size = 0;
+                0
             }
             ("thbase", 6) => match self.tidx(a[0]) {
                 Some(i) if self.threads[i].st == St::Dormant => {
@@ -607,9 +729,28 @@ impl Kernel {
                 self.cd_cb = a[0];
                 prev
             }
-            ("cdvdman", 11) => 0,
+            ("cdvdman", 11) | ("cdvdman", 8) => 0,
+            ("sifcmd", 23) => {
+                // sceSifGetOtherData(rd, src (EE), dest (IOP), size, mode): the EE's data is fetched at once
+                let (src, dst, n) = ((a[1] & 0x01ff_ffff) as usize, a[2], a[3] as usize);
+                if self.ee_base != 0 && src + n <= self.ee_len {
+                    for i in 0..n {
+                        // SAFETY: ee_base/ee_len describe the host's EE RAM slice, valid for the duration of the RPC
+                        let b = unsafe { *(self.ee_base as *const u8).add(src + i) };
+                        cpu.wr8(dst + i as u32, b);
+                    }
+                    if self.log {
+                        eprintln!("  [iop] GetOtherData EE {src:#x} -> IOP {dst:#x} {n:#x} bytes");
+                    }
+                    0
+                } else {
+                    -1i32 as u32
+                }
+            }
             ("cdvdman", 4) | ("cdvdman", 5) => 1,
-            ("sifman", 8) => {
+            // sceSifDmaStat(id): the ids are small numbers; a transfer is always finished here (negative = not queued any more)
+            ("sifman", 8) => u32::MAX,
+            ("sifman", 7 | 32) => {
                 // sceSifSetDma(SifDmaTransfer *t, count): {src, dest, size, attr} each (IOP -> EE)
                 for k in 0..a[1] {
                     let t = a[0] + 16 * k;
@@ -619,6 +760,9 @@ impl Kernel {
                         eprintln!("  [iop] SifSetDma {size:#x} bytes {src:#x} -> EE {dst:#x}");
                     }
                     self.ee_writes.push((dst, bytes));
+                }
+                if imp.ord == 32 && a[2] != 0 {
+                    self.dma_cbs.push((a[2], a[3]));
                 }
                 1
             }
@@ -666,9 +810,20 @@ impl Kernel {
                             eprintln!("  [spu] VoiceTrans ch {} mode {:#x}: {:#x} bytes iop {:#x} -> spu {:#x}", a[0], a[1], size, a[2], a[3]);
                         }
                         self.spu.voice_trans(a[1], &data, a[3]);
+                        self.trans_pending.push((a[0] & 1) as usize); // the end-of-transfer interrupt follows
                         size
                     }
-                    18 | 19 | 20 | 26 | 31 => {
+                    26 => {
+                        // sceSdSetTransIntrHandler(ch, func, arg): returns the previous handler
+                        let ch = (a[0] & 1) as usize;
+                        let prev = self.trans_cb[ch].0;
+                        self.trans_cb[ch] = (a[1], a[2]);
+                        if self.log {
+                            eprintln!("  [spu] SetTransIntrHandler ch {ch} func {:#x} arg {:#x}", a[1], a[2]);
+                        }
+                        prev
+                    }
+                    18 | 19 | 20 | 31 => {
                         if self.log {
                             eprintln!("  [spu] libsd.{o}({:#x}, {:#x}, {:#x}, {:#x})", a[0], a[1], a[2], a[3]);
                         }
@@ -678,26 +833,36 @@ impl Kernel {
                 }
             }
             ("timrman", 4) => {
-                self.timers.push(Timer::default());
+                if let Some(i) = self.timers.iter().position(Option::is_none) {
+                    self.timers[i] = Some(Timer::default());
+                    return i as u32 + 1;
+                }
+                self.timers.push(Some(Timer::default()));
                 self.timers.len() as u32
+            }
+            ("timrman", 6) => {
+                if let Some(timer) = self.timers.get_mut(a[0].wrapping_sub(1) as usize) {
+                    *timer = None;
+                    0
+                } else {
+                    u32::MAX
+                }
             }
             ("timrman", 20) => {
                 // (timer, compare in 36.864 MHz ticks, handler, argument)
-                if self.timers.is_empty() {
-                    self.timers.push(Timer::default());
-                }
-                let ti = (a[0] as usize).min(self.timers.len() - 1);
-                self.timers[ti] = Timer { period_us: a[1] as f64 * 1e6 / 36_864_000.0, handler: a[2], arg: a[3], running: false, next_us: 0.0 };
+                let Some(t) = self.timers.get_mut(a[0].wrapping_sub(1) as usize).and_then(Option::as_mut) else {
+                    return u32::MAX;
+                };
+                *t = Timer { period_us: a[1].max(1) as f64 * 1e6 / 36_864_000.0, handler: a[2], arg: a[3], running: false, next_us: 0.0 };
                 if self.log {
-                    eprintln!("  [iop] timer {ti}: every {:.1} us handler {:#x} arg {:#x}", self.timers[ti].period_us, a[2], a[3]);
+                    eprintln!("  [iop] timer {}: every {:.1} us handler {:#x} arg {:#x}", a[0], t.period_us, a[2], a[3]);
                 }
                 0
             }
             ("timrman", 22) | ("timrman", 23) => {
-                let ti = (a[0] as usize).min(self.timers.len().saturating_sub(1));
                 let now = self.now_us as f64;
-                if let Some(t) = self.timers.get_mut(ti) {
-                    if !t.running {
+                if let Some(t) = self.timers.get_mut(a[0].wrapping_sub(1) as usize).and_then(Option::as_mut) {
+                    if !t.running && t.period_us > 0.0 {
                         t.running = true;
                         t.next_us = now + t.period_us;
                     }
@@ -705,8 +870,7 @@ impl Kernel {
                 0
             }
             ("timrman", 24) => {
-                let ti = (a[0] as usize).min(self.timers.len().saturating_sub(1));
-                if let Some(t) = self.timers.get_mut(ti) {
+                if let Some(t) = self.timers.get_mut(a[0].wrapping_sub(1) as usize).and_then(Option::as_mut) {
                     t.running = false;
                 }
                 0
@@ -823,8 +987,30 @@ mod tests {
         cpu.wr32(0x104, 0x123400);
         cpu.wr32(0x108, 3);
         cpu.ram[0x200..0x203].copy_from_slice(&[10, 20, 30]);
-        let dma = Import { lib: "sifman".into(), ord: 8 };
+        let dma = Import { lib: "sifman".into(), ord: 7 };
         assert_eq!(kernel.do_import(&mut cpu, &dma), 1);
         assert_eq!(kernel.ee_writes, vec![(0x123400, vec![10, 20, 30])]);
+    }
+
+    #[test]
+    fn audio_clock_keeps_48khz_without_guest_timer_interrupts() {
+        let mut cpu = Iop::new();
+        let mut kernel = Kernel::new(&mut cpu, 0, 0x100000);
+        for _ in 0..60 {
+            kernel.audio_field(&mut cpu, 16_683, 10_000);
+        }
+        assert_eq!(kernel.spu.out.len(), (60 * 16_683 * 48_000u64 / 1_000_000) as usize);
+    }
+
+    #[test]
+    fn iop_heap_reuses_freed_bank_buffers_without_overlapping_stacks() {
+        let mut heap = Heap { start: 0x100000, blocks: BTreeMap::new() };
+        let stack = heap.alloc(0, 0x1000, 0).unwrap();
+        let bank = heap.alloc(1, 0x80000, 0).unwrap();
+        assert_eq!(bank + 0x80000, HEAP_END);
+        assert_eq!(heap.alloc(0, 0x80000, 0), None);
+        assert_eq!(heap.blocks.remove(&bank), Some(0x80000));
+        assert_eq!(heap.alloc(1, 0x80000, 0), Some(bank));
+        assert_eq!(heap.blocks.get(&stack), Some(&0x1000));
     }
 }

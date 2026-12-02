@@ -95,6 +95,10 @@ impl Cpu {
                     for j in 0..n {
                         self.iop[dst + j] = self.mem.rd8(src + j as u32);
                     }
+                    if crate::snd_lle::enabled() {
+                        let bytes: Vec<u8> = (0..n).map(|j| self.mem.rd8(src + j as u32)).collect();
+                        crate::snd_lle::iop_write(dst as u32, &bytes);
+                    }
                 }
                 1
             }
@@ -176,6 +180,9 @@ impl Cpu {
     pub(crate) fn stream_tick(&mut self, vblank: bool) {
         if self.stream_busy == 0 {
             return;
+        }
+        if crate::snd_lle::enabled() && crate::snd_lle::stream_pending() {
+            return; // the real driver is still delivering the data
         }
         self.stream_busy = if vblank { 0 } else { self.stream_busy - 1 };
         if self.stream_busy == 0 {
@@ -347,7 +354,24 @@ impl Cpu {
         }
         crate::snd_lle::record_rpc(&self.mem.ram, client, fno, send, ssize, rsize);
         // DL_SND_LLE=1: the game's own 989snd.irx answers (iop989); the HLE driver below is not used
-        if crate::snd_lle::enabled() && (client == 0x1bd500 || client == 0x1bd528 || client == 0x1c2040) && crate::snd_lle::rpc(&mut self.mem.ram, client, fno, send, ssize, recv, rsize) {
+        if crate::snd_lle::enabled() && (client == 0x1bd500 || client == 0x1bd528 || client == 0x1c2040)
+            && crate::snd_lle::rpc(&mut self.mem.ram, self.iso.as_ref(), client, fno, send, ssize, recv, rsize)
+        {
+            // stream-channel read (cmd 56): the real driver has read the disc and DMAed the data; the EE-side busy words
+            // are cleared the way the HLE path does it (a little later, see cid 56 below)
+            if fno == 77 && send != 0 {
+                let count = self.mem.rd32(send).min(16);
+                let mut p = send + 4;
+                for _ in 0..count {
+                    let (cid, len) = (self.mem.rd16(p) as i16, self.mem.rd16(p + 2) as i16 as i32);
+                    if cid == 56 {
+                        crate::snd_lle::stream_begin(self.mem.rd32(p + 12), self.mem.rd32(p + 8) * 2048);
+                        self.mem.wr32(0x1c2010, 0);
+                        self.stream_busy = 3;
+                    }
+                    p += 4 + ((len.max(0) as u32 + 3) & !3);
+                }
+            }
             return;
         }
         // 989snd snd_BankLoadByLoc (boot 0x12df20 fno 3, async 0x12e088 fno 0x57): the reply is the bank's IOP

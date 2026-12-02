@@ -377,6 +377,9 @@ pub mod hero_pass;
 
 pub struct Hw {
     /// The replacement hero for the next render (hero_pass.rs); taken by render_prepared.
+    /// a movie picture shown instead of the game's target (`present_movie`): texture, its bind group, size
+    pub movie: Option<(wgpu::Texture, wgpu::BindGroup, u32, u32)>,
+    pub movie_active: bool,
     pub hero: Option<hero_pass::HeroFrame>,
     hero_pass: Option<hero_pass::HeroPass>,
     anisotropy: f64,
@@ -663,7 +666,7 @@ impl Hw {
             }],
         });
         let anisotropy = std::env::var("DL_ANISO").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).clamp(1, 8) as f64;
-        Some(Hw { hero: None, hero_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, ms_date_layout, surface: surface.map(|s| (s, None)), adapter: ad, pipes: HashMap::new(), texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() })
+        Some(Hw { movie: None, movie_active: false, hero: None, hero_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, ms_date_layout, surface: surface.map(|s| (s, None)), adapter: ad, pipes: HashMap::new(), texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() })
     }
 
     fn ensure_pipeline(&mut self, k: Key) {
@@ -2030,7 +2033,8 @@ impl Hw {
         if w == 0 || h == 0 {
             return false;
         }
-        if self.surface.is_none() || !self.targets.contains_key(&self.main_fbp) {
+        let movie_on = self.movie_active && self.movie.is_some();
+        if self.surface.is_none() || (!movie_on && !self.targets.contains_key(&self.main_fbp)) {
             return false;
         }
         self.ensure_blit();
@@ -2080,12 +2084,16 @@ impl Hw {
             }
         };
         let (bgl, _, sampler) = self.blit.as_ref().unwrap();
-        let g = self.targets.get_mut(&self.main_fbp).unwrap();
-        let bg = g.window_bg.get_or_insert_with(|| self.dev.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&g.color_view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) }],
-        }));
+        let bg: &wgpu::BindGroup = if movie_on {
+            &self.movie.as_ref().unwrap().1
+        } else {
+            let g = self.targets.get_mut(&self.main_fbp).unwrap();
+            g.window_bg.get_or_insert_with(|| self.dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: bgl,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&g.color_view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) }],
+            }))
+        };
         let oview = frame.texture.create_view(&Default::default());
         let mut enc = self.dev.create_command_encoder(&Default::default());
         {
@@ -2098,12 +2106,61 @@ impl Hw {
                 multiview_mask: None,
             });
             pass.set_pipeline(&cfg.as_ref().unwrap().1);
-            pass.set_bind_group(0, &*bg, &[]);
+            pass.set_bind_group(0, bg, &[]);
+            if movie_on {
+                // the picture at 4:3 (as the TV showed it), centered, black bars around it
+                let (fw, fh) = (w as f32, h as f32);
+                let (vw, vh) = if fw / fh > 4.0 / 3.0 { (fh * 4.0 / 3.0, fh) } else { (fw, fw * 3.0 / 4.0) };
+                pass.set_viewport((fw - vw) * 0.5, (fh - vh) * 0.5, vw, vh, 0.0, 1.0);
+            }
             pass.draw(0..3, 0..1);
         }
         self.q.submit([enc.finish()]);
         self.q.present(frame);
         true
+    }
+
+    /// Shows a movie picture (RGBA8, `mw` x `mh`) in the window until the next game field is presented.
+    pub fn present_movie(&mut self, w: u32, h: u32, mw: u32, mh: u32, rgba: &[u8]) -> bool {
+        self.ensure_blit();
+        if self.movie.as_ref().is_none_or(|m| m.2 != mw || m.3 != mh) {
+            let tex = self.dev.create_texture(&wgpu::TextureDescriptor {
+                label: Some("movie"),
+                size: wgpu::Extent3d { width: mw, height: mh, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let (bgl, _, sampler) = self.blit.as_ref().unwrap();
+            let view = tex.create_view(&Default::default());
+            let bg = self.dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: bgl,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) }],
+            });
+            self.movie = Some((tex, bg, mw, mh));
+        }
+        let m = self.movie.as_ref().unwrap();
+        // the blit shader reads colors in the game target's scale (0..255 floats): u8 -> half float, exact
+        let lut: Vec<u16> = (0..256u32)
+            .map(|v| if v == 0 { 0 } else { let b = (v as f32).to_bits(); ((((b >> 23) & 0xff) - 127 + 15) << 10 | ((b >> 13) & 0x3ff)) as u16 })
+            .collect();
+        let half: Vec<u16> = rgba.iter().map(|&v| lut[v as usize]).collect();
+        self.q.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: &m.0, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            bytemuck::cast_slice(&half),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(mw * 8), rows_per_image: Some(mh) },
+            wgpu::Extent3d { width: mw, height: mh, depth_or_array_layers: 1 },
+        );
+        self.movie_active = true;
+        let ok = self.present_window(w, h);
+        if std::env::var_os("DL_MOVIE_LOG").is_some() {
+            eprintln!("movie present {mw}x{mh} in {w}x{h}: {ok}, first px {:?}", &rgba[..8]);
+        }
+        ok
     }
 
     /// The target scaled to `ow` x `oh` (linear filter, clamped to 0..255) as 0RGB words for a window.

@@ -21,6 +21,9 @@ pub mod mc;
 pub mod mem;
 pub mod snapfile;
 pub mod snd_lle;
+
+/// The host's movie player (dl-play): disc image, stream LBA, byte length, and PAL audio stream ID.
+pub static MOVIE_HOOK: std::sync::OnceLock<Box<dyn Fn(std::fs::File, u32, u32, u8) + Send + Sync>> = std::sync::OnceLock::new();
 pub mod snd989;
 pub mod spu2;
 pub mod rec;

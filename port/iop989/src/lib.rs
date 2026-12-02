@@ -122,7 +122,7 @@ impl Iop {
             let o = phoff + i * phes;
             let (ty, off, va, fsz, msz) = (u32le(elf, o), u32le(elf, o + 4) as usize, u32le(elf, o + 8), u32le(elf, o + 16) as usize, u32le(elf, o + 20) as usize);
             if ty == 0x7000_0080 {
-                gp = u32le(elf, off + 4);
+                gp = u32le(elf, off + 8);
             } else if ty == 1 {
                 let dst = (base + va) as usize;
                 self.ram[dst..dst + fsz].copy_from_slice(&elf[off..off + fsz]);
@@ -193,6 +193,31 @@ impl Iop {
             }
         }
         Ok(Module { base, entry: base + entry, gp: if gp != 0 { base + gp } else { 0 }, size: top })
+    }
+
+    /// Link already loaded import stubs to a library registered by a guest IRX.
+    fn link_exports(&mut self, table: u32) -> bool {
+        let Some(table) = self.ram.get(table as usize..) else { return false };
+        if table.len() < 24 || u32le(table, 0) != 0x41c0_0000 {
+            return false;
+        }
+        let name = &table[12..20];
+        let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+        let exports: Vec<_> = table[20..].chunks_exact(4).take(256)
+            .map(|w| u32le(w, 0)).take_while(|&target| target != 0).collect();
+        let links: Vec<_> = self.stubs.iter().filter_map(|(&pc, imp)| {
+            if imp.lib.as_bytes() != name {
+                return None;
+            }
+            let target = *exports.get(imp.ord as usize)?;
+            (target < RAM_SIZE as u32 && target & 3 == 0).then_some((pc, target))
+        }).collect();
+        for (pc, target) in links {
+            self.wr32(pc, 0x0800_0000 | (target >> 2));
+            self.wr32(pc + 4, 0);
+            self.stubs.remove(&pc);
+        }
+        true
     }
 
     pub fn set_args(&mut self, a: [u32; 4]) {

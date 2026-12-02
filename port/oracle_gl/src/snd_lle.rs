@@ -2,12 +2,12 @@
 //! (snd989). The EE's RPC calls to the sound servers are forwarded to it, its SIF DMA writes land in EE memory, and
 //! its SPU2 output (48 kHz stereo) is queued in `SAMPLES` for the host's audio device.
 //!
-//! The module's bytes are taken from (in this order): the file named by DL_989SND, `../Unpacked/eu_full/globals/misc/irx/
-//! 989snd.bin`, or the copy of it the game loaded into EE memory (scan for the module name).
+//! In a cold boot the modules come from the player's disc. DL_989SND can replace the main module for diagnostics.
 
 use iop989::kernel::Kernel;
 use iop989::Iop;
 use std::collections::VecDeque;
+use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Mutex, OnceLock};
 
 /// 48 kHz stereo frames the host's audio device takes from (the device callback runs on another thread).
@@ -24,18 +24,66 @@ struct Lle {
 }
 
 static LLE: Mutex<Option<Lle>> = Mutex::new(None);
+/// Bytes of the stream-channel read (cmd 56) the driver has still to DMA to the EE: (first EE address, end address, bytes left)
+static STREAM: Mutex<Option<(u32, u32, i64)>> = Mutex::new(None);
+
+/// An EE -> IOP DMA (the game's sceSifSetDma): the bytes land in the real driver's IOP RAM.
+pub fn iop_write(dst: u32, bytes: &[u8]) {
+    if let Some(l) = LLE.lock().unwrap().as_mut() {
+        if std::env::var("DL_SND_LLE_LOG").is_ok() {
+            eprintln!("snd_lle: EE->IOP DMA {dst:#x} {} bytes {:02x?}", bytes.len(), &bytes[..bytes.len().min(16)]);
+        }
+        for (i, b) in bytes.iter().enumerate() {
+            l.cpu.wr8((dst & 0x1f_ffff) + i as u32, *b);
+        }
+    }
+}
+
+pub fn stream_begin(dest: u32, bytes: u32) {
+    *STREAM.lock().unwrap() = Some((dest & 0x01ff_ffff, (dest & 0x01ff_ffff) + bytes, bytes as i64));
+}
+
+/// True while the driver is still delivering the data of a stream read.
+pub fn stream_pending() -> bool {
+    STREAM.lock().unwrap().as_ref().is_some_and(|s| s.2 > 0)
+}
 
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DL_SND_LLE").is_ok_and(|v| v != "0"))
 }
 
-fn module_bytes(ee: &[u8]) -> Option<Vec<u8>> {
-    if let Ok(p) = std::env::var("DL_989SND") {
-        if let Ok(b) = std::fs::read(&p) {
-            return Some(b);
-        }
+fn disc_modules(iso: &mut std::fs::File) -> Option<(Vec<u8>, Vec<u8>)> {
+    // PAL sector 1001 contains the global WAD headers. The misc header's IRX pair is a relative sector range.
+    const SECTOR: u64 = 2048;
+    let mut misc = [0; 0x18];
+    iso.seek(SeekFrom::Start(1001 * SECTOR + 0x648)).ok()?;
+    iso.read_exact(&mut misc).ok()?;
+    let word = |data: &[u8], at: usize| {
+        data.get(at..at + 4).map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+    };
+    if word(&misc, 0)? != 0x50 {
+        return None;
     }
+    let start = u64::from(word(&misc, 4)?) + u64::from(word(&misc, 0x10)?);
+    let sectors = word(&misc, 0x14)?;
+    if !(1..=2048).contains(&sectors) {
+        return None;
+    }
+    let mut compressed = vec![0; sectors as usize * SECTOR as usize];
+    iso.seek(SeekFrom::Start(start * SECTOR)).ok()?;
+    iso.read_exact(&mut compressed).ok()?;
+    let irx = crate::wad::decompress(&compressed).ok()?;
+    let module = |at| {
+        let start = u64::from(word(&irx, at)?);
+        let size = u64::from(word(&irx, at + 4)?);
+        let data = irx.get(start as usize..(start + size) as usize)?;
+        data.starts_with(b"\x7fELF").then(|| data.to_vec())
+    };
+    Some((module(0x38)?, module(0xc0)?))
+}
+
+fn fallback_module(ee: &[u8]) -> Option<Vec<u8>> {
     for p in ["../Unpacked/eu_full/globals/misc/irx/989snd.bin", "Unpacked/eu_full/globals/misc/irx/989snd.bin"] {
         if let Ok(b) = std::fs::read(p) {
             return Some(b);
@@ -59,16 +107,38 @@ fn module_bytes(ee: &[u8]) -> Option<Vec<u8>> {
     ee.get(start..start + size).map(|s| s.to_vec())
 }
 
-fn boot(ee: &[u8]) -> Option<Lle> {
-    let elf = module_bytes(ee)?;
+fn boot(ee: &[u8], iso: Option<&std::fs::File>) -> Option<Lle> {
+    let mut iso = iso.and_then(|disc| disc.try_clone().ok());
+    let disc = iso.as_mut().and_then(disc_modules);
+    let override_elf = std::env::var_os("DL_989SND").and_then(|path| std::fs::read(path).ok());
+    let (main, extension) = match disc {
+        Some((main, extension)) => (override_elf.unwrap_or(main), Some(extension)),
+        None => (override_elf.or_else(|| fallback_module(ee))?, None),
+    };
     let mut cpu = Iop::new();
-    let m = cpu.load_irx(&elf, 0x40000).ok()?;
+    let m = cpu.load_irx(&main, 0x40000).ok()?;
+    // Load both images before snd989 registers its exports. astrm imports those exports.
+    let extension = extension.and_then(|elf| {
+        let base = (m.base + m.size + 63) & !63;
+        cpu.load_irx(&elf, base).ok()
+    });
     let mut k = Kernel::new(&mut cpu, m.gp, 0x100000);
     k.log = std::env::var("DL_SND_LLE_LOG").is_ok();
-    k.iso = std::env::var("ORACLE_ISO").ok().and_then(|p| std::fs::File::open(p).ok());
+    k.iso = iso;
     k.spawn_boot(m.entry, 0x1f_0000);
     let e = k.pump(&mut cpu, 50_000_000);
     eprintln!("snd_lle: 989snd started ({e:?}), {} servers", k.servers.len());
+    // the module init (fno 0, flags 0): the game's cold boot never sends it over SIF, and without it the driver has no semaphores
+    // (WaitSema -1 -> "989snd Error cause 32" -> it shuts itself down)
+    let init = k.rpc(&mut cpu, 0x123456, 0, &[0u8; 4], 12);
+    eprintln!("snd_lle: init fno 0 -> {}", if init.is_some() { "ok" } else { "FAILED" });
+    if let Some(module) = extension {
+        k.spawn_module(module.entry, module.gp, 0x1f_0000);
+        let result = k.pump(&mut cpu, 50_000_000);
+        eprintln!("snd_lle: astrm started ({result:?})");
+    } else {
+        eprintln!("snd_lle: astrm module unavailable");
+    }
     Some(Lle { cpu, k, us_acc: 0.0, rpcs: 0, failed: false })
 }
 
@@ -76,6 +146,12 @@ fn apply_dma(l: &mut Lle, ee: &mut [u8]) {
     for (dst, bytes) in l.k.ee_writes.drain(..) {
         if l.k.log {
             eprintln!("snd_lle: SIF DMA -> EE {dst:#x} {} bytes {:02x?}", bytes.len(), &bytes[..bytes.len().min(16)]);
+        }
+        if let Some(st) = STREAM.lock().unwrap().as_mut() {
+            let d = dst & 0x01ff_ffff;
+            if d >= st.0 && d < st.1 {
+                st.2 -= bytes.len() as i64;
+            }
         }
         let a = (dst & 0x01ff_fff0) as usize;
         if a + bytes.len() <= ee.len() {
@@ -87,14 +163,14 @@ fn apply_dma(l: &mut Lle, ee: &mut [u8]) {
 /// An EE RPC call to a 989snd client. `client` 0x1bd500 = the command client (sid 0x123456), the bank clients
 /// 0x1bd528 / 0x1c2040 = the loading server (sid 0x123457). True when it was answered here.
 #[allow(clippy::too_many_arguments)]
-pub fn rpc(ee: &mut [u8], client: u32, fno: u32, send: u32, ssize: u32, recv: u32, rsize: u32) -> bool {
+pub fn rpc(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, send: u32, ssize: u32, recv: u32, rsize: u32) -> bool {
     static BOOT_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if BOOT_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
     let mut g = LLE.lock().unwrap();
     if g.is_none() {
-        *g = boot(ee);
+        *g = boot(ee, iso);
         if g.is_none() {
             // once: the HLE driver answers from here on
             BOOT_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -112,13 +188,19 @@ pub fn rpc(ee: &mut [u8], client: u32, fno: u32, send: u32, ssize: u32, recv: u3
     } else {
         Vec::new()
     };
+    l.k.ee_base = ee.as_ptr() as usize;
+    l.k.ee_len = ee.len();
     let out = l.k.rpc(&mut l.cpu, sid, fno, &data, rsize as usize);
+    l.k.ee_base = 0;
     l.rpcs += 1;
     if std::env::var("DL_SND_LLE_LOG").is_ok() {
         eprintln!("snd_lle: rpc sid {sid:#x} fno {fno} ({} bytes in, {rsize} out) -> {}", data.len(), if out.is_some() { "ok" } else { "FAILED" });
     }
     match out {
         Some(b) => {
+            if std::env::var("DL_SND_LLE_LOG").is_ok() {
+                eprintln!("snd_lle:   reply {:02x?} send {:02x?}", &b[..b.len().min(16)], &data[..data.len().min(24)]);
+            }
             if recv != 0 && rsize > 0 {
                 let a = (recv & 0x01ff_ffff) as usize;
                 let mut b = b;
@@ -133,7 +215,9 @@ pub fn rpc(ee: &mut [u8], client: u32, fno: u32, send: u32, ssize: u32, recv: u3
         }
         None => {
             // the server did not finish: give the game the neutral reply (-1 framing) and stop forwarding
-            eprintln!("snd_lle: rpc failed, sound off from here");
+            let command = (fno == 77).then(|| data.get(4..8)).flatten();
+            eprintln!("snd_lle: RPC {fno} failed (batch command {command:02x?}); falling back to HLE");
+            *STREAM.lock().unwrap() = None;
             l.failed = true;
             return false;
         }
@@ -152,10 +236,38 @@ pub fn field(ee: &mut [u8], hz: f64) {
     l.us_acc += 1e6 / hz;
     let us = l.us_acc as u64;
     l.us_acc -= us as f64;
-    l.k.advance(us);
-    l.k.fire_timers(&mut l.cpu);
-    let _ = l.k.pump(&mut l.cpu, 20_000_000);
+    let _ = l.k.audio_field(&mut l.cpu, us, 20_000_000);
     apply_dma(l, ee);
+    if let Ok(path) = std::env::var("DL_SND_WAV") {
+        // debug: the whole output into a WAV (rewritten every 120 fields)
+        static WAV: Mutex<(Vec<i16>, u32)> = Mutex::new((Vec::new(), 0));
+        let mut w = WAV.lock().unwrap();
+        for (a, b) in l.k.spu.out.iter() {
+            w.0.push(*a);
+            w.0.push(*b);
+        }
+        w.1 += 1;
+        if w.1 % 120 == 0 {
+            let n = (w.0.len() * 2) as u32;
+            let mut f = Vec::with_capacity(44 + n as usize);
+            f.extend_from_slice(b"RIFF");
+            f.extend_from_slice(&(36 + n).to_le_bytes());
+            f.extend_from_slice(b"WAVEfmt ");
+            f.extend_from_slice(&16u32.to_le_bytes());
+            f.extend_from_slice(&1u16.to_le_bytes());
+            f.extend_from_slice(&2u16.to_le_bytes());
+            f.extend_from_slice(&48000u32.to_le_bytes());
+            f.extend_from_slice(&(48000u32 * 4).to_le_bytes());
+            f.extend_from_slice(&4u16.to_le_bytes());
+            f.extend_from_slice(&16u16.to_le_bytes());
+            f.extend_from_slice(b"data");
+            f.extend_from_slice(&n.to_le_bytes());
+            for v in &w.0 {
+                f.extend_from_slice(&v.to_le_bytes());
+            }
+            let _ = std::fs::write(&path, f);
+        }
+    }
     if !l.k.spu.out.is_empty() {
         let mut q = SAMPLES.lock().unwrap();
         q.extend(l.k.spu.out.drain(..));

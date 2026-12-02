@@ -50,9 +50,7 @@ fn main() {
     }
     // run the clock for some fields: 4 timer ticks per field
     for f in 0..6 {
-        k.advance(16_683);
-        k.fire_timers(&mut cpu);
-        let e = k.pump(&mut cpu, 5_000_000);
+        let e = k.audio_field(&mut cpu, 16_683, 5_000_000);
         eprintln!("field {f}: {e:?} t={} us", k.now_us);
         if e == RunEnd::Halted { break; }
     }

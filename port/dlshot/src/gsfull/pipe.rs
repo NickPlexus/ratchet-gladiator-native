@@ -239,6 +239,8 @@ impl Stage {
 struct CaptureSlot {
     pending: Option<super::gs::Capture>,
     closed: bool,
+    /// a movie picture (RGBA8, w, h) for the window; the host's movie player (dl-play) fills it
+    movie: Option<(u32, u32, Vec<u8>)>,
 }
 
 /// The GS-full threads' shared state.
@@ -279,6 +281,28 @@ impl GsFull {
             self.capture_ready.notify_one();
         }
         cap
+    }
+
+    /// Hands a movie picture to the GPU thread (it replaces one that was not taken yet).
+    pub fn push_movie(&self, w: u32, h: u32, rgba: Vec<u8>) {
+        if let Ok(mut slot) = self.caps.lock() {
+            slot.movie = Some((w, h, rgba));
+            self.capture_ready.notify_all();
+        }
+    }
+
+    /// Like `wait_capture`, but a movie picture ends the wait too (`Err(picture)`).
+    pub fn wait_capture_or_movie(&self) -> Result<Option<super::gs::Capture>, (u32, u32, Vec<u8>)> {
+        let Ok(slot) = self.caps.lock() else { return Ok(None) };
+        let Ok(mut slot) = self.capture_ready.wait_while(slot, |slot| slot.pending.is_none() && slot.movie.is_none() && !slot.closed) else { return Ok(None) };
+        if let Some(m) = slot.movie.take() {
+            return Err(m);
+        }
+        let cap = slot.pending.take();
+        if cap.as_ref().is_some_and(|cap| self.no_frame_drop || cap.gif_dump.is_some()) {
+            self.capture_ready.notify_one();
+        }
+        Ok(cap)
     }
 
     pub fn recycle_capture(&self, mut cap: super::gs::Capture) {

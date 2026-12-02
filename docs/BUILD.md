@@ -49,6 +49,9 @@ $env:DL_MSAA = 4; $env:DL_ANISO = 4; $env:DL_BORDERLESS = 1
 | `DL_BORDERLESS`, `DL_MONITOR` | borderless full screen, which monitor |
 | `DL_DISPLAY_GAIN` | brightness of dark areas (1 = original) |
 | `DL_MOUSE` | mouse sensitivity |
+| `DL_SND_LLE` | use the disc's 989snd and astrm drivers. Enabled for new PAL disc sessions in `dl-play`. Set `0` for the diagnostic sound stub or `1` to replay a recording made with live sound |
+| `DL_NO_MOVIES` | set `1` to skip PSS movies |
+| `DL_MOVIE_TRACK` | override the movie's in-game language selection with a track index from 0 to 4 |
 | `DL_DATA_DIR` | where saves go (default `%APPDATA%\Gladiator`) |
 | `DL_PCSX2_HD_DIR` | folder with a PCSX2-format texture replacement pack (default: a `replacements` folder next to `dl-play.exe`); the release has a ready pack, `replacements-hd-pack.zip` (community work, not ours): unpack it next to the game |
 | `DL_HD_DIR` | folder with our own PNG-by-id replacements (`port/tools/hd_texture_pack.py`) |

@@ -22,9 +22,38 @@ ret 13bd50 7
 ret 13be88 1
 ret 13bbd0 0
 # OVERLAY rules (the front end at 0x3c7e00+; a level has other code at the same addresses): guarded by an FNV-1a hash of the code
-# FMV player of the front end (0x4efef8): without it the logo movie loop retries reading LBA 0x8fd forever
+# FMV player in the front end and PAL map overlays. Every copy has the same 0x40-byte prologue.
+# The host plays the movie. Headless runs return 1 to skip it because they have no movie sink.
 guard 4efef8 4efef8 40 88fa55bc
-ret 4efef8 1
+movie 4efef8
+guard 6418f0 6418f0 40 88fa55bc
+movie 6418f0
+guard 5f1360 5f1360 40 88fa55bc
+movie 5f1360
+guard 5f0f08 5f0f08 40 88fa55bc
+movie 5f0f08
+guard 6178f0 6178f0 40 88fa55bc
+movie 6178f0
+guard 5e94e0 5e94e0 40 88fa55bc
+movie 5e94e0
+guard 5dc490 5dc490 40 88fa55bc
+movie 5dc490
+guard 5f4208 5f4208 40 88fa55bc
+movie 5f4208
+guard 5feb40 5feb40 40 88fa55bc
+movie 5feb40
+guard 5eb968 5eb968 40 88fa55bc
+movie 5eb968
+guard 605188 605188 40 88fa55bc
+movie 605188
+guard 5fee80 5fee80 40 88fa55bc
+movie 5fee80
+guard 60f600 60f600 40 88fa55bc
+movie 60f600
+guard 684738 684738 40 88fa55bc
+movie 684738
+guard 5a8958 5a8958 40 88fa55bc
+movie 5a8958
 # the menus read the active pad through the global pointer 0x21de54 (0 after a cold boot; savestates have 0x1ee680)
 guard 490ee0 490ee0 20 2306df39
 w32 490ee0 21de54 1ee680

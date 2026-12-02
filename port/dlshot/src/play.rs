@@ -94,11 +94,12 @@ fn start_audio() -> Option<cpal::Stream> {
         )
         .ok()?;
     stream.play().ok()?;
-    eprintln!("audio: device {rate} Hz, {channels} channels (DL_SND_LLE)");
+    eprintln!("audio: device {rate} Hz, {channels} channels");
     Some(stream)
 }
 
 mod hero_skin;
+mod movie;
 
 /// DL_HERO_SKIN: hero poses snapshotted on the game thread, keyed by the field's EE-ready instant (FieldTiming::ee_ready), for the GPU thread.
 static HERO_POSES: std::sync::Mutex<std::collections::VecDeque<(Instant, hero_skin::Pose)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -141,6 +142,34 @@ fn monitor_nth(n: usize) -> Option<windows_sys::Win32::Graphics::Gdi::HMONITOR> 
     let mut v: Vec<HMONITOR> = Vec::new();
     unsafe { EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(push), &mut v as *mut _ as LPARAM) };
     v.get(n).copied()
+}
+
+fn movie_skip(hwnd: usize, live_input: bool) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_ESCAPE, VK_F4, VK_MENU, VK_RETURN, VK_SPACE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetForegroundWindow, PeekMessageW, TranslateMessage, PM_REMOVE, WM_CLOSE,
+    };
+    unsafe {
+        let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+        let mut msg = std::mem::zeroed();
+        while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            if msg.message == WM_CLOSE {
+                return true;
+            }
+        }
+        let focused = GetForegroundWindow() == hwnd;
+        if focused && GetAsyncKeyState(VK_MENU as i32) < 0 && GetAsyncKeyState(VK_F4 as i32) < 0 {
+            return true;
+        }
+        focused && live_input && (
+            [VK_RETURN, VK_SPACE, VK_ESCAPE].iter().any(|&key| GetAsyncKeyState(key as i32) < 0)
+                || gamepad::poll(true).is_some_and(|pad| pad.buttons & (gamepad::START | 0x40) != 0)
+        )
+    }
 }
 
 struct Input {
@@ -316,6 +345,13 @@ fn run() {
     }
     let mut cpu: Cpu = if cold {
         let (mut c, k) = ee_oracle::cold::boot(&state, "stubs.txt", std::env::var("COLD_HOOKS").ok().as_deref()).expect("cold boot");
+        // Existing input recordings can select the audio backend they were captured with.
+        if ee_oracle::ver::disc() == ee_oracle::ver::Disc::Gladiator
+            && std::env::var_os("DL_SND_LLE").is_none()
+            && std::env::var_os("DL_PADLOG").is_none()
+        {
+            std::env::set_var("DL_SND_LLE", "1");
+        }
         c.cold = Some(Box::new(k));
         ee_oracle::cold::install(&mut c, true);
         c.mc.blank_default = true;
@@ -377,7 +413,7 @@ fn run() {
         }
     }
     gw.0.set_cursor_visibility(false);
-    let _audio = if ee_oracle::snd_lle::enabled() { start_audio() } else { None };
+    let _audio = start_audio();
     let mut buf = vec![0u32; W * H];
     let mut wbuf = vec![0u32; DW * H];
     // Target resolution is independent of the window's output resolution.
@@ -387,6 +423,64 @@ fn run() {
     // GPU renderer on its own thread: takes the newest captured field, draws it, publishes the 1920 x 1080 picture
     let gpu_out: std::sync::Arc<std::sync::Mutex<(Vec<u32>, u64, f64)>> = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), 0, 0.0)));
     let use_gpu = full.gpu;
+    // The host plays PSS movies on the GPU path. DL_NO_MOVIES=1 skips them.
+    if use_gpu && !std::env::var_os("DL_NO_MOVIES").is_some_and(|v| v != "0") {
+        let movie_full = full.clone();
+        let hwnd = gw.0.get_window_handle() as usize;
+        let override_track = std::env::var("DL_MOVIE_TRACK").ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .and_then(|index| [0, 2, 3, 4, 5].get(index).copied());
+        let live_input = std::env::var_os("DL_PADLOG").is_none();
+        let _ = ee_oracle::MOVIE_HOOK.set(Box::new(move |iso, lba, length, track| {
+            let track = override_track.unwrap_or(track);
+            eprintln!("movie: LBA {lba:#x}, {length} bytes, audio stream {track}");
+            ee_oracle::snd_lle::SAMPLES.lock().unwrap().clear();
+            let wav = std::sync::Mutex::new(Vec::<(i16, i16)>::new());
+            let dump = std::env::var_os("DL_MOVIE_WAV");
+            let (pictures, skipped) = movie::play(
+                iso,
+                lba,
+                length,
+                track,
+                &|p| movie_full.push_movie(p.w, p.h, p.rgba),
+                &|s| {
+                    if let Ok(mut q) = ee_oracle::snd_lle::SAMPLES.lock() {
+                        q.extend(s.iter().copied());
+                    }
+                    if dump.is_some() {
+                        wav.lock().unwrap().extend_from_slice(s);
+                    }
+                },
+                &mut || movie_skip(hwnd, live_input),
+            );
+            if skipped {
+                ee_oracle::snd_lle::SAMPLES.lock().unwrap().clear();
+            }
+            eprintln!("movie: LBA {lba:#x} presented {pictures} pictures, skipped={skipped}");
+            if let Some(path) = dump {
+                let w = wav.lock().unwrap();
+                let n = (w.len() * 4) as u32;
+                let mut f = Vec::with_capacity(44 + n as usize);
+                f.extend_from_slice(b"RIFF");
+                f.extend_from_slice(&(36 + n).to_le_bytes());
+                f.extend_from_slice(b"WAVEfmt ");
+                f.extend_from_slice(&16u32.to_le_bytes());
+                f.extend_from_slice(&1u16.to_le_bytes());
+                f.extend_from_slice(&2u16.to_le_bytes());
+                f.extend_from_slice(&48000u32.to_le_bytes());
+                f.extend_from_slice(&(48000u32 * 4).to_le_bytes());
+                f.extend_from_slice(&4u16.to_le_bytes());
+                f.extend_from_slice(&16u16.to_le_bytes());
+                f.extend_from_slice(b"data");
+                f.extend_from_slice(&n.to_le_bytes());
+                for (l, r) in w.iter() {
+                    f.extend_from_slice(&l.to_le_bytes());
+                    f.extend_from_slice(&r.to_le_bytes());
+                }
+                let _ = std::fs::write(path, f);
+            }
+        }));
+    }
     if use_gpu {
         let (full, out) = (full.clone(), gpu_out.clone());
         // the GPU thread draws into the game window's swapchain (minifb keeps the window and the input)
@@ -478,11 +572,20 @@ fn run() {
                     let (cap, frame, hero, prepared_at) = if let Some(rx) = &prepared {
                         let Ok(packet) = rx.recv() else { break };
                         packet
-                    } else if let Some(cap) = full.wait_capture() {
-                        (cap, None, None, None)
                     } else {
-                        break;
+                        match full.wait_capture_or_movie() {
+                            Ok(Some(cap)) => (cap, None, None, None),
+                            Ok(None) => break,
+                            Err((mw, mh, rgba)) => {
+                                // a movie picture: shown instead of the game's target until the next field arrives
+                                let mut rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd as _, &mut rc) };
+                                h.present_movie((rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32, mw, mh, &rgba);
+                                continue;
+                            }
+                        }
                     };
+                    h.movie_active = false;
                     if init.is_none() {
                         init = full.take_init();
                     }

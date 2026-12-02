@@ -107,6 +107,8 @@ pub struct Kernel {
     pub threads: Vec<(u32, u32, u32)>,
     pub heap_end: u32,
     pub rules_ret: HashMap<u32, u64>,
+    /// `movie PC`: the movie player. The host handles the disc stream (a0 = LBA, a1 = byte length).
+    pub rules_movie: std::collections::HashSet<u32>,
     pub rules_w32: HashMap<u32, Vec<(u32, u32)>>,
     pub rules_jmp: HashMap<u32, u32>,
     /// `guard PC ADDR LEN FNV32`: the rules at PC apply only while the LEN bytes at ADDR hash (FNV-1a) to FNV32. For rules in
@@ -196,6 +198,9 @@ pub fn read_hooks(t: &str, k: &mut Kernel, hooked: &mut [bool]) {
         match w[0] {
             "ret" => {
                 k.rules_ret.insert(pc, h(w[2]) as u64);
+            }
+            "movie" => {
+                k.rules_movie.insert(pc);
             }
             "w32" => k.rules_w32.entry(pc).or_default().push((h(w[2]), h(w[3]))),
             "jmp" => {
@@ -617,6 +622,18 @@ fn stub_k(c: &mut Cpu, k: &mut Kernel, pc: u32) -> bool {
                 let base = c.g(r) as u32;
                 c.mem.wr32(base.wrapping_add(off), v);
             }
+        }
+        if k.rules_movie.contains(&pc) {
+            if let (Some(hook), Some(iso)) = (crate::MOVIE_HOOK.get(), c.iso.as_ref().and_then(|f| f.try_clone().ok())) {
+                let track = match c.mem.rd8(0x171e75) {
+                    id @ (2..=5) => id,
+                    // The English and Russian modes use the English audio stream.
+                    _ => 0,
+                };
+                hook(iso, c.g(4) as u32, c.g(5) as u32, track);
+            }
+            ret(c, 1);
+            return true;
         }
         if let Some(&v) = k.rules_ret.get(&pc) {
             ret(c, v);

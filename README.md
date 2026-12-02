@@ -11,11 +11,12 @@
 ### The game
 - **Boots straight from your disc image**: logos, main menu, new game, difficulty, levels. No BIOS, no savestates, no emulator.
 - **The whole single-player game is playable**: story levels, arena challenges, vendor, in-engine cutscenes, pause menu.
-- **FMV movies work**; they are switched off for now to keep testing simple.
+- **Sound and movies in the source build.** The original PAL 989snd and astrm modules are loaded from the disc image. Audio was tested in the menu, during the ship sequence and in the first arena. PAL cutscenes play through the host's MPEG-2 player.
 - **60 FPS** in the game's own 60 Hz mode, switched on at boot even on the PAL disc; frame pacing at 59.94 Hz. In the latest test the heaviest arena scenes held 57–65 FPS.
 - **Native 16:9** (the game's own widescreen mode).
 - **Persistent saves**: the memory card is a file in `%APPDATA%\Gladiator\saves`, written atomically with a backup copy.
 - **Keyboard and mouse**: mouse camera, mouse released in menus, borderless full screen on the monitor of your choice, sharp on high-DPI screens, Alt+F4.
+- **Gamepad input for player one** through SDL2, with both sticks, buttons and triggers.
 - **Russian as a sixth language** (see below).
 
 ### The code
@@ -77,16 +78,14 @@ Requirements: Windows 10/11 x64, a Direct3D 12 or Vulkan GPU (tested on an RX 57
 
 ## Not done yet
 
-- **Music and sound**: the game's 989snd driver is being brought up natively (the test bench above); the game is silent for now.
 - **Shadows** are not finished: they can look rough, and rare graphical glitches still happen.
 - **Rare skeleton twitches**: once in a while Ratchet's pose breaks for a single frame on a sharp camera turn.
-- **Gamepads**: keyboard and mouse only for now.
 - **Multiplayer, co-op and split-screen** have not been tested yet.
 - **USA and Japan discs**: only the EU disc (SCES-53285) for now.
 
 ## Plans
 
-- **Sound and music**, then FMV movies back on.
+- **Full campaign audio validation**, including later cutscenes and level transitions.
 - **Modern lighting**: a switchable, more realistic look with soft shadows, reflections and local lights, drawn from the game's own scene data.
 - **Many more skins**: the game's multiplayer skins in the story, models from other Ratchet & Clank games, a skin menu.
 - **Subtitles where the game has none**: arena hosts, Clank's hints, the side stories.
