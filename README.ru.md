@@ -109,6 +109,7 @@
 
 ## Благодарности
 
+- **[Codex](https://github.com/codex)** (агент OpenAI) помог с подменой HD-текстур, поддержкой геймпадов, исправлениями звука и катсцен, тестами кампании и выпуском сборки для Windows.
 - **[rac-rs](https://github.com/AsobiCodes/rac-rs)** (AsobiCodes, GPL-3.0): рантайм и рекомпилятор, из которых вырос порт.
 - **[OpenRAC](https://github.com/OpenRAC/rac4-decomp)**: их декомпиляция Deadlocked дала список функций, который мы перенесли на PAL.
 - **PCSX2**: эталон поведения PS2.

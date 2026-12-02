@@ -120,6 +120,7 @@ A complete Russian translation added as a sixth language: menus, HUD, subtitles,
 
 ## Credits
 
+- **[Codex](https://github.com/codex)** (OpenAI coding agent) helped with HD texture replacement, player-one gamepad support, audio and cutscene fixes, campaign testing, and the Windows release.
 - **[rac-rs](https://github.com/AsobiCodes/rac-rs)** (AsobiCodes, GPL-3.0): the runtime and recompiler this port grew from.
 - **[OpenRAC](https://github.com/OpenRAC/rac4-decomp)**: their Deadlocked decompilation gave us the function list we mapped to PAL.
 - **PCSX2**: the reference for PS2 behaviour.
