@@ -9,7 +9,8 @@ struct St {
     // 19 lcm, 20-21 L, 22-24 mxl, 25-27 mmin, 28 mmag, 29 fba, 30 texture = the target, 31 (with 30) PSMT8H through a palette
     a: vec4<u32>, // flags, K (i32 x 16), tw, th
     b: vec4<u32>, // wms, wmt, minu, maxu
-    c: vec4<u32>, // minv, maxv, fogcol rgb, palette index (low 16), manual blend / COLCLAMP / PABE (16-18), shadow alignment (19)
+    c: vec4<u32>, // minv, maxv, fogcol rgb, aux flags
+    // c.w low 16: palette index or 16-bit target TA0/TA1. Bits 23/24 for a target read: 16-bit format / AEM.
 };
 
 @group(0) @binding(0) var<storage, read> sts: array<St>;
@@ -88,6 +89,14 @@ fn texel(s: St, x: i32, y: i32, lv: u32) -> vec4<f32> {
             // PSMT8H: the target's alpha byte is the palette index
             let e = cluts[(s.c.w & 65535u) * 256u + (u32(g.a) & 255u)];
             return vec4<f32>(f32(e & 255u), f32((e >> 8u) & 255u), f32((e >> 16u) & 255u), f32(e >> 24u));
+        }
+        if (s.c.w & (1u << 23u)) != 0u {
+            let rgb = vec3<u32>(clamp(g.rgb, vec3<f32>(0.0), vec3<f32>(255.0))) & vec3<u32>(248u);
+            let ta0 = s.c.w & 255u;
+            let ta1 = (s.c.w >> 8u) & 255u;
+            let zero_alpha = (s.c.w & (1u << 24u)) != 0u && all(rgb == vec3<u32>(0u));
+            let alpha = select(select(ta0, 0u, zero_alpha), ta1, g.a >= 128.0);
+            return vec4<f32>(vec3<f32>(rgb), f32(alpha));
         }
         return g;
     }
@@ -189,7 +198,7 @@ fn sample_hd_rgb(s: St, uv: vec2<f32>, lv: u32, bil: bool) -> vec3<f32> {
 
 fn sample_lv(s: St, pu: f32, pv: f32, lv: u32, bil: bool) -> vec4<f32> {
     // A scaled target with clamped wrap modes is sampled at its own resolution.
-    if (s.a.x & (3u << 30u)) == (1u << 30u) && src_scale(s) > 1u && (s.b.x == 1u || s.b.x == 2u) && (s.b.y == 1u || s.b.y == 2u) {
+    if (s.a.x & (3u << 30u)) == (1u << 30u) && (s.c.w & (1u << 23u)) == 0u && src_scale(s) > 1u && (s.b.x == 1u || s.b.x == 2u) && (s.b.y == 1u || s.b.y == 2u) {
         return sample_target_hi(s, pu, pv, bil);
     }
     let uv = vec2<f32>(pu, pv) * (1.0 / f32(1u << lv));

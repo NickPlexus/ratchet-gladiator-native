@@ -206,6 +206,41 @@ pub struct Target {
     pub h: u32,
 }
 
+// On PAL discs in 60 Hz widescreen mode the single-player radar bezel arrives
+// in the upper half of the 416-line buffer. Its map and markers are already
+// positioned correctly. Match the first triangle of the fixed HUD mesh so
+// unrelated HUD draws, 50 Hz and alternative radar layouts are left alone.
+fn misplaced_radar_bezel(cap: &Capture, target: Target) -> [Option<u32>; 2] {
+    let mut states = [None; 2];
+    if target.w != 512 || target.h != 416 {
+        return states;
+    }
+    let first_triangles = [
+        [(36240, 31406), (36240, 31440), (35728, 31440)],
+        [(35352, 32328), (35352, 31794), (35288, 31863)],
+    ];
+    for (ty, vertices, state) in cap.prims.iter().rev() {
+        if !matches!(ty, 3..=5) || vertices[0].z != u32::MAX {
+            continue;
+        }
+        let Some(layer) = first_triangles.iter().position(|triangle| {
+            vertices.iter().zip(triangle).all(|(v, &(x, y))| v.x == x && v.y == y && v.z == u32::MAX)
+        }) else { continue };
+        let regs = &cap.states[*state as usize];
+        let context = ((regs[0] >> 9) & 1) as usize;
+        if regs[0] & 0x7ff == 0x44
+            && reg(regs, 0x4c + context) & 0x1ff == u64::from(target.fbp)
+            && reg(regs, 0x18 + context) == 0x7300_0000_7000
+        {
+            states[layer] = Some(*state);
+            if states.iter().all(Option::is_some) {
+                break;
+            }
+        }
+    }
+    states
+}
+
 #[derive(Default, Debug)]
 pub struct Stats {
     pub prims: u32,
@@ -842,14 +877,26 @@ impl Hw {
             && lim.is_none() && show.is_none() && run_under && exact_under;
         let mut draws: Vec<Draw> = Vec::with_capacity(cap.states.len() * 2);
         let mut pend: Option<(u32, Draw)> = None;
-        // targets drawn this field: FBP -> (FBW, rows), PSMCT32/24 only; the main one is `t`
+        // Offscreen 16-bit surfaces only need a GPU target when they are also
+        // sampled as 16-bit textures, for example by the heat haze pass.
+        let mut sampled_16 = [false; 512];
+        for st in &cap.states {
+            let context = ((st[0] >> 9) & 1) as usize;
+            let tex0 = reg(st, 0x06 + context);
+            let base = (tex0 & 0x3fff) as usize;
+            if st[0] & 0x10 != 0 && base % 32 == 0 && matches!((tex0 >> 20) & 0x3f, 0x02 | 0x0a) {
+                sampled_16[base / 32] = true;
+            }
+        }
+        // Targets drawn this field: FBP -> (FBW, rows).
         let mut tdim: HashMap<u32, (u32, u32)> = HashMap::new();
         tdim.insert(t.fbp, (t.fbw, t.h));
         for st in &cap.states {
             let c = ((st[0] >> 9) & 1) as usize;
             let fr = reg(st, 0x4c + c);
             let fbp = (fr & 0x1ff) as u32;
-            if fbp == t.fbp || (fr >> 24) & 0x3f > 1 {
+            let format = (fr >> 24) & 0x3f;
+            if fbp == t.fbp || (format > 1 && !(sampled_16[fbp as usize] && matches!(format, 0x02 | 0x0a))) {
                 continue;
             }
             let y1 = (((reg(st, 0x40 + c) >> 48) & 0x7ff) as u32 + 1).min(1024);
@@ -910,6 +957,8 @@ impl Hw {
         // debug: DL_HW_PRIMLOG=a,b prints the state of prims a..b
         let prim_log = std::env::var("DL_HW_PRIMLOG").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.parse::<usize>().unwrap_or(0), b.parse::<usize>().unwrap_or(0))));
         let enable_t8h = std::env::var("DL_HW_NO_T8H").is_err();
+        let radar_bezel = misplaced_radar_bezel(cap, t);
+        let mut last_target_layout = [None; 512];
         let mut draw_state: Option<(u32, DrawState)> = None;
         for (pi, &(ty, vs, si)) in cap.prims.iter().enumerate() {
             if pi >= prim_limit {
@@ -934,6 +983,11 @@ impl Hw {
                 continue;
             };
             let pscale = ts(fbp);
+            let layout = ((frame >> 24) & 0x3f, (frame >> 16) & 0x3f);
+            if layout.0 > 1 && !(sampled_16[fbp as usize] && matches!(layout.0, 0x02 | 0x0a)) {
+                stats.other_fb += 1;
+                continue;
+            }
             let (gw, gh) = ((tfbw * 64 * pscale) as f32, (trows * pscale) as f32);
             if ty < 3 {
                 stats.lines += 1;
@@ -941,7 +995,12 @@ impl Hw {
             }
             let (test, zbuf, alpha) = (reg(st, 0x47 + c), reg(st, 0x4e + c), reg(st, 0x42 + c));
             let xyo = reg(st, 0x18 + c);
-            let (ofx, ofy) = ((xyo & 0xffff) as f32, ((xyo >> 32) & 0xffff) as f32);
+            let (ofx, mut ofy) = ((xyo & 0xffff) as f32, ((xyo >> 32) & 0xffff) as f32);
+            if radar_bezel.contains(&Some(si)) {
+                // The bezel's 50 Hz vertices differ by 230 GS pixels after XYOFFSET.
+                // Scale that layout to the 416-line radar viewport.
+                ofy -= 202.0 * 16.0;
+            }
             // The depth divisors are powers of two, so these reciprocals are exact.
             let (zmax, inv_z) = match (zbuf >> 24) & 0xf {
                 0 => (u32::MAX, 1.0 / 4294967296.0),
@@ -970,13 +1029,25 @@ impl Hw {
                 // debug switches: DL_HW_NO_T8H / DL_HW_NO_REMAP turn the PSMT8H palette read / the TBW != FBW page remap off
                 let t8h = enable_t8h && tpsm == 0x1b && tex >= 0 && cap.textures[tex as usize].clut.len() == 256 && !ct24.contains(&(tbp / 32));
                 // (the TBW is not compared with the target's FBW: see `tdim`)
-                if (tpsm <= 1 || t8h) && tbp % 32 == 0 && target_sizes[(tbp / 32) as usize].is_some() {
+                let source = (tbp / 32) as usize;
+                let source_is_16 = last_target_layout[source].is_some_and(|(psm, _)| matches!(psm, 0x02 | 0x0a));
+                let t16 = matches!(tpsm, 0x02 | 0x0a)
+                    && last_target_layout[source] == Some((tpsm, (tex0 >> 14) & 0x3f));
+                if (t16 || (!source_is_16 && (tpsm <= 1 || t8h))) && tbp % 32 == 0 && target_sizes[source].is_some() {
                     if t8h && sts[si as usize * 2].0[0] & (1 << 31) == 0 {
                         let n = (cluts.len() / 256) as u32;
                         cluts.extend(cap.textures[tex as usize].clut.iter().map(|c| u32::from_le_bytes(*c)));
                         for k in 0..2 {
                             sts[si as usize * 2 + k].0[0] |= 1 << 31;
                             sts[si as usize * 2 + k].0[11] |= n & 0xffff;
+                        }
+                    }
+                    if t16 {
+                        let texa = reg(st, 0x3b);
+                        let alpha = (texa & 0xff) as u32 | (((texa >> 32) & 0xff) as u32) << 8;
+                        let aem = ((texa >> 15) & 1) as u32;
+                        for k in 0..2 {
+                            sts[si as usize * 2 + k].0[11] |= (1 << 23) | (aem << 24) | alpha;
                         }
                     }
                     tex = -(1000 + (tbp / 32) as i32);
@@ -999,6 +1070,7 @@ impl Hw {
                     }
                 }
             }
+            last_target_layout[fbp as usize] = Some(layout);
             if tme && tex >= 0 {
                 let t0 = &cap.textures[tex as usize];
                 let mx = (t0.levels.len() as u32).min(32 - t0.levels[0].0.max(t0.levels[0].1).max(1).leading_zeros()) - 1;

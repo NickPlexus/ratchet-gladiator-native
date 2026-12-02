@@ -167,6 +167,39 @@ impl Path1 for Out {
     }
 }
 
+// The station glass can start in a clipped strip from the other VU output
+// buffer. Its material packet is already built in VU memory, but the first
+// kick in that continuation can start at the vertices and omit the state.
+fn station_glass_material(data: &[[u32; 4]]) -> Option<[u128; 5]> {
+    for base in [0x2c8, 0x348] {
+        let [strip, tag, filter, clamp, tex, mip, ..] = &data[base..] else {
+            continue;
+        };
+        const TEXTURE_BASE: u32 = 0x3fff;
+        const MIP_BASES: u32 = 0x3fff | (0x0fff << 20);
+        if *strip == [0, 0x303e4000, 0x412, 0x303ec000]
+            && *tag == [4, 0x103e4000, 0xe, 0]
+            && *filter == [0x128, 0xff52, 0x14, 0]
+            && *clamp == [0x93000000, 0, 8, 0]
+            && tex[0] & !TEXTURE_BASE == 0xdd308000
+            && tex[1..] == [0x8005f905, 6, 0]
+            && mip[0] & !MIP_BASES == 0x00004000
+            && mip[1] >> 2 == 0x001b0c01
+            && mip[2..] == [0x34, 0]
+        {
+            let mut packet = [0; 5];
+            for (dst, src) in packet.iter_mut().zip([tag, filter, clamp, tex, mip]) {
+                *dst = u128::from(src[0]) | u128::from(src[1]) << 32
+                    | u128::from(src[2]) << 64 | u128::from(src[3]) << 96;
+            }
+            // End the standalone state packet before the geometry packet.
+            packet[0] |= 0x8000;
+            return Some(packet);
+        }
+    }
+    None
+}
+
 /// A queued UNPACK of shadow mode (`Vif1::lazy`): the command and the VIF registers it reads at its turn (CYCLE, MODE,
 /// MASK, ROW, COL; MODE 2 is never queued, so ROW does not change), and where its data is. `src` points into the
 /// word slice of the feed call that queued it: valid until the queue is flushed (see `Vif1::hold`).
@@ -569,6 +602,8 @@ impl Vif1 {
         }
         let (p0, c0) = (vu.st.pairs, vu.st.cycles);
         let id = out.prog;
+        let start = out.qs.len();
+        let glass_material = if addr == 0x50 && id == 15 { station_glass_material(&vu.data) } else { None };
         let trace = out.trace_packet.as_ref().map(|_| (out.qs.len(), vu.data.clone(), vu.vf, vu.vi, vu.acc, vu.tpc));
         // (a run that errors leaves the packets it already sent; the field goes on)
         let result = vu.run(addr, top, itop, out);
@@ -576,6 +611,21 @@ impl Vif1 {
             out.stats.run_errs += 1;
         }
         out.flush_kicks(&vu.data);
+        if let Some(material) = glass_material {
+            let output = &out.qs[start..];
+            // The first three qwords are the packed strip tag, STQ, and the
+            // glass's vertex color. A complete kick already begins with state.
+            let clipped_strip_header = 0x303ec00000000412303e400000008000;
+            let color = 0x00000080000000a30000009a0000009b;
+            if output.len() >= 4 && output[0] & !0x7fff == clipped_strip_header && output[2] == color {
+                out.qs.splice(start..start, material);
+                for (offset, ..) in &mut out.segs {
+                    if *offset as usize > start {
+                        *offset += material.len() as u32;
+                    }
+                }
+            }
+        }
         if let (Some(packet), Some((start, data, vf, vi, acc, tpc))) = (&out.trace_packet, trace) {
             let index = if packet.is_empty() {
                 result.as_ref().err().map(|_| 0)
