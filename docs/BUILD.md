@@ -53,7 +53,7 @@ $env:DL_MSAA = 4; $env:DL_ANISO = 4; $env:DL_BORDERLESS = 1
 | `DL_NO_MOVIES` | set `1` to skip PSS movies |
 | `DL_MOVIE_TRACK` | override the movie's in-game language selection with a track index from 0 to 4 |
 | `DL_DATA_DIR` | where saves go (default `%APPDATA%\Gladiator`) |
-| `DL_PCSX2_HD_DIR` | folder with a PCSX2-format texture replacement pack (default: a `replacements` folder next to `dl-play.exe`); the release has a ready pack, `replacements-hd-pack.zip` (community work, not ours): unpack it next to the game |
+| `DL_PCSX2_HD_DIR` | folder with a PCSX2-format texture replacement pack (default: a `replacements` folder next to `dl-play.exe`); the [optional community HD pack](https://github.com/NickPlexus/ratchet-gladiator-native/releases/download/v2026.11.30.1/replacements-hd-pack.zip) can be unpacked next to the game |
 | `DL_HD_DIR` | folder with our own PNG-by-id replacements (`port/tools/hd_texture_pack.py`) |
 
 The game writes `dl-play.log` (FPS and per-stage timings every second) and `dl-play.pad`, the recording of all input of the session.

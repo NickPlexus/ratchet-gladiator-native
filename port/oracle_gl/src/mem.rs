@@ -14,6 +14,16 @@ use std::collections::HashMap;
 pub static STATS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[inline(always)]
+fn ipu_log(f: impl FnOnce() -> String) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let cap = *ON.get_or_init(|| std::env::var("DL_IPULOG").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if cap > 0 && N.fetch_add(1, Ordering::Relaxed) < cap {
+        eprintln!("{}", f());
+    }
+}
+
 pub fn stats() -> bool {
     STATS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -477,6 +487,9 @@ impl Mem {
     }
 
     fn hw_rd(&mut self, p: u32, n: usize) -> u64 {
+        if (0x1000_2000..0x1000_2100).contains(&p) {
+            ipu_log(|| format!("ipu rd {p:08x} -> {:08x} pc {:08x}", self.hw32(p), self.pc));
+        }
         if stats() {
             *self.hw_reads.entry(p).or_insert(0) += 1;
         }
@@ -498,6 +511,9 @@ impl Mem {
     }
 
     fn hw_wr(&mut self, p: u32, v: u64, n: usize) {
+        if (0x1000_2000..0x1000_2100).contains(&p) || ((p == 0x1000_b000 || p == 0x1000_b400) && v & 0x100 != 0) {
+            ipu_log(|| format!("ipu wr {p:08x} <- {v:08x} pc {:08x}  [madr {:08x} qwc {:x} tadr {:08x}]", self.pc, self.hw32((p & !0xff) + 0x10), self.hw32((p & !0xff) + 0x20), self.hw32((p & !0xff) + 0x30)));
+        }
         if stats() {
             *self.hw_writes.entry(p).or_insert(0) += 1;
         }

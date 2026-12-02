@@ -11,12 +11,12 @@
 ### The game
 - **Boots straight from your disc image**: logos, main menu, new game, difficulty, levels. No BIOS, no savestates, no emulator.
 - **The whole single-player game is playable**: story levels, arena challenges, vendor, in-engine cutscenes, pause menu.
-- **Sound and movies in the source build.** The original PAL 989snd and astrm modules are loaded from the disc image. Audio was tested in the menu, during the ship sequence and in the first arena. PAL cutscenes play through the host's MPEG-2 player.
-- **60 FPS** in the game's own 60 Hz mode, switched on at boot even on the PAL disc; frame pacing at 59.94 Hz. In the latest test the heaviest arena scenes held 57–65 FPS.
+- **Sound and cutscenes in the Windows release.** The original PAL 989snd and astrm modules are loaded from the disc image. Audio was tested in the menu, during the ship sequence and in the first arena. PAL cutscenes play through the host's MPEG-2 player.
+- **Native 60 Hz mode** enabled at boot on the PAL disc. Gameplay is generally around 60 FPS, with slower spots in this build.
 - **Native 16:9** (the game's own widescreen mode).
 - **Persistent saves**: the memory card is a file in `%APPDATA%\Gladiator\saves`, written atomically with a backup copy.
 - **Keyboard and mouse**: mouse camera, mouse released in menus, borderless full screen on the monitor of your choice, sharp on high-DPI screens, Alt+F4.
-- **Gamepad input for player one** through SDL2, with both sticks, buttons and triggers.
+- **Gamepad input for player one** through SDL2, with both sticks, buttons and triggers. Tested with a DualShock 4.
 - **Russian as a sixth language** (see below).
 
 ### The code
@@ -30,7 +30,7 @@
 - **Exact shadows** with rasterizer-ordered views on Direct3D 12: overlapping shadow passes are blended in the same order as on the console.
 - **Clean image**: 2–3× internal resolution, MSAA, anisotropic filtering, glow drawn at native scale so lamps keep their look when upscaled, brightness option.
 - **Textures right**: floors (PSMT8H/CLUT palettes, target widths), texture switching after VRAM writes, 24-bit uploads, Ratchet's face (XGKICK chains), black arena screens, ripples between lamps, the pause menu's live background (GS → EE readback).
-- **HD textures**: the game loads PCSX2-format texture replacement packs (a `replacements` folder next to the game, or `DL_PCSX2_HD_DIR`). Matching is exact (TEX0 and palette), mipmaps are generated on load, alpha is kept from the original. The release has a ready HD pack (`replacements-hd-pack.zip`, 416 textures: arena, DreadZone Station, Ghost Station, armors, characters, menus). **The textures are not ours:** it is a community texture pack made for PCSX2, shared publicly; we have not found the author yet and will credit them as soon as they are known.
+- **HD textures**: the game loads PCSX2-format texture replacement packs (a `replacements` folder next to the game, or `DL_PCSX2_HD_DIR`). Matching is exact (TEX0 and palette), mipmaps are generated on load, alpha is kept from the original. The [optional HD pack](https://github.com/NickPlexus/ratchet-gladiator-native/releases/download/v2026.11.30.1/replacements-hd-pack.zip) contains 415 PNG textures (arena, DreadZone Station, Ghost Station, armors, characters, menus). **The textures are not ours:** it is a community texture pack made for PCSX2, shared publicly; we have not found the author yet and will credit them as soon as they are known.
 
 ### Animation and stability
 - **Ratchet's skeleton fixed** after tracing the VU0/VU1 maths.
@@ -76,9 +76,16 @@ This is a separate project with its own code and its own direction. The runtime 
 
 Requirements: Windows 10/11 x64, a Direct3D 12 or Vulkan GPU (tested on an RX 5700 XT), 8 GB RAM.
 
-## Not done yet
+## Known issues
 
-- **Shadows** are not finished: they can look rough, and rare graphical glitches still happen.
+We’re actively working on the following issues.
+
+- Some cutscenes play audio over a black screen. The cause is still under investigation. You can listen to them or skip them and continue playing.
+- Subtitles are out of sync with dialogue in some cutscenes.
+- The game occasionally speeds up, and audio sometimes stutters.
+- Gameplay generally runs around 60 FPS, but the latest changes and HD texture replacements can bring some scenes down to about 40 FPS.
+- Some textures flicker, shadows can render incorrectly, and the ship’s engine effects at DreadZone Station look wrong.
+- The DreadZone Station floor sometimes shows Ratchet’s wrench texture when the camera angle changes.
 - **Rare skeleton twitches**: once in a while Ratchet's pose breaks for a single frame on a sharp camera turn.
 - **Multiplayer, co-op and split-screen** have not been tested yet.
 - **USA and Japan discs**: only the EU disc (SCES-53285) for now.
