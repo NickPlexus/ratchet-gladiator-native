@@ -109,7 +109,7 @@ cargo build --release --manifest-path dlshot/Cargo.toml --bin dl-play
 
 `$currentBounds` must include all ranges already compiled for the level. `$stateFolder` must contain `eeMemory.bin` from that level. Pass `--protect <hex-address>` for each PC that needs to keep running through an interpreter hook. The selector leaves out whole functions containing those addresses. The generator rejects ranges that overlap an existing group, preserves the existing registration order, and appends the new groups. Cargo updates the lockfile for the added crates.
 
-Compare both executables with the same input replay, card, disc and graphics settings. Compare the GS capture and rendered image as well as output FPS. Keep the RAM dumps, input recordings and generated experiment output local.
+Compare both executables with the same input replay, card, disc and graphics settings. Compare the GS capture and rendered image as well as output FPS. For a series of diagnostic captures in one GPU replay, set `DL_GPU_CAPTURE_FIELD` to comma-separated field numbers. Each captured field has its own `window-capture-NNNNNN` directory. Keep the RAM dumps, input recordings and generated experiment output local.
 
 ## 6. Russian edition by hand
 

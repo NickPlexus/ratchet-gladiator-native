@@ -529,7 +529,11 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
             let mut capture_cycles = 0;
             let mut capture_qwords = 0;
             let mut previous_evictions = 0;
-            let dump_field = std::env::var("DL_GPU_CAPTURE_FIELD").ok().and_then(|field| field.parse::<u64>().ok());
+            let dump_fields: Vec<u64> = std::env::var("DL_GPU_CAPTURE_FIELD")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|field| field.trim().parse().ok())
+                .collect();
             loop {
                 let t = Instant::now();
                 let Ok(FieldChunk { field: f, last }) = frx.recv() else { break };
@@ -552,7 +556,7 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
                             .or_else(|| sh.recycled_cap.lock().ok()?.take())
                             .unwrap_or_default());
                     }
-                    if dump_field == Some(f.field + 1) {
+                    if dump_fields.contains(&(f.field + 1)) {
                         let dump = g.capture.as_mut().unwrap().gif_dump.get_or_insert_with(|| super::gs::GifDump {
                             field: f.field + 1,
                             qwords: Vec::new(),
