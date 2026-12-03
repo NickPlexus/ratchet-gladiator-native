@@ -275,6 +275,7 @@ ap.add_argument('--oracle', default=os.path.join(HERE, '..', 'oracle'))
 ap.add_argument('--stubs', default=os.path.join(HERE, '..', 'oracle', 'stubs.txt'))
 ap.add_argument('--names', default=None, help='dev only: decomp fn_names.tsv (function idents)')
 ap.add_argument('--keep-boot', action='store_true')
+ap.add_argument('--append-overlay', action='store_true', help='append independent level crates from a disjoint bounds file')
 ap.add_argument('--no-comments', action='store_true', help='no per-instruction disassembly / block comments')
 ap.add_argument('--compact', action='store_true', help='no indentation, no blank lines')
 ap.add_argument('--shared-slow', action='store_true', help='cold shared helpers for the slow path of memory accesses and block polls')
@@ -288,6 +289,8 @@ ap.add_argument('--chunk', type=int, default=12000)
 ap.add_argument('--verify-sha1', action='store_true', help='also check the ISO SHA-1 (setup.ps1 does it already)')
 ap.add_argument('--ptrs-iso', action='store_true', help='equivalence test only: with --src state, take the code-pointer label set from the ISO image')
 A = ap.parse_args()
+if A.append_overlay and (not A.keep_boot or not A.no_holes or A.facade_only or A.level is None):
+    ap.error('--append-overlay requires --level, --keep-boot and --no-holes')
 
 def _rel(target, frm):
     """Crate dependency path relative to the crate directory (generated trees hold no absolute paths)."""
@@ -1667,11 +1670,42 @@ if KEEP_BOOT:
     chosen = [(lo, hi) for lo, hi in chosen if lo >= OV_START]
 fn_lab = [(lo, hi, fn_labels(lo, hi)) for lo, hi in chosen]
 fn_lab = [x for x in fn_lab if x[2]]
+append_index = 0
+if A.append_overlay:
+    rec = os.path.join(A.out, 'rec')
+    game = os.path.join(A.out, 'game')
+    manifest_path = os.path.join(game, 'Cargo.toml')
+    registry_path = os.path.join(game, 'src', 'lib.rs')
+    with open(manifest_path, encoding='utf-8') as file:
+        manifest = file.read()
+    with open(registry_path, encoding='utf-8') as file:
+        registry = file.read()
+    marker = 'pub fn register() {\n'
+    if registry.count(marker) != 1 or '\n}' not in registry.split(marker, 1)[1]:
+        sys.exit('cannot find the existing ee-game registration function')
+    registry_end = registry.index('\n}', registry.index(marker))
+    for crate in os.listdir(rec):
+        match = re.fullmatch(rf'l{lvl}_(\d+|entry_[0-9a-f]+)', crate)
+        if not match:
+            continue
+        if match[1].isdigit():
+            append_index = max(append_index, int(match[1]) + 1)
+        with open(os.path.join(rec, crate, 'src', 'lib.rs'), encoding='utf-8') as file:
+            existing = re.findall(r'entry: (0x[0-9a-f]+), end: (0x[0-9a-f]+), hash:', file.read())
+        if not existing:
+            sys.exit(f'cannot verify the code ranges already emitted in {crate}')
+        for start, end in existing:
+            a, b = int(start, 16), int(end, 16)
+            if any(lo < b and a < hi for lo, hi, _ in fn_lab):
+                sys.exit(f'new bounds overlap {crate} at {a:#x}..{b:#x}')
+    for (_, end, _), (start, _, _) in zip(fn_lab, fn_lab[1:]):
+        if end > start:
+            sys.exit(f'new ranges overlap at {start:#x}')
 ends = dict(chosen)
 overlay_entries = [
     (lo, hi, fn_labels(lo, hi))
     for anchor, lo, hi in PAL_OVERLAY_ENTRIES.get(lvl, ())
-    if ISO_VER == 'pal' and anchor in ends and hi <= len(ram) and ends.get(lo) != hi
+    if not A.append_overlay and ISO_VER == 'pal' and anchor in ends and hi <= len(ram) and ends.get(lo) != hi
 ]
 
 # Crates of about CHUNK instructions, address-ordered (neighbours tend to call each other).
@@ -1744,14 +1778,16 @@ groups = {'boot': [x for x in fn_lab if x[0] < OV_START], f'l{lvl}': [x for x in
 crates = []
 for grp, fl in groups.items():
     cur, n = [], 0
+    index = append_index if grp != 'boot' else 0
     for x in fl:
         cur.append(x)
         n += (x[1] - x[0]) // 4
         if n >= CHUNK:
-            crates.append((f'{grp}_{len([c for c in crates if c[0].startswith(grp + "_")]):02d}', cur))
+            crates.append((f'{grp}_{index:02d}', cur))
+            index += 1
             cur, n = [], 0
     if cur:
-        crates.append((f'{grp}_{len([c for c in crates if c[0].startswith(grp + "_")]):02d}', cur))
+        crates.append((f'{grp}_{index:02d}', cur))
 for lo, hi, labels in overlay_entries:
     if labels:
         crates.append((f'l{lvl}_entry_{lo:x}', [(lo, hi, labels)]))
@@ -1767,7 +1803,7 @@ REC = os.path.join(A.out, 'rec')
 # that the new run no longer makes are removed after the loop below.
 import shutil, re
 OLD_CRATES = set()
-if os.path.isdir(REC):
+if not A.append_overlay and os.path.isdir(REC):
     for d in os.listdir(REC):
         if re.fullmatch(rf'l{lvl}_(?:\d+|entry_[0-9a-f]+)', d) or (not KEEP_BOOT and re.fullmatch(r'boot_\d+', d)):
             OLD_CRATES.add(d)
@@ -1900,5 +1936,15 @@ for cname, fl in crates:
 
 for _d in sorted(OLD_CRATES - {c[0] for c in crates}):
     shutil.rmtree(os.path.join(REC, _d))
-all_crates = write_facade(A.out, A.oracle)
+if A.append_overlay:
+    if not crates:
+        sys.exit('no new overlay functions to generate')
+    names = [name for name, _ in crates]
+    deps = ''.join(f'\nrec-{name.replace("_", "-")} = {{ path = "../rec/{name}" }}' for name in names)
+    registrations = ''.join(f'\n    ee_oracle::rec::register_level({lvl}, rec_{name}::FNS);' for name in names)
+    _put(manifest_path, manifest.rstrip() + deps + '\n')
+    _put(registry_path, registry[:registry_end] + registrations + registry[registry_end:])
+    all_crates = [name for name in os.listdir(REC) if os.path.isfile(os.path.join(REC, name, 'Cargo.toml'))]
+else:
+    all_crates = write_facade(A.out, A.oracle)
 print(f'{total_fns} functions ({n_struct} structured, {n_skin} skin-ff loop heads, {n_poll} poll-ff loop heads), {total} instructions, {len(crates)} crates ({len(all_crates)} in ee-game); dispatch form: {why}')

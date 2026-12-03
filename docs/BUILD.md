@@ -86,6 +86,22 @@ python -I recgen_gl.py --src state:<folder> --level 1 --bounds fn_bounds_gl.tsv 
 
 The function table `fn_bounds_gl.tsv` comes from the North-American decompilation's function list mapped to PAL by masked code signatures (`port/tools/map_fn_eu.py`), then split at cross-function jumps to a fixpoint (`port/tools/split_entries.py`). Each generated group checks a hash of the code it was made from; code that does not match (other levels' overlays) runs in the interpreter.
 
+### Expanding compiled coverage from a profile
+
+Use the same procedure for any level with a matching PAL function catalogue and an EE RAM dump. Run a build with the `ee-trace` feature, set `DL_EE_TRACE` to the field range of the slow part, and set `DL_EE_TRACE_ALL_PCS=1`. The interpreter writes its sampled PCs to `dl-ee-pcs.txt` in the run directory. Collect FPS separately with tracing disabled.
+
+From `port`, select new ranges and append them as independent groups:
+
+```powershell
+python -I tools/profile_overlay.py --catalogue $palCatalogue --level $level --bounds $currentBounds --samples $pcProfile --additional-only --output $newBounds
+python -I recgen_gl.py --src "state:$stateFolder" --level $level --bounds $newBounds --out gen_gl --oracle oracle_gl --stubs stubs.txt --keep-boot --no-comments --outline-mem --direct-mem --no-holes --append-overlay --chunk 4000
+cargo build --release --manifest-path dlshot/Cargo.toml --bin dl-play
+```
+
+`$currentBounds` must include all ranges already compiled for the level. `$stateFolder` must contain `eeMemory.bin` from that level. Pass `--protect <hex-address>` for each PC that needs to keep running through an interpreter hook. The selector leaves out whole functions containing those addresses. The generator rejects ranges that overlap an existing group, preserves the existing registration order, and appends the new groups. Cargo updates the lockfile for the added crates.
+
+Compare both executables with the same input replay, card, disc and graphics settings. Compare the GS capture and rendered image as well as output FPS. Keep the RAM dumps, input recordings and generated experiment output local.
+
 ## 6. Russian edition by hand
 
 ```powershell
