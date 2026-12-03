@@ -86,6 +86,15 @@ python -I recgen_gl.py --src state:<folder> --level 1 --bounds fn_bounds_gl.tsv 
 
 The function table `fn_bounds_gl.tsv` comes from the North-American decompilation's function list mapped to PAL by masked code signatures (`port/tools/map_fn_eu.py`), then split at cross-function jumps to a fixpoint (`port/tools/split_entries.py`). Each generated group checks a hash of the code it was made from; code that does not match (other levels' overlays) runs in the interpreter.
 
+### Catacrom PAL overlay
+
+The table includes 44 profiled functions for level 2. To add them to a checkout without a compiled level 2 overlay, capture level 2 EE RAM as `eeMemory.bin` and set `$catacromRamFolder` to that folder. From `port`:
+
+```powershell
+python -I recgen_gl.py --src "state:$catacromRamFolder" --level 2 --bounds fn_bounds_gl.tsv --out gen_gl --oracle oracle_gl --stubs stubs.txt --keep-boot --no-comments --outline-mem --direct-mem --no-holes --append-overlay --chunk 20000
+cargo build --release --manifest-path dlshot/Cargo.toml --bin dl-play
+```
+
 ### Expanding compiled coverage from a profile
 
 Use the same procedure for any level with a matching PAL function catalogue and an EE RAM dump. Run a build with the `ee-trace` feature, set `DL_EE_TRACE` to the field range of the slow part, and set `DL_EE_TRACE_ALL_PCS=1`. The interpreter writes its sampled PCs to `dl-ee-pcs.txt` in the run directory. Collect FPS separately with tracing disabled.
