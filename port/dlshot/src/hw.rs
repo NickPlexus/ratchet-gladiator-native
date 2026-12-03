@@ -438,6 +438,7 @@ pub struct Hw {
     /// Match HD uploads across GS keys without extending the regular texture cache lifetime.
     hd_texs: HashMap<String, Weak<wgpu::BindGroup>>,
     hd_pack: Option<hd_textures::Pack>,
+    hd_pngs: hd_textures::PngCache,
     frame: u64,
     /// Render targets by FBP (kept across fields, as the GS keeps its buffers) and the one shown.
     targets: HashMap<u32, Tg>,
@@ -701,7 +702,7 @@ impl Hw {
             }],
         });
         let anisotropy = std::env::var("DL_ANISO").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).clamp(1, 8) as f64;
-        Some(Hw { movie: None, movie_active: false, hero: None, hero_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, ms_date_layout, surface: surface.map(|s| (s, None)), adapter: ad, pipes: HashMap::new(), texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() })
+        Some(Hw { movie: None, movie_active: false, hero: None, hero_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, ms_date_layout, surface: surface.map(|s| (s, None)), adapter: ad, pipes: HashMap::new(), texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() })
     }
 
     fn ensure_pipeline(&mut self, k: Key) {
@@ -1326,7 +1327,7 @@ impl Hw {
                         continue;
                     }
                     let replacement = matched.and_then(|(_, path, rect)| {
-                        hd_textures::load(path, source, self.dev.limits().max_texture_dimension_2d.min(4096), rect)
+                        self.hd_pngs.load(path, source, self.dev.limits().max_texture_dimension_2d.min(4096), rect)
                     });
                     let levels = replacement.as_ref().unwrap_or(&t.levels);
                     let (tw, th, _) = levels[0];

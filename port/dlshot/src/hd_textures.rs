@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::BufReader,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub(crate) type Levels = Vec<(u32, u32, Vec<u8>)>;
@@ -57,46 +58,122 @@ pub(crate) fn content_key(levels: &[(u32, u32, Vec<u8>)]) -> String {
     format!("{:x}", digest.finalize())
 }
 
-pub(crate) fn load(
-    path: &Path,
-    original: &[(u32, u32, Vec<u8>)],
-    max_dimension: u32,
-    rect: Option<[u32; 4]>,
-) -> Option<Levels> {
-    match load_png(path, original, max_dimension, rect) {
-        Ok(levels) => {
-            eprintln!(
-                "HD textures: loaded {} ({}x{})",
-                path.display(),
-                levels[0].0,
-                levels[0].1
-            );
-            Some(levels)
+const PNG_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const PNG_CACHE_ENTRIES: usize = 64;
+
+struct DecodedPng {
+    width: u32,
+    height: u32,
+    channels: usize,
+    pixels: Vec<u8>,
+}
+
+/// Keep the decoded art across GS texture keys. The GS still supplies the alpha
+/// and the pixels outside each replacement rectangle for every upload.
+pub(crate) struct PngCache {
+    entries: HashMap<PathBuf, (Arc<DecodedPng>, u64)>,
+    bytes: usize,
+    clock: u64,
+    enabled: bool,
+    trace: bool,
+}
+
+impl PngCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            clock: 0,
+            enabled: std::env::var_os("DL_HD_PNG_CACHE").is_none_or(|value| value != "0"),
+            trace: std::env::var_os("DL_TRACE_SLOW_PRESENT").is_some_and(|value| value != "0"),
         }
-        Err(err) => {
-            eprintln!("HD textures: {}: {err}", path.display());
-            None
+    }
+
+    fn get(&mut self, path: &Path) -> Result<Arc<DecodedPng>, Box<dyn std::error::Error>> {
+        self.clock += 1;
+        if let Some((png, last_used)) = self.entries.get_mut(path) {
+            *last_used = self.clock;
+            return Ok(Arc::clone(png));
+        }
+
+        let png = Arc::new(decode_png(path)?);
+        if self.trace {
+            eprintln!("HD textures: decoded {}", path.display());
+        }
+        let size = png.pixels.capacity();
+        if self.enabled && size <= PNG_CACHE_BYTES {
+            while self.bytes + size > PNG_CACHE_BYTES || self.entries.len() >= PNG_CACHE_ENTRIES {
+                let oldest = self.entries.iter().min_by_key(|(_, (_, last_used))| *last_used)
+                    .map(|(path, _)| path.clone()).expect("PNG cache is nonempty when over budget");
+                let (removed, _) = self.entries.remove(&oldest).expect("oldest PNG still in cache");
+                self.bytes -= removed.pixels.capacity();
+            }
+            self.entries.insert(path.to_owned(), (Arc::clone(&png), self.clock));
+            self.bytes += size;
+        }
+        Ok(png)
+    }
+
+    pub(crate) fn load(
+        &mut self,
+        path: &Path,
+        original: &[(u32, u32, Vec<u8>)],
+        max_dimension: u32,
+        rect: Option<[u32; 4]>,
+    ) -> Option<Levels> {
+        let loaded = self.get(path).and_then(|png| compose(&png, original, max_dimension, rect));
+        match loaded {
+            Ok(levels) => {
+                eprintln!(
+                    "HD textures: loaded {} ({}x{})",
+                    path.display(),
+                    levels[0].0,
+                    levels[0].1
+                );
+                Some(levels)
+            }
+            Err(err) => {
+                eprintln!("HD textures: {}: {err}", path.display());
+                None
+            }
         }
     }
 }
 
-fn load_png(
-    path: &Path,
+fn decode_png(path: &Path) -> Result<DecodedPng, Box<dyn std::error::Error>> {
+    let mut decoder = png::Decoder::new(BufReader::new(File::open(path)?));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info()?;
+    let (width, height) = (reader.info().width, reader.info().height);
+    if width > 4096 || height > 4096 {
+        return Err("replacement PNG exceeds 4096 pixels on one axis".into());
+    }
+    if reader.info().animation_control.is_some() {
+        return Err("animated PNGs are unsupported".into());
+    }
+    let mut pixels = vec![0; reader.output_buffer_size().ok_or("invalid PNG size")?];
+    let info = reader.next_frame(&mut pixels)?;
+    let channels = match info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::Indexed => return Err("PNG palette did not expand".into()),
+    };
+    Ok(DecodedPng { width, height, channels, pixels })
+}
+
+fn compose(
+    png: &DecodedPng,
     original: &[(u32, u32, Vec<u8>)],
     max_dimension: u32,
     rect: Option<[u32; 4]>,
 ) -> Result<Levels, Box<dyn std::error::Error>> {
     let (native_w, native_h, _) = original[0];
-    let mut decoder = png::Decoder::new(BufReader::new(File::open(path)?));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info()?;
-    let (png_w, png_h) = (reader.info().width, reader.info().height);
+    let (png_w, png_h) = (png.width, png.height);
     let [rx, ry, rw, rh] = rect.unwrap_or([0, 0, native_w, native_h]);
     let factor = if rect.is_some() {
         // Keep the original UV grid and bound VRAM use for oversized art.
-        if png_w > 4096 || png_h > 4096 {
-            return Err("replacement PNG exceeds 4096 pixels on one axis".into());
-        }
         let desired = png_w.div_ceil(rw).max(png_h.div_ceil(rh));
         desired.min(4).min(max_dimension / native_w.max(native_h))
     } else {
@@ -113,18 +190,8 @@ fn load_png(
         return Err("replacement texture exceeds the GPU limit".into());
     }
     let (mut w, mut h) = (native_w * factor, native_h * factor);
-    if reader.info().animation_control.is_some() {
-        return Err("animated PNGs are unsupported".into());
-    }
-    let mut decoded = vec![0; reader.output_buffer_size().ok_or("invalid PNG size")?];
-    let info = reader.next_frame(&mut decoded)?;
-    let channels = match info.color_type {
-        png::ColorType::Rgba => 4,
-        png::ColorType::Rgb => 3,
-        png::ColorType::GrayscaleAlpha => 2,
-        png::ColorType::Grayscale => 1,
-        png::ColorType::Indexed => return Err("PNG palette did not expand".into()),
-    };
+    let channels = png.channels;
+    let decoded = &png.pixels;
     let pixel = |x, y| {
         let p = ((y * png_w + x) as usize) * channels;
         if channels >= 3 {
