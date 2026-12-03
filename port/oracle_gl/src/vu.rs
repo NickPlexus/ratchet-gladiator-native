@@ -112,6 +112,15 @@ impl Cpu {
         let mut capped = true;
         let mut pairs = 0u64;
         let rdm = |m: &Vec<u8>, a: usize| u32::from_le_bytes(m[a..a + 4].try_into().unwrap());
+        // The animation blend reads the signs of two quaternion dot products
+        // with FSAND. ACC forwards between FMAC instructions. Stalling on ACC
+        // makes FSAND read the sign of a partial product, which can flip a joint.
+        // Keep this timing change scoped to the verified animation program.
+        let blend_acc_forwarding = pc == 0x330
+            && rdm(&self.mem.vu0m, 0x418 + 4) == 0x0101_400b
+            && rdm(&self.mem.vu0m, 0x438) == 0x2c01_0002
+            && rdm(&self.mem.vu0m, 0x588 + 4) == 0x0101_400b
+            && rdm(&self.mem.vu0m, 0x5a8) == 0x2c01_0002;
         for _ in 0..5_000_000u32 {
             pairs += 1;
             let lo = rdm(&self.mem.vu0m, pc);
@@ -122,7 +131,7 @@ impl Cpu {
             // Stalls.
             let mut need = cyc;
             for &(r, m) in up.reads.iter().chain(lr.reads.iter()) {
-                if r != NONE {
+                if r != NONE && !(r == ACC && blend_acc_forwarding && pc < 0x620) {
                     let rr = &ready[r];
                     // lane(l) = 8 >> l: bit 3 is x.
                     if m & 8 != 0 {
