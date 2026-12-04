@@ -625,7 +625,7 @@ impl Hw {
             && ad.features().contains(feature) && color.sample_count_supported(n)
             && depth.sample_count_supported(n)
             && color.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)).unwrap_or(1);
-        let request_rov = std::env::var_os("DL_SHADOW_ROV").is_some_and(|v| v == "1");
+        let request_rov = std::env::var_os("DL_SHADOW_ROV").is_none_or(|v| v == "1");
         let use_rov = request_rov && samples == 4 && ad.get_info().backend == wgpu::Backend::Dx12
             && ad.features().contains(wgpu::Features::PASSTHROUGH_SHADERS);
         let rov_formats = [wgpu::TextureFormat::Rg32Uint, wgpu::TextureFormat::Rgba32Uint]
