@@ -963,8 +963,42 @@ pub fn ee_core_vcallms(c: &mut ee_core::cpu::Cpu, a: u32, pc: u32) {
     if crate::mem::stats() {
         *c.vu_calls.entry(a * 8).or_insert(0) += 1;
     }
+    if a == 0x18f {
+        wrap_shadow_angles(c, pc);
+    }
     if let Err(e) = c.vu0_micro(a * 8) {
         c.halt(format!("{e} (VCALLMS from {pc:08x})"));
+    }
+}
+
+fn wrap_shadow_angles(c: &mut Cpu, pc: u32) {
+    use std::f64::consts::{PI, TAU};
+
+    // The shadow-volume arc calls the VU0 sine polynomial with VF15.x also
+    // driving cosine. Its single fold assumes a principal angle. Large arcs
+    // can otherwise extrapolate the polynomial and distort the volume.
+    if c.mem.fetch(pc.wrapping_sub(4)) != 0x4b00_7bdc
+        || c.mem.fetch(pc.wrapping_add(4)) != 0x254a_0001
+        || c.mem.fetch(pc.wrapping_add(8)) != 0x4b0f_0745
+    {
+        return;
+    }
+    let sine = &crate::vu0_prog9hi::PROG9HI[..0xa8];
+    if c.mem.vu0m[0xc78..0xc80] != 0x808f_03c0_3fc9_0fdbu64.to_le_bytes()
+        || &c.mem.vu0m[0xc80..0xc80 + sine.len()] != sine
+    {
+        return;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("DL_SHADOW_ANGLE_WRAP").is_none_or(|value| value != "0")) {
+        return;
+    }
+    for lane in [0, 2, 3] {
+        let bits = &mut c.vf[15][lane];
+        let angle = f32::from_bits(*bits) as f64;
+        if angle.is_finite() && angle.abs() > PI {
+            *bits = (((angle + PI).rem_euclid(TAU) - PI) as f32).to_bits();
+        }
     }
 }
 
