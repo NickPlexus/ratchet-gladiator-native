@@ -46,6 +46,7 @@ static PC_SAMPLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// DL_SND_LLE=1: plays the 48 kHz stereo frames the game's own 989snd produces (`ee_oracle::snd_lle::SAMPLES`) on the
 /// default output device (linear resampling to the device rate; silence while the queue is empty).
+/// DL_AUDIO_GAIN scales this process's output from 0.0 (silent) to 1.0 (default).
 fn start_audio() -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let device = cpal::default_host().default_output_device()?;
@@ -57,6 +58,11 @@ fn start_audio() -> Option<cpal::Stream> {
     let config: cpal::StreamConfig = config.into();
     let (rate, channels) = (config.sample_rate as f64, config.channels as usize);
     let step = 48_000.0 / rate;
+    let gain = std::env::var("DL_AUDIO_GAIN").ok()
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
     let (mut phase, mut a, mut b, mut started) = (0.0f64, (0.0f32, 0.0f32), (0.0f32, 0.0f32), false);
     let stream = device
         .build_output_stream(
@@ -75,7 +81,8 @@ fn start_audio() -> Option<cpal::Stream> {
                         b = q.pop_front().map(|(l, r)| (l as f32 / 32768.0, r as f32 / 32768.0)).unwrap_or((0.0, 0.0));
                     }
                     let t = phase as f32;
-                    let (l, r) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                    let l = (a.0 + (b.0 - a.0) * t) * gain;
+                    let r = (a.1 + (b.1 - a.1) * t) * gain;
                     phase += step;
                     match frame.len() {
                         1 => frame[0] = (l + r) * 0.5,
@@ -94,7 +101,7 @@ fn start_audio() -> Option<cpal::Stream> {
         )
         .ok()?;
     stream.play().ok()?;
-    eprintln!("audio: device {rate} Hz, {channels} channels");
+    eprintln!("audio: device {rate} Hz, {channels} channels, gain {gain}");
     Some(stream)
 }
 
