@@ -161,6 +161,39 @@ mod kick_tests {
     }
 }
 
+#[cfg(test)]
+mod efu_tests {
+    use super::*;
+    use crate::gsfull::vif::Out;
+
+    #[test]
+    fn efu_results_are_visible_after_waitp() {
+        let nop = (0x8000_033c_u32, 0x0000_02ff_u32);
+        let micro: Vec<u8> = [
+            (0x81e0_0f7e, nop.1), // ESUM P, vf01
+            (0x8022_067c, nop.1), // MFP.w vf02, P (still reads the old P)
+            (0x8000_07bf, nop.1), // WAITP
+            (0x8023_067c, nop.1), // MFP.w vf03, P
+            (0x81c0_0f3c, nop.1), // ESADD P, vf01
+            (0x8000_07bf, nop.1), // WAITP
+            (0x8024_067c, nop.1 | 0x4000_0000), // MFP.w vf04, P; end after the delay slot
+            nop,
+        ]
+        .into_iter()
+        .flat_map(|(lo, hi)| lo.to_le_bytes().into_iter().chain(hi.to_le_bytes()))
+        .collect();
+
+        let mut vu = Vu1::new(&[], &micro);
+        vu.aot_mode = AotMode::Off;
+        vu.vf[1] = [1.0_f32, 2.0, 3.0, 4.0].map(f32::to_bits);
+        vu.vi[23] = 7.0_f32.to_bits();
+        assert_eq!(vu.run(0, 0, 0, &mut Out::default()).unwrap(), 26);
+        assert_eq!(vu.vf[2][3], 7.0_f32.to_bits());
+        assert_eq!(vu.vf[3][3], 10.0_f32.to_bits());
+        assert_eq!(vu.vf[4][3], 14.0_f32.to_bits());
+    }
+}
+
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct VuStats {
     pub runs: u64,
@@ -586,6 +619,9 @@ impl Vu1 {
 
     /// The interpreter, from any in-flight state `p` (a fresh one at a run's start).
     pub(crate) fn interp(&mut self, p: &mut Pipe, top: u32, itop: u32, sink: &mut dyn Path1) -> Result<u64, String> {
+        // The generated programs do not issue EFU operations. A native bail
+        // therefore enters the interpreter with an empty EFU pipeline.
+        let mut efu_pending: Option<(u64, u32)> = None;
         let mut pc = p.pc;
         let mut guard = p.pairs as u32;
         loop {
@@ -610,6 +646,17 @@ impl Vu1 {
             if lr.waitq || lr.div {
                 if let Some((r, _)) = p.q_pend {
                     need = need.max(r);
+                }
+            }
+            if let Some((ready, value)) = efu_pending {
+                // WAITP and a second EFU operation can issue one cycle before
+                // P is due. Neither reads P, so commit it before reusing the EFU.
+                if lr.uses_efu {
+                    need = need.max(ready - 1);
+                }
+                if lr.uses_efu || need >= ready {
+                    self.vi[23] = value;
+                    efu_pending = None;
                 }
             }
             p.cyc = need;
@@ -638,7 +685,7 @@ impl Vu1 {
             let before: [u32; 16] = self.vi[..16].try_into().unwrap();
             let previous_kick = p.pending_kick.take();
             if !ibit {
-                branch = self.lower(lo, pc, p, top, itop).map_err(|e| format!("{e} at vu1 {pc:04x}"))?;
+                branch = self.lower(lo, pc, p, top, itop, &mut efu_pending).map_err(|e| format!("{e} at vu1 {pc:04x}"))?;
             }
             // Capture the address at issue, but allow the following pair's store to reach GIF memory.
             if let Some(addr) = previous_kick {
@@ -704,6 +751,9 @@ impl Vu1 {
         if let Some((_, v)) = p.q_pend.take() {
             self.vi[22] = v;
         }
+        if let Some((_, value)) = efu_pending {
+            self.vi[23] = value;
+        }
         while let Some((_, k, v, st)) = p.flags.pop_front() {
             if k == 0 {
                 self.vi[17] = v;
@@ -717,7 +767,7 @@ impl Vu1 {
         Ok(p.cyc)
     }
 
-    fn lower(&mut self, op: u32, pc: usize, p: &mut Pipe, top: u32, itop: u32) -> Result<Option<usize>, String> {
+    fn lower(&mut self, op: u32, pc: usize, p: &mut Pipe, top: u32, itop: u32, efu_pending: &mut Option<(u64, u32)>) -> Result<Option<usize>, String> {
         let cyc = p.cyc;
         let dest = (op >> 21) & 15;
         let it = ((op >> 16) & 31) as usize;
@@ -920,6 +970,7 @@ impl Vu1 {
                             }
                             0x42 => self.vi[20] = 0x3f80_0000 | (s[fsf] & 0x7f_ffff),
                             0x43 => self.vi[20] = 0x3f80_0000 | ((self.vi[20] ^ s[fsf]) & 0x7f_ffff),
+                            0x64 => wvf(self, ready, ft, [self.vi[23]; 4], dest),
                             0x68 => self.set_vi(it, top),
                             0x69 => self.set_vi(it, itop),
                             0x6c => {
@@ -927,6 +978,16 @@ impl Vu1 {
                                 let a = (self.vi[is] & 0x3ff) as usize;
                                 p.pending_kick = Some(a);
                             }
+                            0x70 | 0x76 => {
+                                let [vx, vy, vz, vw] = s.map(fin);
+                                let (value, latency) = if x == 0x70 {
+                                    (vx * vx + vy * vy + vz * vz, 11)
+                                } else {
+                                    (vx + vy + vz + vw, 12)
+                                };
+                                *efu_pending = Some((cyc + latency, fout(value)));
+                            }
+                            0x7b => {}
                             _ => return Err(format!("unknown VU lower {op:08x}")),
                         }
                     }
@@ -944,10 +1005,11 @@ struct LowerInfo {
     reads: [usize; 2],
     waitq: bool,
     div: bool,
+    uses_efu: bool,
 }
 
 fn lower_info(op: u32) -> LowerInfo {
-    let mut li = LowerInfo { reads: [NONE; 2], waitq: false, div: false };
+    let mut li = LowerInfo { reads: [NONE; 2], ..LowerInfo::default() };
     let ft = ((op >> 16) & 31) as usize;
     let fs = ((op >> 11) & 31) as usize;
     match op >> 25 {
@@ -966,6 +1028,11 @@ fn lower_info(op: u32) -> LowerInfo {
                 }
                 0x3b => li.waitq = true,
                 0x3c | 0x42 | 0x43 => li.reads[0] = fs,
+                0x70 | 0x76 => {
+                    li.reads[0] = fs;
+                    li.uses_efu = true;
+                }
+                0x7b => li.uses_efu = true,
                 _ => {}
             }
         }
