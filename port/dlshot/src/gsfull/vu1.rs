@@ -633,6 +633,7 @@ impl Vu1 {
             let lo = w as u32;
             let hi = (w >> 32) as u32;
             let ibit = hi & 0x8000_0000 != 0;
+            let upper_q = self.vi[22];
             let up = self.upper(hi & 0x07ff_ffff, p.clip_latest).map_err(|e| format!("{e} at vu1 {pc:04x}"))?;
             let lr = if ibit { LowerInfo::default() } else { lower_info(lo) };
             // Stalls.
@@ -679,8 +680,12 @@ impl Vu1 {
                 }
                 p.flags.pop_front();
             }
-            // Recompute on the post-stall state (Q / flags may have landed).
-            let up = self.upper(hi & 0x07ff_ffff, p.clip_latest).map_err(|e| format!("{e} at vu1 {pc:04x}"))?;
+            // Only a Q write can change the upper result during the stall.
+            let up = if self.vi[22] != upper_q {
+                self.upper(hi & 0x07ff_ffff, p.clip_latest).map_err(|e| format!("{e} at vu1 {pc:04x}"))?
+            } else {
+                up
+            };
             let mut branch = None;
             let before: [u32; 16] = self.vi[..16].try_into().unwrap();
             let previous_kick = p.pending_kick.take();
