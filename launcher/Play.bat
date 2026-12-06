@@ -1,7 +1,7 @@
 @echo off
 setlocal
 rem Ratchet: Gladiator PC: starts the game with the disc image chosen by Setup.bat (gladiator.cfg).
-rem 60 Hz, MSAA x4, anisotropic x4, borderless window. Saves: %APPDATA%\Gladiator\saves. Log: dl-play.log, errors: dl-play.err.
+rem 60 Hz, quality picked by the GPU (MSAA, anisotropy, scale; set DL_MSAA / DL_ANISO / DL_RENDER_SCALE to force), borderless window. Saves: %APPDATA%\Gladiator\saves. Log: dl-play.log, errors: dl-play.err.
 cd /d "%~dp0" || exit /b 1
 if not exist "gladiator.cfg" (
     echo First run Setup.bat to choose your Ratchet: Gladiator disc image.
