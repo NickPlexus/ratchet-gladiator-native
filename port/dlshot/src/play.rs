@@ -363,7 +363,11 @@ fn run() {
         ee_oracle::cold::install(&mut c, true);
         c.mc.blank_default = true;
         // Normal play keeps the memory card between runs (APPDATA/Gladiator/saves); replays and DL_NO_SAVES=1 start from a blank card.
-        if std::env::var_os("DL_PADLOG").is_none() && !std::env::var_os("DL_NO_SAVES").is_some_and(|v| v != "0") {
+        // DL_REPLAY_DATA_DIR=dir: a replay runs on a copy of the memory card in dir/saves (never on the player's own saves)
+        if let Some(dir) = std::env::var_os("DL_REPLAY_DATA_DIR") {
+            std::env::set_var("DL_DATA_DIR", dir);
+        }
+        if (std::env::var_os("DL_PADLOG").is_none() || std::env::var_os("DL_REPLAY_DATA_DIR").is_some()) && !std::env::var_os("DL_NO_SAVES").is_some_and(|v| v != "0") {
             ee_oracle::mc::enable_persistence();
             eprintln!("saves: memory card files in {}", ee_oracle::mc::data_dir().join("saves").display());
         }
@@ -425,11 +429,16 @@ fn run() {
     let mut wbuf = vec![0u32; DW * H];
     // Target resolution is independent of the window's output resolution.
     let render_scale = std::env::var("DL_RENDER_SCALE").ok().and_then(|v| v.parse::<u32>().ok())
-        .filter(|v| (1..=3).contains(v)).unwrap_or(2);
+        .filter(|v| (1..=3).contains(v)).unwrap_or(if hw::adapter_is_integrated() { 1 } else { 2 });
     let (gw_w, gw_h) = (1920usize, 1080usize);
     // GPU renderer on its own thread: takes the newest captured field, draws it, publishes the 1920 x 1080 picture
     let gpu_out: std::sync::Arc<std::sync::Mutex<(Vec<u32>, u64, f64)>> = std::sync::Arc::new(std::sync::Mutex::new((Vec::new(), 0, 0.0)));
     let use_gpu = full.gpu;
+    // GS -> memory downloads are a barrier for the EE (see oracle_gl/src/dl_sync.rs); DL_ASYNC_DOWNLOADS=1 keeps the old race
+    if !std::env::var_os("DL_ASYNC_DOWNLOADS").is_some_and(|v| v != "0") {
+        let barrier = full.clone();
+        let _ = ee_oracle::dl_sync::HOOK.set(Box::new(move |n, m, ram| barrier.wait_downloads(n, m, ram)));
+    }
     // The host plays PSS movies on the GPU path. DL_NO_MOVIES=1 skips them.
     if use_gpu && !std::env::var_os("DL_NO_MOVIES").is_some_and(|v| v != "0") {
         let movie_full = full.clone();
@@ -563,9 +572,7 @@ fn run() {
                     std::thread::Builder::new().name("gpu-readback".into()).spawn(move || {
                         for batch in rx {
                             let mut downloads = batch.finish(&device);
-                            if let Ok(mut pending) = owner.downloads.lock() {
-                                pending.append(&mut downloads);
-                            }
+                            owner.push_downloads(&mut downloads, 0);
                         }
                     }).ok().map(|_| tx)
                 } else {
@@ -593,6 +600,7 @@ fn run() {
                         }
                     };
                     h.movie_active = false;
+                    full.gpu_taken.fetch_max(cap.seq, std::sync::atomic::Ordering::SeqCst);
                     if init.is_none() {
                         init = full.take_init();
                     }
@@ -607,11 +615,10 @@ fn run() {
                         };
                         if let Some(batch) = inline {
                             let mut dl = batch.finish(&download_device);
-                            if let Ok(mut d) = full.downloads.lock() {
-                                d.append(&mut dl);
-                            }
+                            full.push_downloads(&mut dl, cap.seq);
                         }
                     }
+                    full.mark_done(cap.seq);
                     let downloaded = trace.as_ref().map(|_| Instant::now());
                     let field_timing = cap.field_timing;
                     let capture_frame = cap.gif_dump.is_some();
@@ -736,6 +743,8 @@ fn run() {
     // DL_SAMPLE_FROM=a DL_SAMPLE_TO=b: sampling profile of the game thread over fields a..b, written to stderr (dl-play.err)
     let s_from: Option<u64> = std::env::var("DL_SAMPLE_FROM").ok().and_then(|v| v.parse().ok());
     let s_to: u64 = std::env::var("DL_SAMPLE_TO").ok().and_then(|v| v.parse().ok()).unwrap_or(u64::MAX);
+    let vu1_win: Option<(u64, u64)> = std::env::var("DL_SAMPLE_VU1").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))));
+    let mut vu1_sampler: Option<prof::Sampler> = None;
     let pc_win: Option<(u64, u64)> = std::env::var("DL_PCSAMPLE").ok().and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))));
     #[cfg(feature = "ee-trace")]
     let ee_window = std::env::var("DL_EE_TRACE").ok().map(|value| {
@@ -776,7 +785,9 @@ fn run() {
             }
         }
         // GS -> memory downloads (the pause menu grabs the frame) come back from the GS / GPU thread a few fields later
-        if let Ok(mut d) = full.downloads.lock() {
+        if ee_oracle::dl_sync::enabled() {
+            ee_oracle::dl_sync::vblank(&mut cpu.mem.ram);
+        } else if let Ok(mut d) = full.downloads.lock() {
             for (madr, b) in d.drain(..) {
                 let a = (madr & 0x01ff_fff0) as usize;
                 cpu.mem.ram[a..a + b.len()].copy_from_slice(&b);
@@ -922,6 +933,16 @@ fn run() {
                     eprintln!("pcsample {} at field {field}", if on { "on" } else { "off" });
                 }
             }
+            // DL_SAMPLE_VU1=a,b: samples the "gsfull-vu1" thread (VIF1 + VU1) over fields a..b and prints the profile.
+            if let Some((a, b)) = vu1_win {
+                if field == a {
+                    vu1_sampler = prof::Sampler::start_named("gsfull-vu1");
+                } else if field == b {
+                    if let Some(s) = vu1_sampler.take() {
+                        s.report(40);
+                    }
+                }
+            }
             if s_from == Some(field) {
                 let a = &cpu.vu0_aot;
                 if a.prof {
@@ -942,10 +963,31 @@ fn run() {
                     s.report(40);
                 }
             }
+            // DL_ICOUNT_LOG=1: one line per field (icount, pc, sp, ra, a checksum of the first 64 KB of RAM above 0x1c0000) to find where two runs part
+            if std::env::var_os("DL_ICOUNT_LOG").is_some() {
+                use std::io::Write;
+                static F: std::sync::Mutex<Option<std::io::BufWriter<std::fs::File>>> = std::sync::Mutex::new(None);
+                let mut g = F.lock().unwrap();
+                let w = g.get_or_insert_with(|| std::io::BufWriter::new(std::fs::File::create("dl-icount.txt").unwrap()));
+                let ck = cpu.mem.ram[0x1c0000..0x1d0000].iter().fold(0u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+                let last: Vec<String> = (1..=6).map(|k| format!("{:x}", cpu.ring[cpu.ri.wrapping_sub(k) & 63])).collect();
+                let _ = writeln!(w, "{} {} {:08x} {:08x} {:08x} {:016x} ring {}", field, cpu.icount, cpu.pc, cpu.g(29) as u32, cpu.g(31) as u32, ck, last.join(","));
+                let _ = writeln!(w, "  irq dstat {:08x} dmask {:08x} intc {:08x} imask {:08x} status {:08x} cause {:08x} dirty {} lines {:?} flag {:08x} due {} limit {} tick {} dma_due {} pend {} vif1 chcr {:08x} madr {:08x} qwc {:x} tadr {:08x} asr {:08x} {:08x} vifstat {:08x} tagq {:08x}", cpu.mem.hw32(0x1000_e010), cpu.mem.hw32(0x1000_e010) >> 16, cpu.mem.hw32(0x1000_f000), cpu.mem.hw32(0x1000_f010), cpu.cp0[12], cpu.cp0[13], cpu.mem.irq_dirty, cpu.mem.irq_lines(), u32::from_le_bytes(cpu.mem.ram[0x2200dc..0x2200e0].try_into().unwrap()), cpu.mem.due, cpu.mem.limit, cpu.mem.tick, cpu.mem.dma_due, cpu.mem.vif1_pend.is_some(), cpu.mem.hw32(0x1000_9000), cpu.mem.hw32(0x1000_9010), cpu.mem.hw32(0x1000_9020), cpu.mem.hw32(0x1000_9030), cpu.mem.hw32(0x1000_9040), cpu.mem.hw32(0x1000_9050), cpu.mem.hw32(0x1000_3c00), u32::from_le_bytes(cpu.mem.ram[(cpu.mem.hw32(0x1000_9030) & 0x01ff_fff0) as usize..][..4].try_into().unwrap()));
+                if field % 60 == 0 { let _ = w.flush(); }
+            }
             LAST_VB.store(cpu.icount, std::sync::atomic::Ordering::Relaxed);
             if field % 60 == 0 {
                 let el = t_start.elapsed().as_secs_f64();
                 let window_s = (el - t_last).max(1e-3);
+                {
+                    use std::sync::atomic::Ordering::Relaxed as R;
+                    static PREV: std::sync::Mutex<(u64, u64, u64)> = std::sync::Mutex::new((0, 0, 0));
+                    let (ri, ist, rns) = (ee_oracle::REC_INSNS.load(R), ee_oracle::INTERP_STEPS.load(R), ee_oracle::REC_NS.load(R));
+                    let mut p = PREV.lock().unwrap();
+                    let _ = writeln!(log, "snd-ee: {:.2} ms/field in the sound calls", ee_oracle::snd_lle::EE_NS.swap(0, R) as f64 / 60e6);
+                    let _ = writeln!(log, "ee-split: compiled {:.2}M insns {:.1} ms/field | interpreter {:.2}M steps per field", (ri - p.0) as f64 / 60e6, (rns - p.2) as f64 / 60e6, (ist - p.1) as f64 / 60e6);
+                    *p = (ri, ist, rns);
+                }
                 let _ = writeln!(log, "field {field} t {el:.1}s fps {:.1} pc {:08x} insns {}M | gpu frames {hw_frames} render+present {:.1} ms avg | stage ms: ee {:.1} vu1 {:.1} gs {:.1}", 60.0 / (el - t_last).max(1e-3), cpu.pc, cpu.icount / 1_000_000, hw_ms / hw_frames.max(1) as f64, full.ee.mean_ms(), full.vu.mean_ms(), full.ras.mean_ms());
                 if use_gpu {
                     let d = hw::DIAG.lock().map(|d| d.clone()).unwrap_or_default();

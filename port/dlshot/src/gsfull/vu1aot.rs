@@ -56,14 +56,23 @@ fn refresh(vu: &mut Vu1) {
     }
     let sse = *vu.aot_cache.sse41.get_or_insert_with(|| std::arch::is_x86_feature_detected!("sse4.1"));
     let m = vu.micro();
-    let mut best: Option<usize> = None;
+    // the program whose non-zero words match the image and that fixes the most of it (a zero word of CODE = "not part of the
+    // program": a longer snapshot that is mostly zero must not shadow the program that really describes the image)
+    let mut best: Option<(usize, usize)> = None;
     if sse {
         for (k, p) in progs::PROGS.iter().enumerate() {
-            if m.len() >= p.code.len() && p.code.iter().zip(m.iter()).all(|(c, x)| *c == 0 || c == x) && best.is_none_or(|b| progs::PROGS[b].code.len() < p.code.len()) {
-                best = Some(k);
+            // a snapshot of the whole micro memory (2048 pairs, from DL_VU1IMG) matches only that exact image: its zero pairs are
+            // empty memory, not "any code", and a live image with stubs uploaded there is another program
+            let exact = p.code.len() >= 2048;
+            if m.len() >= p.code.len() && p.code.iter().zip(m.iter()).all(|(c, x)| (*c == 0 && !exact) || c == x) {
+                let fixed = p.code.iter().filter(|&&c| c != 0).count();
+                if best.is_none_or(|(_, f)| fixed > f) {
+                    best = Some((k, fixed));
+                }
             }
         }
     }
+    let best = best.map(|(k, _)| k);
     vu.aot_cache.mgen = g;
     vu.aot_cache.prog = best;
 }

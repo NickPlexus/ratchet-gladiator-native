@@ -266,6 +266,18 @@ pub struct GsFull {
     recycled_cap: Mutex<Option<super::gs::Capture>>,
     /// GS -> memory download bytes (EE address, bytes) waiting for the EE thread to write them into RAM.
     pub downloads: Mutex<Vec<(u32, Vec<u8>)>>,
+    /// Downloads delivered so far and the wake-up for the EE thread that waits for them (`oracle_gl::dl_sync`).
+    pub delivered: std::sync::atomic::AtomicU64,
+    pub dl_ready: Condvar,
+    /// Highest capture number the GPU thread has completely handled (downloads queued), and the capture number of each queued download.
+    pub gpu_done: std::sync::atomic::AtomicU64,
+    pub barrier_off: std::sync::atomic::AtomicBool,
+    /// Highest capture number the GPU thread has taken (debug)
+    pub gpu_taken: std::sync::atomic::AtomicU64,
+    /// Highest field the raster stage has finished, and the highest capture number it has published (fields without draws publish nothing).
+    pub published: std::sync::atomic::AtomicU64,
+    pub last_cap: std::sync::atomic::AtomicU64,
+    pub dl_seq: Mutex<Vec<u64>>,
     /// The main target's pixels (FBP 0xF4, 512 x 448, PSMCT32) at the first field, to start the GPU target from.
     init: Mutex<Option<Vec<u32>>>,
 }
@@ -303,6 +315,53 @@ impl GsFull {
             self.capture_ready.notify_one();
         }
         Ok(cap)
+    }
+
+    /// Adds finished downloads (of capture `seq`) to the queue the EE thread drains.
+    pub fn push_downloads(&self, v: &mut Vec<(u32, Vec<u8>)>, seq: u64) {
+        if v.is_empty() {
+            return;
+        }
+        if let (Ok(mut d), Ok(mut q)) = (self.downloads.lock(), self.dl_seq.lock()) {
+            q.extend(std::iter::repeat(seq).take(v.len()));
+            d.append(v);
+        }
+    }
+
+    /// The GPU thread is done with capture `seq` (its downloads, if any, are queued).
+    pub fn mark_done(&self, seq: u64) {
+        self.gpu_done.fetch_max(seq, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(_g) = self.downloads.lock() {
+            self.dl_ready.notify_all();
+        }
+    }
+
+    /// EE side of the barrier: waits (1 s at most: the first frames of a level can wait for shader compilation) until capture `wait_for` is done, then moves the downloads of captures <= `upto` into `ram`.
+    pub fn wait_downloads(&self, wait_for: u64, upto: u64, ram: &mut [u8]) {
+        let Ok(d) = self.downloads.lock() else { return };
+        // the first frames of a level can keep the GPU thread busy for a second or more (HD textures): the EE waits for it, once; after a timeout the barrier is off
+        let ok = if wait_for > 0 && !self.barrier_off.load(std::sync::atomic::Ordering::Relaxed) {
+            self.dl_ready.wait_timeout_while(d, std::time::Duration::from_secs(1), |_| !(self.published.load(std::sync::atomic::Ordering::SeqCst) >= wait_for && self.gpu_done.load(std::sync::atomic::Ordering::SeqCst) >= self.last_cap.load(std::sync::atomic::Ordering::SeqCst)))
+                .map(|(g, t)| {
+                    if t.timed_out() {
+                                                self.barrier_off.store(true, std::sync::atomic::Ordering::Relaxed);
+                        eprintln!("download barrier switched off: timed out waiting for field {wait_for} (gpu done {}, published {}, last capture {}, taken {})", self.gpu_done.load(std::sync::atomic::Ordering::SeqCst), self.published.load(std::sync::atomic::Ordering::SeqCst), self.last_cap.load(std::sync::atomic::Ordering::SeqCst), self.gpu_taken.load(std::sync::atomic::Ordering::SeqCst));
+                    }
+                    g
+                })
+        } else {
+            Ok(d)
+        };
+        let Ok(mut d) = ok else { return };
+        let Ok(mut q) = self.dl_seq.lock() else { return };
+        let n = q.iter().take_while(|&&s| s <= upto).count();
+        q.drain(..n);
+        for (madr, b) in d.drain(..n) {
+            let a = (madr & 0x01ff_fff0) as usize;
+            if a + b.len() <= ram.len() {
+                ram[a..a + b.len()].copy_from_slice(&b);
+            }
+        }
     }
 
     pub fn recycle_capture(&self, mut cap: super::gs::Capture) {
@@ -414,7 +473,65 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
         .spawn(move || {
             let _flag = Flag { shared: sh.clone(), closes_capture: false };
             let mut n = 0u64;
+            let aot_mode = pipe.vu.aot_mode;
+            let diff_field = std::env::var("DL_VU1_DIFF_FIELD")
+                .ok()
+                .and_then(|field| field.parse::<u64>().ok());
+            let trace_packet = std::env::var("DL_VU1_PACKET").ok().map(|spec| {
+                let (field, file) = spec.split_once(',').expect("DL_VU1_PACKET=field,file");
+                let bytes = std::fs::read(file).expect("VU1 packet prefix");
+                assert!(!bytes.is_empty() && bytes.len() % 16 == 0, "expected a GIF packet prefix");
+                let packet: Vec<u128> = bytes.chunks_exact(16)
+                    .map(|word| u128::from_le_bytes(word.try_into().unwrap()))
+                    .collect();
+                (field.parse::<u64>().expect("VU1 packet field"), packet)
+            });
+            let mut previous_diff = None;
+            // DL_VU1PROF_WIN=a,b: the uncovered / bailed VU1 runs of fields a..b (needs DL_VU1PROF=1), printed at field b.
+            let prof_win: Option<(u64, u64)> = std::env::var("DL_VU1PROF_WIN").ok()
+                .and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))));
             loop {
+                if let Some((a, b)) = prof_win {
+                    if n == a {
+                        pipe.vu.aot.bail_at.clear();
+                        pipe.vu.aot.native = 0;
+                        pipe.vu.aot.bails = 0;
+                        pipe.vu.aot.interp = 0;
+                    } else if n == b {
+                        let a = &pipe.vu.aot;
+                        eprintln!("vu1 aot window: native {} bails {} interp {}", a.native, a.bails, a.interp);
+                        let mut v: Vec<_> = a.bail_at.iter().collect();
+                        v.sort_by(|x, y| y.1.cmp(x.1));
+                        for ((id, pc), c) in v.iter().take(40) {
+                            eprintln!("  prog {id} {} {:#x} x{c}", if pc & 0x8000_0000 != 0 { "entry" } else { "bail" }, pc & 0x7fff_ffff);
+                        }
+                        eprintln!("vu1 native time {:.1} ms total", a.native_ns as f64 / 1e6);
+                        let mut b: Vec<_> = a.bail_ns.iter().collect();
+                        b.sort_by(|x, y| y.1.cmp(x.1));
+                        for ((id, pc), ns) in b.iter().take(12) {
+                            eprintln!("  bail-time prog {id} {pc:#x}: {:.1} ms", **ns as f64 / 1e6);
+                        }
+                    }
+                }
+                if let Some((field, compared, differed)) = previous_diff.take() {
+                    eprintln!(
+                        "VU1AOT field {field}: {} compared, {} differed",
+                        pipe.vu.aot.compared - compared,
+                        pipe.vu.aot.differed - differed,
+                    );
+                    for message in pipe.vu.diff_log.drain(..) {
+                        eprintln!("{message}");
+                    }
+                    pipe.vu.aot_mode = aot_mode;
+                }
+                if diff_field == Some(n + 1) {
+                    pipe.vu.diff_log.clear();
+                    pipe.vu.aot_mode = super::vu1::AotMode::Diff;
+                    previous_diff = Some((n + 1, pipe.vu.aot.compared, pipe.vu.aot.differed));
+                }
+                if let Some((field, packet)) = &trace_packet {
+                    pipe.out.trace_packet = (*field == n + 1).then(|| packet.clone());
+                }
                 if let Some(jobs) = &early_jobs {
                     let mut f = Field::default();
                     let mut started = None;
@@ -567,11 +684,7 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
                         dump.qwords.extend_from_slice(&f.qs);
                     }
                     raster(&mut g, &f);
-                    if !g.downloads.is_empty() {
-                        if let Ok(mut downloads) = sh.downloads.lock() {
-                            downloads.append(&mut g.downloads);
-                        }
-                    }
+                    sh.push_downloads(&mut g.downloads, f.field + 1);
                     capture_ns += t.elapsed().as_nanos() as u64;
                     capture_qwords += f.qs.len();
                     if measure_cycles {
@@ -604,9 +717,15 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
                             timing.gs_publish_wait_ns = publish_wait;
                             timing
                         });
+                        cap.seq = f.field + 1;
+                        sh.last_cap.store(cap.seq, std::sync::atomic::Ordering::SeqCst);
                         s.pending = Some(cap);
                         drop(s);
                         sh.capture_ready.notify_one();
+                    }
+                    sh.published.store(f.field + 1, std::sync::atomic::Ordering::SeqCst);
+                    if let Ok(_g) = sh.downloads.lock() {
+                        sh.dl_ready.notify_all();
                     }
                     if log {
                         eprintln!(
@@ -625,11 +744,7 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
                     continue;
                 }
                 raster(&mut g, &f);
-                if !g.downloads.is_empty() {
-                    if let Ok(mut d) = sh.downloads.lock() {
-                        d.append(&mut g.downloads);
-                    }
-                }
+                sh.push_downloads(&mut g.downloads, f.field + 1);
                 let pic = present(&mut g, &f.crtc);
                 let ns = t.elapsed().as_nanos() as u64;
                 sh.ras.work(ns);

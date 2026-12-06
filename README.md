@@ -12,7 +12,8 @@
 - **Boots straight from your disc image**: logos, main menu, new game, difficulty, levels. No BIOS, no savestates, no emulator.
 - **The whole single-player game is playable**: story levels, arena challenges, vendor, in-engine cutscenes, pause menu.
 - **Sound and cutscenes in the Windows release.** The original PAL 989snd and astrm modules are loaded from the disc image. Audio was tested in the menu, during the ship sequence and in the first arena. PAL cutscenes play through the host's MPEG-2 player.
-- **Native 60 Hz mode** enabled at boot on the PAL disc. Gameplay is generally around 60 FPS, with slower spots in this build.
+- **Native 60 Hz mode** enabled at boot on the PAL disc. In our recorded-play tests (RX 5700 XT, 2× resolution, MSAA ×4, HD textures) DreadZone Station runs at 87–99 FPS and the heaviest scene we have, Catacrom by the water, at 51–64 FPS (it was 23–30 before the latest VU1 work).
+- **Sound works**: the game's own 989snd driver runs in a thread of its own, so it no longer steals time from the game.
 - **Native 16:9** (the game's own widescreen mode).
 - **Persistent saves**: the memory card is a file in `%APPDATA%\Gladiator\saves`, written atomically with a backup copy.
 - **Keyboard and mouse**: mouse camera, mouse released in menus, borderless full screen on the monitor of your choice, sharp on high-DPI screens, Alt+F4.
@@ -37,6 +38,9 @@
 - **No crashes in long sessions**: host stack leak, GPU thread death on large mip chains, stream-loader hang, VU1 endless loops, all fixed; a 9 840-field replay runs without a single GPU error.
 
 ### Speed
+- **VU1 programs no longer fall back to the interpreter.** The generator (`port/tools/vu1aot`) now knows the EFU unit (ESUM, ESADD, ERLENG, ESQRT, the P register) and jump tables for computed jumps; one missing instruction had been costing about a third of the VU1 thread's time. The interpreter itself learned ERLENG and ESQRT, so some sparks and particles that used to go missing are drawn now. Native code is checked against the interpreter run by run (`VU1AOT=diff`).
+- **Catacrom code compiled in more groups** (18 groups, 493 functions) and a barrier that applies GS→EE downloads at a fixed field removed the run-to-run differences the faster code had exposed.
+- Automatic quality: integrated graphics start with lighter settings (not yet tested on one); explicit `DL_*` settings always win; anisotropy goes up to 16×.
 - Heavy arena scenes brought to 60 FPS through ahead-of-time VU programs, a separate thread for GPU vertex and command preparation, packed GS readbacks, faster GIF parsing and texture decoding, a tuned Direct3D 12 present queue and a texture-cache fix that removed the stutter at arena transitions.
 
 ### Tools
@@ -82,8 +86,8 @@ We’re actively working on the following issues.
 
 - Some cutscenes play audio over a black screen. The cause is still under investigation. You can listen to them or skip them and continue playing.
 - Subtitles are out of sync with dialogue in some cutscenes.
-- The game occasionally speeds up, and audio sometimes stutters.
-- Gameplay generally runs around 60 FPS, but the latest changes and HD texture replacements can bring some scenes down to about 40 FPS.
+- Audio can still stutter when a frame takes longer than 16.7 ms.
+- Heavy scenes (Catacrom by the water) run at 51–64 FPS on an RX 5700 XT; weaker or integrated GPUs will be slower.
 - Some textures flicker, shadows can render incorrectly, and the ship’s engine effects at DreadZone Station look wrong.
 - The DreadZone Station floor sometimes shows Ratchet’s wrench texture when the camera angle changes.
 - **Rare skeleton twitches**: once in a while Ratchet's pose breaks for a single frame on a sharp camera turn.
@@ -93,6 +97,8 @@ We’re actively working on the following issues.
 ## Plans
 
 - **Full campaign audio validation**, including later cutscenes and level transitions.
+- **More speed**: the EE interpreter and the last VU1 jump tables, other levels profiled the same way.
+- **Start screen, HUD in true 16:9, an in-game settings menu** (frame limit, anisotropy, MSAA, draw distance).
 - **Modern lighting**: a switchable, more realistic look with soft shadows, reflections and local lights, drawn from the game's own scene data.
 - **Many more skins**: the game's multiplayer skins in the story, models from other Ratchet & Clank games, a skin menu.
 - **Subtitles where the game has none**: arena hosts, Clank's hints, the side stories.

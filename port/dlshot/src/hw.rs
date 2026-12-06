@@ -596,6 +596,25 @@ fn f32_of(h: u16) -> f32 {
     s * (1.0 + m / 1024.0) * (2.0f32).powi(e - 15)
 }
 
+/// True when the adapter the game will use (high performance preference) is an integrated or software GPU: the defaults
+/// that cost fill rate and bandwidth (internal scale 2, MSAA, ROV shadows) are lowered there; explicit DL_* settings still win.
+pub fn adapter_is_integrated() -> bool {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let inst = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let Ok(ad) = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })) else { return false };
+        let t = ad.get_info().device_type;
+        eprintln!("hw: adapter class {t:?}");
+        matches!(t, wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu | wgpu::DeviceType::VirtualGpu)
+    })
+}
+
 impl Hw {
     pub fn new() -> Option<Hw> {
         Hw::with_window(None)
@@ -616,8 +635,9 @@ impl Hw {
         }))
         .ok()?;
         eprintln!("hw: adapter {:?}", ad.get_info().name);
+        let windowed = surface.is_some();
         let requested = std::env::var("DL_MSAA").ok().and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(if surface.is_some() { 8 } else { 1 });
+            .unwrap_or(if surface.is_some() && !adapter_is_integrated() { 8 } else { 1 });
         let feature = wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         let color = ad.get_texture_format_features(wgpu::TextureFormat::Rgba16Float).flags;
         let depth = ad.get_texture_format_features(wgpu::TextureFormat::Depth24PlusStencil8).flags;
@@ -701,7 +721,7 @@ impl Hw {
                 ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: true },
             }],
         });
-        let anisotropy = std::env::var("DL_ANISO").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(1).clamp(1, 8) as f64;
+        let anisotropy = std::env::var("DL_ANISO").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if windowed && !adapter_is_integrated() { 4 } else { 1 }).clamp(1, 16) as f64;
         Some(Hw { movie: None, movie_active: false, hero: None, hero_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, ms_date_layout, surface: surface.map(|s| (s, None)), adapter: ad, pipes: HashMap::new(), texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() })
     }
 

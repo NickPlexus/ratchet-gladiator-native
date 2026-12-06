@@ -739,9 +739,10 @@ impl Mem {
         }
         if chcr & 1 == 0 && self.gsq.is_some() {
             self.gs_job(crate::gs::Job::Download(madr0, qwc));
+            crate::dl_sync::request();
         }
         let mut words = if cap { crate::gs::take_words(self.vif1_words) } else { Vec::new() };
-        let mut marks = vec![(0usize, 0u32)];
+        let mut marks = vec![(0usize, madr0 & !0xf)];
         if cap {
             self.dma_words(self.hw32(VIF1 + 0x10), qwc, &mut words);
             if mode == 0 {
@@ -785,7 +786,7 @@ impl Mem {
                 };
                 if cap {
                     if chcr & 0x40 != 0 {
-                        marks.push((words.len(), 2));
+                        marks.push((words.len(), (tadr & !0xf) | 2));
                         let t = self.dma_qw(tadr);
                         words.push((t >> 64) as u32);
                         words.push((t >> 96) as u32);
@@ -797,7 +798,7 @@ impl Mem {
                             g.blocks.push((words.len(), src, q, id));
                         }
                     }
-                    marks.push((words.len(), 0));
+                    marks.push((words.len(), src & !0xf));
                     self.dma_words(src, q, &mut words);
                 }
                 madr = data.wrapping_add(q * 16);
@@ -867,6 +868,18 @@ impl Mem {
     }
 
     fn gsc_vif1(&mut self, w: Vec<u32>, marks: Vec<(usize, u32)>) {
+        static TRACE_SHADOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE_SHADOW.get_or_init(|| std::env::var_os("DL_TRACE_SHADOW_DMA").is_some()) {
+            for (offset, words) in w.windows(4).enumerate() {
+                if words == [0x44, 0x80, 0x42, 0] {
+                    let mark = marks.partition_point(|&(start, _)| start <= offset);
+                    if let Some(&(start, address)) = mark.checked_sub(1).and_then(|i| marks.get(i)) {
+                        eprintln!("shadow DMA: EE pc {:08x}, packet word {:08x}, DMA tag {:08x}",
+                            self.pc, address.wrapping_add(((offset - start) * 4) as u32), self.hw32(VIF1 + 0x30));
+                    }
+                }
+            }
+        }
         let job = crate::gs::Job::Vif1(w, marks, self.dispfb());
         self.gs_job(job);
     }

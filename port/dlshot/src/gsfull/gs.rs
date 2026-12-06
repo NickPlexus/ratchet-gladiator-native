@@ -87,6 +87,8 @@ pub struct FieldTiming {
 
 #[derive(Default)]
 pub struct Capture {
+    /// 1-based number of the EE field this capture ends (downloads of the fields <= seq are in it)
+    pub seq: u64,
     pub field_timing: Option<FieldTiming>,
     pub gif_dump: Option<GifDump>,
     pub main_fbp: Option<u32>,

@@ -1,0 +1,102 @@
+prog 21 entry a8
+prog 22 entry 10
+prog 22 entry 1018
+prog 22 entry 5b8
+prog 22 entry 698
+prog 22 entry f38
+prog 22 jr * 1018
+prog 22 jr * 1b98
+prog 22 jr * 1ba8
+prog 22 jr * 1bb8
+prog 22 jr * 5b8
+prog 22 jr * 698
+prog 22 jr * f38
+prog 23 entry 2488
+prog 23 entry 2530
+prog 23 entry 2760
+prog 23 entry 30
+prog 23 entry 3580
+prog 23 entry 3838
+prog 23 entry 3928
+prog 23 entry 40
+prog 23 entry 50
+prog 23 entry 70
+prog 23 entry 80
+prog 23 entry a0
+prog 23 jr * 2488
+prog 23 jr * 2530
+prog 23 jr * 2760
+prog 23 jr * 2808
+prog 23 jr * 3490
+prog 23 jr * 3580
+prog 23 jr * 3838
+prog 23 jr * 3928
+prog 24 entry 3e80
+prog 24 entry 3e90
+prog 24 entry 3eb0
+prog 24 entry 50
+prog 24 entry 70
+prog 24 jr * 0
+prog 24 jr * 2050
+prog 24 jr * 27d8
+prog 24 jr * 2878
+prog 24 jr * 28c8
+prog 24 jr * 2918
+prog 24 jr * 2968
+prog 25 entry 10
+prog 25 entry 30
+prog 25 entry 40
+prog 25 entry 50
+prog 25 entry 80
+prog 25 entry 90
+prog 25 entry c0
+prog 25 entry d8
+prog 25 jr * d8
+prog 26 entry 3e80
+prog 26 entry 3e90
+prog 26 entry 3eb0
+prog 26 entry 660
+prog 26 entry 6e0
+prog 26 entry 70
+prog 26 jr * 660
+prog 26 jr * 6e0
+prog 26 jr * aa8
+prog 27 entry 10
+prog 27 entry 30
+prog 27 entry 3a70
+prog 27 entry 80
+prog 27 entry 90
+prog 27 jr * 2278
+prog 27 jr * 22b8
+prog 27 jr * 22f8
+prog 27 jr * 2338
+prog 27 jr * 2458
+prog 27 jr * 2608
+prog 27 jr * 3a70
+prog 27 jr * 3a80
+prog 27 jr * 3a90
+prog 27 jr * 3aa0
+prog 28 entry 318
+prog 28 entry 88
+prog 28 entry a8
+prog 28 jr * 8c8
+prog 29 entry 0
+prog 30 entry 0
+prog 31 entry 0
+prog 32 entry 0
+prog 33 entry 0
+prog 34 entry 0
+prog 34 entry 70
+prog 22 jr * 1bc8
+prog 26 jr * 660
+prog 26 jr * 6e0
+prog 26 jr * aa8
+prog 26 jr * be8
+prog 26 jr * d30
+prog 26 jr * e70
+prog 26 jr * fb8
+prog 28 jr * 8c8
+prog 28 jr * a38
+prog 28 jr * bb0
+prog 28 jr * d20
+prog 28 jr * e98

@@ -250,7 +250,8 @@ impl Gs {
                 }
             }
         }
-        for (k, &(at, ph)) in marks.iter().enumerate() {
+        for (k, &(at, address_and_phase)) in marks.iter().enumerate() {
+            let ph = address_and_phase & 3;
             let end = marks.get(k + 1).map(|m| m.0).unwrap_or(w.len()).min(w.len());
             self.vif_phase = ph;
             let mut i = at;

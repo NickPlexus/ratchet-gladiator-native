@@ -86,6 +86,38 @@ pub(crate) fn fdiv(a: u32, b: u32) -> u32 {
     }
     fout(fin(a) / fin(b))
 }
+/// EFU results as P bits (shared by the interpreter and the generated programs). Latencies: see `EFU_LAT`.
+#[inline(always)]
+pub(crate) fn efu_sum(s: [u32; 4]) -> u32 {
+    let [vx, vy, vz, vw] = s.map(fin);
+    fout(vx + vy + vz + vw)
+}
+#[inline(always)]
+pub(crate) fn efu_sadd(s: [u32; 4]) -> u32 {
+    let [vx, vy, vz, _] = s.map(fin);
+    fout(vx * vx + vy * vy + vz * vz)
+}
+#[inline(always)]
+pub(crate) fn efu_rleng(s: [u32; 4]) -> u32 {
+    let [vx, vy, vz, _] = s.map(fin);
+    let sum = vx * vx + vy * vy + vz * vz;
+    if sum > 0.0 { fout(1.0 / sum.sqrt()) } else { 0 }
+}
+/// ESQRT: sqrt of |fs.fsf| (same as SQRT).
+#[inline(always)]
+pub(crate) fn efu_sqrt(t: u32) -> u32 {
+    fsqrt(t)
+}
+/// EFU latency in cycles by lower special2 index (0x70 ESADD, 0x73 ERLENG, 0x76 ESUM, 0x78 ESQRT).
+pub(crate) fn efu_lat(x: u32) -> u64 {
+    match x {
+        0x70 => 11,
+        0x73 => 24,
+        0x76 => 12,
+        _ => 12,
+    }
+}
+
 /// VU SQRT of |t|.
 pub(crate) fn fsqrt(t: u32) -> u32 {
     let b = t & 0x7fff_ffff;
@@ -217,6 +249,11 @@ pub struct AotStats {
     pub differed: u64,
     /// Bails by (native program id, pc where the interpreter took over).
     pub bail_at: std::collections::BTreeMap<(u8, usize), u64>,
+    /// DL_VU1PROF: JR / JALR targets the interpreter executed, by (native program id, target).
+    pub jr_seen: std::collections::BTreeMap<(u8, usize), u64>,
+    /// DL_VU1PROF: time the interpreter spent finishing runs after a bail, ns, by (program id, bail pc); native run time.
+    pub bail_ns: std::collections::BTreeMap<(u8, usize), u64>,
+    pub native_ns: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -234,6 +271,8 @@ pub(crate) struct Pipe {
     pub cyc: u64,
     pub ready: [u64; 33],
     pub q_pend: Option<(u64, u32)>,
+    /// pending EFU result (ready cycle, value for P = vi[23])
+    pub efu_pend: Option<(u64, u32)>,
     /// (ready cycle, kind 0 = MAC (value, status) / 1 = clip (value), value, status bits)
     pub flags: VecDeque<(u64, u8, u32, u32)>,
     pub clip_latest: u32,
@@ -252,6 +291,7 @@ impl Pipe {
             cyc: 0,
             ready: [0; 33],
             q_pend: None,
+            efu_pend: None,
             flags: VecDeque::new(),
             clip_latest: clip,
             taken: None,
@@ -517,9 +557,15 @@ impl Vu1 {
     /// Native code when the micro memory and the entry are covered, else (or from a bail point) the interpreter.
     /// Runs under the run's MXCSR.
     pub(crate) fn run_native(&mut self, start: usize, top: u32, itop: u32, sink: &mut dyn Path1) -> Result<u64, String> {
+        static PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prof = *PROF.get_or_init(|| std::env::var_os("DL_VU1PROF").is_some());
+        let t0 = prof.then(std::time::Instant::now);
         match crate::gsfull::vu1aot::exec(self, start, top, itop, sink) {
             crate::gsfull::vu1aot::Exec::Done(c) => {
                 self.aot.native += 1;
+                if let Some(t0) = t0 {
+                    self.aot.native_ns += t0.elapsed().as_nanos() as u64;
+                }
                 Ok(c)
             }
             crate::gsfull::vu1aot::Exec::Bail(mut p) => {
@@ -527,6 +573,14 @@ impl Vu1 {
                 self.aot.bails += 1;
                 let id = crate::gsfull::vu1aot::native_prog(self).unwrap_or(255);
                 *self.aot.bail_at.entry((id, p.pc)).or_default() += 1;
+                if let Some(t0) = t0 {
+                    self.aot.native_ns += t0.elapsed().as_nanos() as u64;
+                    let t1 = std::time::Instant::now();
+                    let pc = p.pc;
+                    let r = self.interp(&mut p, top, itop, sink);
+                    *self.aot.bail_ns.entry((id, pc)).or_default() += t1.elapsed().as_nanos() as u64;
+                    return r;
+                }
                 self.interp(&mut p, top, itop, sink)
             }
             crate::gsfull::vu1aot::Exec::NotCovered => {
@@ -569,6 +623,16 @@ impl Vu1 {
                 let mut p = Pipe::fresh(start, self.vi[18]);
                 self.interp(&mut p, top, itop, sink)
             }
+        }
+    }
+
+    /// DL_VU1PROF: records an interpreted JR / JALR target for the generator profile (`prog N jr * TARGET`).
+    #[cold]
+    fn note_jr(&mut self, t: usize) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var_os("DL_VU1PROF").is_some()) {
+            let id = crate::gsfull::vu1aot::native_prog(self).unwrap_or(255);
+            *self.aot.jr_seen.entry((id, t)).or_default() += 1;
         }
     }
 
@@ -619,9 +683,8 @@ impl Vu1 {
 
     /// The interpreter, from any in-flight state `p` (a fresh one at a run's start).
     pub(crate) fn interp(&mut self, p: &mut Pipe, top: u32, itop: u32, sink: &mut dyn Path1) -> Result<u64, String> {
-        // The generated programs do not issue EFU operations. A native bail
-        // therefore enters the interpreter with an empty EFU pipeline.
-        let mut efu_pending: Option<(u64, u32)> = None;
+        // A native bail hands over its pending EFU result (`Pipe::efu_pend`).
+        let mut efu_pending: Option<(u64, u32)> = p.efu_pend.take();
         let mut pc = p.pc;
         let mut guard = p.pairs as u32;
         loop {
@@ -868,9 +931,14 @@ impl Vu1 {
                 self.set_vi(it, ((pc + 16) / 8) as u32);
                 return Ok(Some(target()));
             }
-            0x24 => return Ok(Some(((bvi(self, is) as usize) * 8) & 0x3ff8)),
+            0x24 => {
+                let t = ((bvi(self, is) as usize) * 8) & 0x3ff8;
+                self.note_jr(t);
+                return Ok(Some(t));
+            }
             0x25 => {
                 let t = ((bvi(self, is) as usize) * 8) & 0x3ff8;
+                self.note_jr(t);
                 self.set_vi(it, ((pc + 16) / 8) as u32);
                 return Ok(Some(t));
             }
@@ -983,14 +1051,14 @@ impl Vu1 {
                                 let a = (self.vi[is] & 0x3ff) as usize;
                                 p.pending_kick = Some(a);
                             }
-                            0x70 | 0x76 => {
-                                let [vx, vy, vz, vw] = s.map(fin);
-                                let (value, latency) = if x == 0x70 {
-                                    (vx * vx + vy * vy + vz * vz, 11)
-                                } else {
-                                    (vx + vy + vz + vw, 12)
+                            0x70 | 0x73 | 0x76 | 0x78 => {
+                                let value = match x {
+                                    0x70 => efu_sadd(s),
+                                    0x73 => efu_rleng(s),
+                                    0x76 => efu_sum(s),
+                                    _ => efu_sqrt(s[fsf]),
                                 };
-                                *efu_pending = Some((cyc + latency, fout(value)));
+                                *efu_pending = Some((cyc + efu_lat(x), value));
                             }
                             0x7b => {}
                             _ => return Err(format!("unknown VU lower {op:08x}")),
@@ -1033,7 +1101,7 @@ fn lower_info(op: u32) -> LowerInfo {
                 }
                 0x3b => li.waitq = true,
                 0x3c | 0x42 | 0x43 => li.reads[0] = fs,
-                0x70 | 0x76 => {
+                0x70 | 0x73 | 0x76 | 0x78 => {
                     li.reads[0] = fs;
                     li.uses_efu = true;
                 }

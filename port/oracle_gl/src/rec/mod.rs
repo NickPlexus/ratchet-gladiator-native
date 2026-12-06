@@ -794,11 +794,23 @@ impl Cpu {
         };
         let sp = self.r[29] as u32;
         let up = sp.wrapping_add(frame);
+        // [PC] (speed) A compiled function (and the vblank poll heads) can only be entered at a control transfer: while the
+        // pc just moved on by one word the table lookups of `step_rec_impl` cannot hit and are skipped.
+        let mut transfer = true;
         while !(self.pc == ret && (self.r[29] as u32 == sp || self.r[29] as u32 == up)) {
             if self.stop.is_some() || self.unwind_wait() {
                 break;
             }
-            self.step_rec_impl::<true>();
+            let before = self.pc;
+            if transfer {
+                self.step_rec_impl::<true>();
+            } else {
+                self.step_impl::<true>();
+                if self.rec_flush {
+                    self.rec_flushed();
+                }
+            }
+            transfer = self.pc != before.wrapping_add(4);
         }
         #[cfg(feature = "ee-trace")]
         if let Some(start) = trace_start {

@@ -51,6 +51,11 @@ $env:DL_MSAA = 4; $env:DL_ANISO = 4; $env:DL_BORDERLESS = 1
 | `DL_MOUSE` | mouse sensitivity |
 | `DL_SND_LLE` | use the disc's 989snd and astrm drivers. Enabled for new PAL disc sessions in `dl-play`. Set `0` for the diagnostic sound stub or `1` to replay a recording made with live sound |
 | `DL_NO_MOVIES` | set `1` to skip PSS movies |
+| `DL_VU1PROF` | set `1` to count VU1 runs the native code does not cover (needs `DL_VU1PROF_WIN=a,b`: fields to report; prints uncovered entries, bails with their time and the JR targets the interpreter ran; feed them to `tools/vu1aot/vu1gen.py` through `profile.txt`) |
+| `DL_SAMPLE_VU1` | `a,b`: sampling profile of the `gsfull-vu1` thread over fields a..b (the sampler stops the thread, so the replay timeline shifts; use it for shape, not for timing) |
+| `VU1AOT` | `diff` runs native VU1 code and the interpreter on every run and compares them; `DL_VU1_DIFF_FIELD=N` does it for one field and prints `VU1AOT field N: X compared, Y differed` |
+| `DL_L2_AOT_GROUPS` | compiled Catacrom groups, `01,02,…` (default: 01–18; `none` turns them off) |
+| `DL_ASYNC_DOWNLOADS` | set `1` to apply GS→EE downloads as soon as the GPU finishes (the old, run-to-run unstable behaviour) |
 | `DL_MOVIE_TRACK` | override the movie's in-game language selection with a track index from 0 to 4 |
 | `DL_DATA_DIR` | where saves go (default `%APPDATA%\Gladiator`) |
 | `DL_PCSX2_HD_DIR` | folder with a PCSX2-format texture replacement pack (default: a `replacements` folder next to `dl-play.exe`); the [optional community HD pack](https://github.com/NickPlexus/ratchet-gladiator-native/releases/download/v2026.11.30.1/replacements-hd-pack.zip) can be unpacked next to the game |

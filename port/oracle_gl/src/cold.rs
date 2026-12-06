@@ -9,7 +9,7 @@
 //!   ret PC VAL | w32 PC ADDR VAL | w32r PC REG OFF VAL | jmp PC TARGET | trace PC N | stop PC
 use crate::cpu::Cpu;
 use crate::mem::{Mem, D_STAT, INTC_MASK, INTC_STAT};
-use std::collections::{HashMap, HashSet};
+use crate::fxhash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -549,7 +549,41 @@ pub fn stub(c: &mut Cpu, pc: u32) -> bool {
     r
 }
 
+const CATACROM_GRID_SETUP: u32 = 0x0054_2cec;
+
+fn discard_invalid_catacrom_grid(c: &mut Cpu) {
+    if crate::ver::disc() != crate::ver::Disc::Gladiator || c.mem.rd8(0x21de98) != 2 {
+        return;
+    }
+    // The setup is shared with other overlays at different addresses.
+    // Send invalid bounds through the original empty-grid path before the
+    // renderer uses them as byte counts or nested loop limits.
+    if c.mem.fetch(CATACROM_GRID_SETUP - 4) != 0x0007_30c0
+        || c.mem.fetch(CATACROM_GRID_SETUP) != 0xafa2_0124
+        || c.mem.fetch(CATACROM_GRID_SETUP + 4) != 0xafa3_0128
+        || c.mem.fetch(CATACROM_GRID_SETUP + 8) != 0x0c14_47ee
+        || c.mem.fetch(CATACROM_GRID_SETUP + 12) != 0xafa7_0120
+    {
+        return;
+    }
+    let stack = c.g(29) as u32;
+    let dimensions = [7, 2, 3].map(|register| c.g(register) as u32);
+    let invalid_origin = [0x230, 0x234, 0x238].into_iter()
+        .any(|offset| c.mem.rd32(stack.wrapping_add(offset)) == i32::MIN as u32);
+    let invalid_extent = dimensions.into_iter().any(|extent| extent > u16::MAX as u32)
+        || dimensions.into_iter().map(u64::from).product::<u64>() > 1_000_000;
+    if !invalid_origin && !invalid_extent {
+        return;
+    }
+    for register in [2, 3, 6, 7] {
+        c.s(register, 0);
+    }
+}
+
 fn stub_k(c: &mut Cpu, k: &mut Kernel, pc: u32) -> bool {
+    if pc == CATACROM_GRID_SETUP {
+        discard_invalid_catacrom_grid(c);
+    }
     if pc >= 0x8000_0000 {
         if k.hooks_only {
             return false;
@@ -597,6 +631,12 @@ fn stub_k(c: &mut Cpu, k: &mut Kernel, pc: u32) -> bool {
             if *n > 0 && c.icount >= tr_from {
                 *n -= 1;
                 eprintln!("tracer {pc:08x} @{} {}", c.icount, (0..32).map(|i| format!("{i}={:x}", c.g(i) as u32)).collect::<Vec<_>>().join(" "));
+                if let Some(dir) = std::env::var_os("DL_EE_PROBE_CAPTURE") {
+                    let dir = std::path::PathBuf::from(dir);
+                    if !dir.join("regs.bin").exists() {
+                        capture_probe(c, &dir).expect("capture EE instruction probe");
+                    }
+                }
             }
         }
         let hit = k.stops.contains(&pc) || k.stopif.get(&pc).is_some_and(|v| v.iter().all(|&(r, x)| c.g(r) as u32 == x));
@@ -679,6 +719,37 @@ pub fn syscall_hook(c: &mut Cpu, pc: u32) -> bool {
     r
 }
 
+/// Writes the EE and VU state for a bounded instruction probe.
+fn capture_probe(c: &Cpu, dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut regs = Vec::new();
+    for r in c.r.into_iter().chain([c.hi, c.lo]) {
+        regs.extend(r.to_le_bytes());
+    }
+    let words = c.cp0.into_iter()
+        .chain([c.sa, c.pc, (c.npc != c.pc.wrapping_add(4)) as u32])
+        .chain(c.f)
+        .chain([c.fcr31, c.facc])
+        .chain(c.vf.into_iter().flatten())
+        .chain(c.vacc)
+        .chain(c.vi);
+    for word in words {
+        regs.extend(word.to_le_bytes());
+    }
+    for (name, bytes) in [
+        ("eeMemory.bin", &c.mem.ram),
+        ("Scratchpad.bin", &c.mem.spr),
+        ("vu0Memory.bin", &c.mem.vu0d),
+        ("vu0MicroMem.bin", &c.mem.vu0m),
+        ("vu1Memory.bin", &c.mem.vu1d),
+        ("vu1MicroMem.bin", &c.mem.vu1m),
+        ("eeHwRegs.bin", &c.mem.hw),
+    ] {
+        std::fs::write(dir.join(name), bytes)?;
+    }
+    std::fs::write(dir.join("regs.bin"), regs)
+}
+
 /// Marks the pcs `stub` must see in `stub_bits` and (full cold boot) starts the field timer. Call after the kernel is in `c.cold`.
 pub fn install(c: &mut Cpu, full: bool) {
     let mut idx: Vec<usize> = Vec::new();
@@ -689,6 +760,9 @@ pub fn install(c: &mut Cpu, full: bool) {
     if full {
         // POLL_HEAD: the interpreter's idle skip of sceGsSyncV's poll (`Cpu::poll_ff`, level loads after the 60 Hz switch).
         idx.extend([0x8000_0200u32, 0x8000_0204, TRAMP, crate::POLL_HEAD].iter().map(|&p| ((p & 0x01ff_ffff) >> 2) as usize));
+        if crate::ver::disc() == crate::ver::Disc::Gladiator {
+            idx.push((CATACROM_GRID_SETUP >> 2) as usize);
+        }
         c.mem.rearm_tick(0);
     }
     for i in idx {

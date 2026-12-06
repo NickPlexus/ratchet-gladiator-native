@@ -19,6 +19,38 @@ pub(crate) mod prog26;
 pub(crate) mod prog27;
 #[path = "vu1_prog28.rs"]
 pub(crate) mod prog28;
+#[path = "vu1_prog29.rs"]
+pub(crate) mod prog29;
+#[path = "vu1_prog30.rs"]
+pub(crate) mod prog30;
+#[path = "vu1_prog31.rs"]
+pub(crate) mod prog31;
+#[path = "vu1_prog32.rs"]
+pub(crate) mod prog32;
+#[path = "vu1_prog33.rs"]
+pub(crate) mod prog33;
+#[path = "vu1_prog34.rs"]
+pub(crate) mod prog34;
+#[path = "vu1_prog35.rs"]
+pub(crate) mod prog35;
+#[path = "vu1_prog36.rs"]
+pub(crate) mod prog36;
+#[path = "vu1_prog37.rs"]
+pub(crate) mod prog37;
+#[path = "vu1_prog38.rs"]
+pub(crate) mod prog38;
+#[path = "vu1_prog39.rs"]
+pub(crate) mod prog39;
+#[path = "vu1_prog40.rs"]
+pub(crate) mod prog40;
+#[path = "vu1_prog41.rs"]
+pub(crate) mod prog41;
+#[path = "vu1_prog42.rs"]
+pub(crate) mod prog42;
+#[path = "vu1_prog43.rs"]
+pub(crate) mod prog43;
+#[path = "vu1_prog44.rs"]
+pub(crate) mod prog44;
 
 pub(crate) static PROGS: &[super::Native] = &[
     super::Native { id: 20, code: &prog20::CODE, run: prog20::run },
@@ -30,4 +62,20 @@ pub(crate) static PROGS: &[super::Native] = &[
     super::Native { id: 26, code: &prog26::CODE, run: prog26::run },
     super::Native { id: 27, code: &prog27::CODE, run: prog27::run },
     super::Native { id: 28, code: &prog28::CODE, run: prog28::run },
+    super::Native { id: 29, code: &prog29::CODE, run: prog29::run },
+    super::Native { id: 30, code: &prog30::CODE, run: prog30::run },
+    super::Native { id: 31, code: &prog31::CODE, run: prog31::run },
+    super::Native { id: 32, code: &prog32::CODE, run: prog32::run },
+    super::Native { id: 33, code: &prog33::CODE, run: prog33::run },
+    super::Native { id: 34, code: &prog34::CODE, run: prog34::run },
+    super::Native { id: 35, code: &prog35::CODE, run: prog35::run },
+    super::Native { id: 36, code: &prog36::CODE, run: prog36::run },
+    super::Native { id: 37, code: &prog37::CODE, run: prog37::run },
+    super::Native { id: 38, code: &prog38::CODE, run: prog38::run },
+    super::Native { id: 39, code: &prog39::CODE, run: prog39::run },
+    super::Native { id: 40, code: &prog40::CODE, run: prog40::run },
+    super::Native { id: 41, code: &prog41::CODE, run: prog41::run },
+    super::Native { id: 42, code: &prog42::CODE, run: prog42::run },
+    super::Native { id: 43, code: &prog43::CODE, run: prog43::run },
+    super::Native { id: 44, code: &prog44::CODE, run: prog44::run },
 ];

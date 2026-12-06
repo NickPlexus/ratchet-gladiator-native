@@ -11,6 +11,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread,
 pub struct Sampler {
     stop: Arc<AtomicBool>,
     rips: Arc<Mutex<Vec<u64>>>,
+    stacks: Arc<Mutex<Vec<(u64, Vec<u8>)>>>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -21,10 +22,48 @@ impl Sampler {
     pub fn start() -> Sampler {
         let mut th: HANDLE = std::ptr::null_mut();
         unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut th, 0, 0, DUPLICATE_SAME_ACCESS) };
-        let th = th as usize;
+        Self::start_handle(th as usize)
+    }
+
+    /// Samples the thread of this process whose name (std::thread::Builder::name) is `name`.
+    pub fn start_named(name: &str) -> Option<Sampler> {
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetThreadDescription, OpenThread};
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            let mut e: THREADENTRY32 = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            let pid = GetCurrentProcessId();
+            let mut ok = Thread32First(snap, &mut e) != 0;
+            while ok {
+                if e.th32OwnerProcessID == pid {
+                    // THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION
+                    let h = OpenThread(0x0002 | 0x0008 | 0x0800, 0, e.th32ThreadID);
+                    if !h.is_null() {
+                        let mut d: *mut u16 = std::ptr::null_mut();
+                        if GetThreadDescription(h, &mut d) >= 0 && !d.is_null() {
+                            let mut n = 0;
+                            while *d.add(n) != 0 {
+                                n += 1;
+                            }
+                            let got = String::from_utf16_lossy(std::slice::from_raw_parts(d, n));
+                            if got == name {
+                                return Some(Self::start_handle(h as usize));
+                            }
+                        }
+                    }
+                }
+                ok = Thread32Next(snap, &mut e) != 0;
+            }
+        }
+        None
+    }
+
+    fn start_handle(th: usize) -> Sampler {
         let stop = Arc::new(AtomicBool::new(false));
         let rips = Arc::new(Mutex::new(Vec::new()));
-        let (s, r) = (stop.clone(), rips.clone());
+        let stacks: Arc<Mutex<Vec<(u64, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let (s, r, st) = (stop.clone(), rips.clone(), stacks.clone());
         let join = std::thread::spawn(move || {
             let th = th as HANDLE;
             while !s.load(Ordering::Relaxed) {
@@ -37,12 +76,17 @@ impl Sampler {
                     c.0.ContextFlags = 0x0010_0001; // CONTEXT_AMD64 | CONTEXT_CONTROL
                     if GetThreadContext(th, &mut c.0) != 0 {
                         r.lock().unwrap().push(c.0.Rip);
+                        // the top of the stack of every sample: where a wait was entered from is found in it (report)
+                        let sp = c.0.Rsp as *const u8;
+                        let mut buf = vec![0u8; 1536];
+                        std::ptr::copy_nonoverlapping(sp, buf.as_mut_ptr(), buf.len());
+                        st.lock().unwrap().push((c.0.Rip, buf));
                     }
                     ResumeThread(th);
                 }
             }
         });
-        Sampler { stop, rips, join: Some(join) }
+        Sampler { stop, rips, stacks, join: Some(join) }
     }
 
     pub fn report(mut self, top: usize) {
@@ -99,6 +143,50 @@ impl Sampler {
         eprintln!("profile: {} samples", rips.len());
         for (n, c) in v.iter().take(top) {
             eprintln!("{:5.1}% {:6} {}", *c as f64 * 100.0 / tot, c, n);
+        }
+        // who sits in the waits: the first return address of our own code found on the stack of each sample in a Zw*/Nt*/Wait*
+        let stacks = std::mem::take(&mut *self.stacks.lock().unwrap());
+        let mut by_wait: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        let mut ncache: std::collections::HashMap<u64, Option<String>> = std::collections::HashMap::new();
+        let resolve = |addr: u64| -> Option<String> {
+            unsafe {
+                let mut buf = vec![0u8; std::mem::size_of::<SYMBOL_INFO>() + 512];
+                let si = buf.as_mut_ptr() as *mut SYMBOL_INFO;
+                (*si).SizeOfStruct = std::mem::size_of::<SYMBOL_INFO>() as u32;
+                (*si).MaxNameLen = 500;
+                let mut disp = 0u64;
+                if SymFromAddr(proc, addr, &mut disp, si) != 0 {
+                    let n = std::slice::from_raw_parts((*si).Name.as_ptr() as *const u8, (*si).NameLen as usize);
+                    Some(String::from_utf8_lossy(n).into_owned())
+                } else {
+                    None
+                }
+            }
+        };
+        for (rip, bytes) in &stacks {
+            let here = resolve(*rip).unwrap_or_default();
+            if !(here.starts_with("Zw") || here.starts_with("Nt") || here.contains("Wait") || here.contains("Sleep")) {
+                continue;
+            }
+            for w in bytes.chunks_exact(8) {
+                let a = u64::from_le_bytes(w.try_into().unwrap());
+                if a < 0x1_0000 {
+                    continue;
+                }
+                let n = ncache.entry(a).or_insert_with(|| resolve(a)).clone();
+                if let Some(n) = n {
+                    if n.contains("ee_oracle") || n.contains("dlcore") || n.contains("dl_shot") || n.contains("dl_play") || n.contains("rec_") || n.contains("iop989") {
+                        *by_wait.entry(n).or_insert(0) += 1;
+                        break;
+                    }
+                }
+            }
+        }
+        let mut w: Vec<_> = by_wait.into_iter().collect();
+        w.sort_by(|a, b| b.1.cmp(&a.1));
+        eprintln!("waits entered from:");
+        for (n, c) in w.iter().take(12) {
+            eprintln!("{:6} {}", c, n);
         }
     }
 }

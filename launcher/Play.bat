@@ -16,8 +16,6 @@ if not exist "%DL_GAME_ISO%" (
 )
 set "COLD_HOOKS=%CD%\gladiator_60hz_hooks.txt"
 set "DL_HZ="
-if not defined DL_MSAA set "DL_MSAA=4"
-if not defined DL_ANISO set "DL_ANISO=4"
 if not defined DL_HW_UNDER_ORDER set "DL_HW_UNDER_ORDER=1"
 if not defined DL_GPU_PREPARE set "DL_GPU_PREPARE=1"
 if not defined DL_HW_RESOLVE_SNAPSHOT set "DL_HW_RESOLVE_SNAPSHOT=1"

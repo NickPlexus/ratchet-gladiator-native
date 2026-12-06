@@ -473,6 +473,25 @@ dependencies = [
  "rec-l1-entry-666060",
  "rec-l1-entry-666120",
  "rec-l1-entry-666bf8",
+ "rec-l2-00",
+ "rec-l2-01",
+ "rec-l2-02",
+ "rec-l2-03",
+ "rec-l2-04",
+ "rec-l2-05",
+ "rec-l2-06",
+ "rec-l2-07",
+ "rec-l2-08",
+ "rec-l2-09",
+ "rec-l2-10",
+ "rec-l2-11",
+ "rec-l2-12",
+ "rec-l2-13",
+ "rec-l2-14",
+ "rec-l2-15",
+ "rec-l2-16",
+ "rec-l2-17",
+ "rec-l2-18",
 ]
 
 [[package]]
@@ -1973,6 +1992,139 @@ dependencies = [
 
 [[package]]
 name = "rec-l1-entry-666bf8"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-00"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-01"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-02"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-03"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-04"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-05"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-06"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-07"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-08"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-09"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-10"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-11"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-12"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-13"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-14"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-15"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-16"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-17"
+version = "0.1.0"
+dependencies = [
+ "ee-core",
+]
+
+[[package]]
+name = "rec-l2-18"
 version = "0.1.0"
 dependencies = [
  "ee-core",

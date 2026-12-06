@@ -23,19 +23,45 @@ struct Lle {
     failed: bool,
 }
 
-static LLE: Mutex<Option<Lle>> = Mutex::new(None);
+/// What the EE thread asks of the sound thread (the IOP and SPU2 run there, in order, so the result does not depend on timing).
+enum Msg {
+    /// One video field of IOP time (`hz` = the field rate).
+    Field(f64),
+    /// An RPC to a 989snd server; the EE thread waits for the reply (it is blocked meanwhile, so its RAM can be read).
+    Rpc { sid: u32, fno: u32, data: Vec<u8>, rsize: usize, ee_base: usize, ee_len: usize },
+    /// An EE -> IOP DMA.
+    IopWrite(u32, Vec<u8>),
+}
+
+type Writes = Vec<(u32, Vec<u8>)>;
+
+struct RpcOut {
+    out: Option<Vec<u8>>,
+    writes: Writes,
+}
+
+struct Worker {
+    tx: std::sync::mpsc::Sender<Msg>,
+    field_rx: std::sync::mpsc::Receiver<Writes>,
+    rpc_rx: std::sync::mpsc::Receiver<RpcOut>,
+    /// A field job was posted and its SIF DMA writes have not been applied to the EE yet (they are, at the next vblank).
+    inflight: bool,
+    /// The field rate of a vblank whose field job was not posted yet: it goes out right after the first RPC of the field, so
+    /// the IOP time of the field overlaps with the rest of the EE's frame instead of holding up that first RPC.
+    pending_hz: Option<f64>,
+}
+
+static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
+/// Nanoseconds the EE thread spent in `rpc` / `field` (waiting for the sound thread included): the log prints them per field.
+pub static EE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Bytes of the stream-channel read (cmd 56) the driver has still to DMA to the EE: (first EE address, end address, bytes left)
 static STREAM: Mutex<Option<(u32, u32, i64)>> = Mutex::new(None);
 
 /// An EE -> IOP DMA (the game's sceSifSetDma): the bytes land in the real driver's IOP RAM.
 pub fn iop_write(dst: u32, bytes: &[u8]) {
-    if let Some(l) = LLE.lock().unwrap().as_mut() {
-        if std::env::var("DL_SND_LLE_LOG").is_ok() {
-            eprintln!("snd_lle: EE->IOP DMA {dst:#x} {} bytes {:02x?}", bytes.len(), &bytes[..bytes.len().min(16)]);
-        }
-        for (i, b) in bytes.iter().enumerate() {
-            l.cpu.wr8((dst & 0x1f_ffff) + i as u32, *b);
-        }
+    if let Some(w) = WORKER.lock().unwrap().as_ref() {
+        let _ = w.tx.send(Msg::IopWrite(dst, bytes.to_vec()));
     }
 }
 
@@ -142,9 +168,10 @@ fn boot(ee: &[u8], iso: Option<&std::fs::File>) -> Option<Lle> {
     Some(Lle { cpu, k, us_acc: 0.0, rpcs: 0, failed: false })
 }
 
-fn apply_dma(l: &mut Lle, ee: &mut [u8]) {
-    for (dst, bytes) in l.k.ee_writes.drain(..) {
-        if l.k.log {
+fn apply_writes(writes: Writes, ee: &mut [u8]) {
+    let log = std::env::var_os("DL_SND_LLE_LOG").is_some();
+    for (dst, bytes) in writes {
+        if log {
             eprintln!("snd_lle: SIF DMA -> EE {dst:#x} {} bytes {:02x?}", bytes.len(), &bytes[..bytes.len().min(16)]);
         }
         if let Some(st) = STREAM.lock().unwrap().as_mut() {
@@ -160,27 +187,92 @@ fn apply_dma(l: &mut Lle, ee: &mut [u8]) {
     }
 }
 
+/// The sound thread: owns the IOP, runs the jobs in the order they were posted.
+fn worker_main(mut l: Lle, rx: std::sync::mpsc::Receiver<Msg>, field_tx: std::sync::mpsc::Sender<Writes>, rpc_tx: std::sync::mpsc::Sender<RpcOut>) {
+    while let Ok(m) = rx.recv() {
+        match m {
+            Msg::IopWrite(dst, bytes) => {
+                if l.k.log {
+                    eprintln!("snd_lle: EE->IOP DMA {dst:#x} {} bytes {:02x?}", bytes.len(), &bytes[..bytes.len().min(16)]);
+                }
+                for (i, b) in bytes.iter().enumerate() {
+                    l.cpu.wr8((dst & 0x1f_ffff) + i as u32, *b);
+                }
+            }
+            Msg::Rpc { sid, fno, data, rsize, ee_base, ee_len } => {
+                l.k.ee_base = ee_base;
+                l.k.ee_len = ee_len;
+                let out = l.k.rpc(&mut l.cpu, sid, fno, &data, rsize);
+                l.k.ee_base = 0;
+                l.rpcs += 1;
+                if l.k.log {
+                    eprintln!("snd_lle: rpc sid {sid:#x} fno {fno} ({} bytes in, {rsize} out) -> {}", data.len(), if out.is_some() { "ok" } else { "FAILED" });
+                    if let Some(b) = &out {
+                        eprintln!("snd_lle:   reply {:02x?} send {:02x?}", &b[..b.len().min(16)], &data[..data.len().min(24)]);
+                    }
+                }
+                let writes = std::mem::take(&mut l.k.ee_writes);
+                if rpc_tx.send(RpcOut { out, writes }).is_err() {
+                    return;
+                }
+            }
+            Msg::Field(hz) => {
+                l.us_acc += 1e6 / hz;
+                let us = l.us_acc as u64;
+                l.us_acc -= us as f64;
+                let _ = l.k.audio_field(&mut l.cpu, us, 20_000_000);
+                let writes = std::mem::take(&mut l.k.ee_writes);
+                debug_wav(&l);
+                if !l.k.spu.out.is_empty() {
+                    let mut q = SAMPLES.lock().unwrap();
+                    q.extend(l.k.spu.out.drain(..));
+                    while q.len() > MAX_QUEUED {
+                        q.pop_front();
+                    }
+                }
+                if field_tx.send(writes).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// An EE RPC call to a 989snd client. `client` 0x1bd500 = the command client (sid 0x123456), the bank clients
 /// 0x1bd528 / 0x1c2040 = the loading server (sid 0x123457). True when it was answered here.
 #[allow(clippy::too_many_arguments)]
 pub fn rpc(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, send: u32, ssize: u32, recv: u32, rsize: u32) -> bool {
+    let t = std::time::Instant::now();
+    let r = rpc_inner(ee, iso, client, fno, send, ssize, recv, rsize);
+    EE_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rpc_inner(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, send: u32, ssize: u32, recv: u32, rsize: u32) -> bool {
     static BOOT_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if BOOT_FAILED.load(std::sync::atomic::Ordering::Relaxed) {
+    if BOOT_FAILED.load(std::sync::atomic::Ordering::Relaxed) || FAILED.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    let mut g = LLE.lock().unwrap();
+    let mut g = WORKER.lock().unwrap();
     if g.is_none() {
-        *g = boot(ee, iso);
-        if g.is_none() {
-            // once: the HLE driver answers from here on
-            BOOT_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
-            eprintln!("snd_lle: 989snd module not found: sound stays off");
+        match boot(ee, iso) {
+            Some(l) => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (field_tx, field_rx) = std::sync::mpsc::channel();
+                let (rpc_tx, rpc_rx) = std::sync::mpsc::channel();
+                std::thread::Builder::new().name("snd-iop".into()).spawn(move || worker_main(l, rx, field_tx, rpc_tx)).expect("sound thread");
+                *g = Some(Worker { tx, field_rx, rpc_rx, inflight: false, pending_hz: None });
+            }
+            None => {
+                // once: the HLE driver answers from here on
+                BOOT_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+                eprintln!("snd_lle: 989snd module not found: sound stays off");
+                return false;
+            }
         }
     }
-    let Some(l) = g.as_mut() else { return false };
-    if l.failed {
-        return false;
-    }
+    let Some(w) = g.as_mut() else { return false };
     let sid = if client == 0x1bd500 { 0x123456 } else { 0x123457 };
     let data: Vec<u8> = if send != 0 && ssize > 0 {
         let a = (send & 0x01ff_ffff) as usize;
@@ -188,19 +280,23 @@ pub fn rpc(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, se
     } else {
         Vec::new()
     };
-    l.k.ee_base = ee.as_ptr() as usize;
-    l.k.ee_len = ee.len();
-    let out = l.k.rpc(&mut l.cpu, sid, fno, &data, rsize as usize);
-    l.k.ee_base = 0;
-    l.rpcs += 1;
-    if std::env::var("DL_SND_LLE_LOG").is_ok() {
-        eprintln!("snd_lle: rpc sid {sid:#x} fno {fno} ({} bytes in, {rsize} out) -> {}", data.len(), if out.is_some() { "ok" } else { "FAILED" });
+    if w.tx.send(Msg::Rpc { sid, fno, data: data.clone(), rsize: rsize as usize, ee_base: ee.as_ptr() as usize, ee_len: ee.len() }).is_err() {
+        FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+        return false;
     }
-    match out {
+    let Ok(r) = w.rpc_rx.recv() else {
+        FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    };
+    // the field job posted at the last vblank ran before this RPC (same queue): its SIF DMA writes reach the EE now
+    if w.inflight {
+        w.inflight = false;
+        if let Ok(writes) = w.field_rx.recv() {
+            apply_writes(writes, ee);
+        }
+    }
+    match r.out {
         Some(b) => {
-            if std::env::var("DL_SND_LLE_LOG").is_ok() {
-                eprintln!("snd_lle:   reply {:02x?} send {:02x?}", &b[..b.len().min(16)], &data[..data.len().min(24)]);
-            }
             if recv != 0 && rsize > 0 {
                 let a = (recv & 0x01ff_ffff) as usize;
                 let mut b = b;
@@ -218,26 +314,61 @@ pub fn rpc(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, se
             let command = (fno == 77).then(|| data.get(4..8)).flatten();
             eprintln!("snd_lle: RPC {fno} failed (batch command {command:02x?}); falling back to HLE");
             *STREAM.lock().unwrap() = None;
-            l.failed = true;
+            FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
     }
-    apply_dma(l, ee);
+    apply_writes(r.writes, ee);
+    // the field job of this vblank starts now (it runs while the EE goes on with the frame)
+    if let Some(hz) = w.pending_hz.take() {
+        w.inflight = w.tx.send(Msg::Field(hz)).is_ok();
+        // DL_SND_SYNC=1 (measuring): the EE waits for the field job right away; same events in the same order, no overlap
+        if w.inflight && std::env::var_os("DL_SND_SYNC").is_some() {
+            w.inflight = false;
+            if let Ok(writes) = w.field_rx.recv() {
+                apply_writes(writes, ee);
+            }
+        }
+    }
     true
 }
 
-/// One video field: the IOP's clock moves on, its timers fire, the SPU2 mixes (`hz` = the field rate).
+/// One video field: the previous field's SIF DMA writes reach the EE now, and the sound thread starts the next field's IOP time
+/// (timers, SPU2 mixing); the EE does not wait for it. (`hz` = the field rate.)
 pub fn field(ee: &mut [u8], hz: f64) {
-    let mut g = LLE.lock().unwrap();
-    let Some(l) = g.as_mut() else { return };
-    if l.failed {
+    let t = std::time::Instant::now();
+    field_inner(ee, hz);
+    EE_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn field_inner(ee: &mut [u8], hz: f64) {
+    if FAILED.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    l.us_acc += 1e6 / hz;
-    let us = l.us_acc as u64;
-    l.us_acc -= us as f64;
-    let _ = l.k.audio_field(&mut l.cpu, us, 20_000_000);
-    apply_dma(l, ee);
+    let mut g = WORKER.lock().unwrap();
+    let Some(w) = g.as_mut() else { return };
+    if w.inflight {
+        w.inflight = false;
+        match w.field_rx.recv() {
+            Ok(writes) => apply_writes(writes, ee),
+            Err(_) => {
+                FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+    // a field job still waiting for an RPC that never came goes out first
+    if let Some(prev) = w.pending_hz.take() {
+        if w.tx.send(Msg::Field(prev)).is_ok() {
+            if let Ok(writes) = w.field_rx.recv() {
+                apply_writes(writes, ee);
+            }
+        }
+    }
+    w.pending_hz = Some(hz);
+}
+
+fn debug_wav(l: &Lle) {
     if let Ok(path) = std::env::var("DL_SND_WAV") {
         // debug: the whole output into a WAV (rewritten every 120 fields)
         static WAV: Mutex<(Vec<i16>, u32)> = Mutex::new((Vec::new(), 0));
@@ -266,13 +397,6 @@ pub fn field(ee: &mut [u8], hz: f64) {
                 f.extend_from_slice(&v.to_le_bytes());
             }
             let _ = std::fs::write(&path, f);
-        }
-    }
-    if !l.k.spu.out.is_empty() {
-        let mut q = SAMPLES.lock().unwrap();
-        q.extend(l.k.spu.out.drain(..));
-        while q.len() > MAX_QUEUED {
-            q.pop_front();
         }
     }
 }
