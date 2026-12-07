@@ -157,8 +157,12 @@ impl Cpu {
         let mut data = vec![0u8; n as usize * 2048];
         let ok = self.iso.as_mut().is_some_and(|f| {
             use std::io::{Read, Seek, SeekFrom};
+            crate::ru_font::prepare(f);
             f.seek(SeekFrom::Start(lba as u64 * 2048)).is_ok() && f.read_exact(&mut data).is_ok()
         });
+        if ok {
+            iop989::disc_patch::apply(lba, &mut data);
+        }
         if ok {
             let ram = self.mem.ram.get_mut(..crate::mem::RAM);
             if let Some(dest) = ram

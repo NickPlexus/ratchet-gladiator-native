@@ -371,6 +371,7 @@ impl Cpu {
             crate::snd_lle::field(&mut self.mem.ram, crate::ver::field_hz());
         }
         self.stream_tick(true);
+        crate::ru_font::field(&mut self.mem.ram, self.iso.as_mut());
         let s = self.mem.hw32(crate::mem::INTC_STAT);
         self.mem.set_hw32(crate::mem::INTC_STAT, s | 4);
         self.mem.mark_dirty();
@@ -929,4 +930,116 @@ impl Cpu {
 
     // ---------------- MMI ----------------
 
+}
+
+#[cfg(test)]
+mod mmi_tests {
+    use super::*;
+
+    fn h(v: u128, i: usize) -> i32 {
+        (v >> (16 * i)) as u16 as i16 as i32
+    }
+    fn w(v: u128, i: usize) -> u32 {
+        (v >> (32 * i)) as u32
+    }
+    fn uw(x: [u32; 4]) -> u128 {
+        x.iter().enumerate().fold(0, |a, (i, &v)| a | (v as u128) << (32 * i))
+    }
+
+    /// Runs MMI2 `sa` (or MMI1 when `mmi1`) as rd = t2(10), rs = t0(8), rt = t1(9) and returns (rd, lo, hi).
+    fn run(sa: u32, mmi1: bool, a: u128, b: u128, lo: u128, hi: u128) -> (u128, u128, u128) {
+        let mut c = Cpu::new(Mem::new());
+        let core = c.core_mut();
+        (core.r[8], core.r[9], core.lo, core.hi) = (a, b, lo, hi);
+        let op = 0x1c << 26 | 8 << 21 | 9 << 16 | 10 << 11 | sa << 6 | if mmi1 { 40 } else { 9 };
+        c.mmi(op, 0x54_621c, 8, 9, 10, sa);
+        let core = c.core();
+        assert!(core.stop.is_none(), "{:?}", core.stop);
+        (core.r[10], core.lo, core.hi)
+    }
+
+    const A: u128 = 0x8000_7fff_1234_ff00_0001_fffe_4000_c001;
+    const B: u128 = 0x7fff_8000_ffff_0102_0003_7fff_c000_0010;
+    const LO: u128 = 0x0bad_f00d_1111_2222_3333_4444_5555_6666;
+    const HI: u128 = 0x7777_8888_9999_aaaa_bbbb_cccc_dddd_eeee;
+
+    #[test]
+    fn pmsubh_pmaddh() {
+        for (sa, sign) in [(16u32, 1i64), (20, -1)] {
+            let p = |i| (h(A, i) * h(B, i)) as i64 * sign;
+            let acc = |v: u128, i, k| (w(v, i) as i64 + p(k)) as u32;
+            let lo = uw([acc(LO, 0, 0), acc(LO, 1, 1), acc(LO, 2, 4), acc(LO, 3, 5)]);
+            let hi = uw([acc(HI, 0, 2), acc(HI, 1, 3), acc(HI, 2, 6), acc(HI, 3, 7)]);
+            let rd = uw([w(lo, 0), w(hi, 0), w(lo, 2), w(hi, 2)]);
+            assert_eq!(run(sa, false, A, B, LO, HI), (rd, lo, hi), "sa {sa}");
+        }
+    }
+
+    #[test]
+    fn phmadh_phmsbh() {
+        for (sa, sub) in [(17u32, false), (21, true)] {
+            let p = |i| (h(A, i) * h(B, i)) as u32;
+            let pair = |n| if sub { [p(n + 1).wrapping_sub(p(n)), !p(n + 1)] } else { [p(n + 1).wrapping_add(p(n)), p(n + 1)] };
+            let (l0, h0, l2, h2) = (pair(0), pair(2), pair(4), pair(6));
+            let lo = uw([l0[0], l0[1], l2[0], l2[1]]);
+            let hi = uw([h0[0], h0[1], h2[0], h2[1]]);
+            let rd = uw([l0[0], h0[0], l2[0], h2[0]]);
+            assert_eq!(run(sa, false, A, B, LO, HI), (rd, lo, hi), "sa {sa}");
+        }
+    }
+
+    #[test]
+    fn pdivbw() {
+        let a = uw([100, (-7i32) as u32, 0x8000_0000, 5]);
+        for d in [3u16, 0xfffd, 0xffff, 0] {
+            let b = d as u128 | 0xdead_0000;
+            let (_, lo, hi) = run(29, false, a, b, 0, 0);
+            for n in 0..4 {
+                let v = w(a, n) as i32;
+                let (q, r) = if v == i32::MIN && d == 0xffff {
+                    (i32::MIN, 0)
+                } else if d != 0 {
+                    (v / d as i16 as i32, v % d as i16 as i32)
+                } else {
+                    (if v < 0 { 1 } else { -1 }, v)
+                };
+                assert_eq!((w(lo, n) as i32, w(hi, n) as i32), (q, r), "d {d:#x} n {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn padsbh() {
+        let (rd, _, _) = run(4, true, A, B, 0, 0);
+        for i in 0..8 {
+            let (x, y) = ((A >> (16 * i)) as u16, (B >> (16 * i)) as u16);
+            let e = if i < 4 { x.wrapping_sub(y) } else { x.wrapping_add(y) };
+            assert_eq!((rd >> (16 * i)) as u16, e, "lane {i}");
+        }
+    }
+
+    /// VSQRT / VDIV / VRSQRT set the FDIV status bits I (0x10) / D (0x20) and their sticky copies; FMAC ops keep them.
+    #[test]
+    fn vu_fdiv_flags() {
+        let mut c = Cpu::new(Mem::new());
+        let one = 1.0f32.to_bits();
+        let neg = (-52.5f32).to_bits();
+        c.core_mut().vf[0] = [0, 0, 0, one];
+        c.core_mut().vf[20] = [one, neg, 0, 0];
+        // VSQRT Q, vf20y (0x4a9403bd: ftf = y): negative operand -> I, Q = sqrt(52.5)
+        c.core_mut().vu_special2(0x4a9403bd, 0);
+        assert_eq!(c.core_mut().vi[16] & 0x30, 0x10);
+        assert_eq!(c.core_mut().vi[16] & 0x400, 0x400);
+        assert!((f32::from_bits(c.core_mut().vi[22]) - 52.5f32.sqrt()).abs() < 1e-5);
+        // a later VSQRT of a positive value clears I, the sticky IS stays
+        c.core_mut().vu_special2(0x4a1403bd, 0);
+        assert_eq!(c.core_mut().vi[16] & 0x30, 0);
+        assert_eq!(c.core_mut().vi[16] & 0x400, 0x400);
+        // VDIV Q, vf0w, vf20z (z = 0): x / 0 -> D
+        c.core_mut().vu_special2(0x4b7403bc, 0);
+        assert_eq!(c.core_mut().vi[16] & 0x30, 0x20);
+        // VDIV Q, vf20z, vf20z: 0 / 0 -> I
+        c.core_mut().vu_special2(0x4b54a3bc, 0);
+        assert_eq!(c.core_mut().vi[16] & 0x30, 0x10);
+    }
 }

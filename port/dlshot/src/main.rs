@@ -267,6 +267,20 @@ fn run() {
         }
         let seq_init = if seq_on && hwseq_first { gs.read_px(0, hfbp * 32, hfbw, hw_w, hw_h) } else { Vec::new() };
         let tr = std::time::Instant::now();
+        // DL_PCSX2DUMP=N: field N's start state (local memory, GS regs, privileged regs) and GIF qwords + segments into
+        // pcsx2dump/ for tools/mk_gsdump.py (a PCSX2 .gs dump: the reference GS draws exactly our GIF stream)
+        if std::env::var("DL_PCSX2DUMP").ok().and_then(|v| v.parse::<u64>().ok()) == Some(n + 1) {
+            let _ = std::fs::create_dir_all("pcsx2dump");
+            std::fs::write("pcsx2dump/vram.bin", gs.vram_effective()).unwrap();
+            let regs: Vec<u8> = gs.r.iter().flat_map(|r| r.to_le_bytes()).collect();
+            std::fs::write("pcsx2dump/regs.bin", regs).unwrap();
+            let pr = &cpu.mem.gs;
+            std::fs::write("pcsx2dump/priv.bin", &pr[..pr.len().min(0x2000)]).unwrap();
+            let b: Vec<u8> = f.qs.iter().flat_map(|q| q.to_le_bytes()).collect();
+            std::fs::write("pcsx2dump/qs.bin", b).unwrap();
+            let sg: String = f.segs.iter().map(|(s, p, g)| format!("{s} {p} {g}\n")).collect();
+            std::fs::write("pcsx2dump/segs.txt", sg).unwrap();
+        }
         if !trace_without_raster {
             raster(&mut gs, &f);
         }

@@ -31,6 +31,20 @@ pub fn compressed_size(data: &[u8]) -> usize {
 }
 
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>, WadError> {
+	decode(data, usize::MAX).map(|(out, _)| out)
+}
+
+/// The end of the first packet after which at least `want` bytes are out (a compressed size that still yields
+/// them), or None when the whole stream yields fewer.
+pub fn cut_after(data: &[u8], want: usize) -> Option<usize> {
+	match decode(data, want) {
+		Ok((out, src)) if out.len() >= want => Some(src),
+		_ => None,
+	}
+}
+
+/// Decodes up to the first packet boundary with `stop` bytes out; returns the output and the source position.
+fn decode(data: &[u8], stop: usize) -> Result<(Vec<u8>, usize), WadError> {
 	if !is_wad(data) {
 		return Err(WadError::BadMagic);
 	}
@@ -55,7 +69,7 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, WadError> {
 		last_flag = 0;
 	}
 
-	while src < end {
+	while src < end && out.len() < stop {
 		let flag = byte(src)?;
 		if flag < 0x10 {
 			if last_flag < 0x10 {
@@ -149,5 +163,5 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>, WadError> {
 		}
 		last_flag = flag;
 	}
-	Ok(out)
+	Ok((out, src))
 }

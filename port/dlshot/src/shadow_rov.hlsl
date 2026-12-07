@@ -18,34 +18,55 @@ Vertex VS(Input v) {
     return o;
 }
 
-// The first word packs four alpha samples, and the second holds coverage.
-#ifndef SHADOW_VALUE
-#define SHADOW_VALUE uint4
+// SAMPLES MSAA samples; alpha is packed 8 bits per sample, four samples per word (ALPHA_WORDS words: 1, 2 or 4).
+// `touched` has one bit per sample that a face reached (only those samples are written back).
+#ifndef SAMPLES
+#define SAMPLES 4
 #endif
-RasterizerOrderedTexture2D<SHADOW_VALUE> shadow : register(u0);
-Texture2DMS<float, 4> scene_depth : register(t0);
+#ifndef ALPHA_WORDS
+#define ALPHA_WORDS 1
+#endif
+#if ALPHA_WORDS == 1
+#define ALPHA_VALUE uint
+#define LOAD_ALPHA(v, e) v.x = e
+#define STORE_ALPHA(v) v.x
+#elif ALPHA_WORDS == 2
+#define ALPHA_VALUE uint2
+#define LOAD_ALPHA(v, e) v.xy = e
+#define STORE_ALPHA(v) v.xy
+#else
+#define ALPHA_VALUE uint4
+#define LOAD_ALPHA(v, e) v = e
+#define STORE_ALPHA(v) v
+#endif
+RasterizerOrderedTexture2D<ALPHA_VALUE> shadow : register(u0);
+RasterizerOrderedTexture2D<uint> touched : register(u1);
+Texture2DMS<float, SAMPLES> scene_depth : register(t0);
 
 float4 PS(Vertex v, uint coverage : SV_Coverage) : SV_Target {
     uint2 p = uint2(v.pos.xy);
     uint mask = 0;
-    [unroll] for (uint sample = 0; sample < 4; ++sample) {
-        if ((coverage & (1u << sample)) &&
-            EvaluateAttributeAtSample(v.depth, sample) >= scene_depth.Load(p, sample)) {
-            mask |= 255u << (8 * sample);
+    [unroll] for (uint s = 0; s < SAMPLES; ++s) {
+        if ((coverage & (1u << s)) &&
+            EvaluateAttributeAtSample(v.depth, s) >= scene_depth.Load(p, s)) {
+            mask |= 1u << s;
         }
     }
     if (mask != 0) {
-        SHADOW_VALUE entry = shadow[p];
-        uint packed = entry.x;
         // Depth and DATE are per sample. Keep the feedback on the same sample
         // so a partially covered face cannot darken an adjacent sample.
-        uint4 shifts = uint4(0, 8, 16, 24);
-        uint4 alpha = min(255u, ((((packed >> shifts) & 255u) * v.multiplier) >> 7));
-        uint4 updated = alpha << shifts;
-        uint next = updated.x | updated.y | updated.z | updated.w;
-        entry.x = (packed & ~mask) | (next & mask);
-        entry.y |= mask;
-        shadow[p] = entry;
+        uint4 w = 0;
+        LOAD_ALPHA(w, shadow[p]);
+        [unroll] for (uint s = 0; s < SAMPLES; ++s) {
+            if (mask & (1u << s)) {
+                uint shift = 8 * (s & 3);
+                uint a = (w[s >> 2] >> shift) & 255u;
+                uint next = min(255u, (a * v.multiplier) >> 7);
+                w[s >> 2] = (w[s >> 2] & ~(255u << shift)) | (next << shift);
+            }
+        }
+        shadow[p] = STORE_ALPHA(w);
+        touched[p] = touched[p] | mask;
     }
     return 0;
 }

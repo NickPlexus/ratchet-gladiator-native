@@ -41,6 +41,24 @@ impl Cpu {
         }
         // Is prog0 in micro memory? (then the native translation runs it, see vu0aot.rs)
         self.vu0_aot_check();
+        // DL_TRACE_VU0CALL=<icount>: from that EE instruction count on, log every microprogram call with the VF
+        // registers it changed (before -> after, f32) and write VU0 micro memory to vu0m.bin once
+        static TR: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        if let Some(from) = *TR.get_or_init(|| std::env::var("DL_TRACE_VU0CALL").ok().and_then(|v| v.parse().ok())) {
+            if self.icount >= from {
+                if !std::path::Path::new("vu0m.bin").exists() {
+                    let _ = std::fs::write("vu0m.bin", &self.mem.vu0m);
+                }
+                let before = self.vf;
+                let (pc, ra) = (self.pc, self.g(31) as u32);
+                let r = self.vu0_exec((start & 0xff8) as usize);
+                let f = |v: [u32; 4]| v.iter().map(|&b| format!("{}", f32::from_bits(b))).collect::<Vec<_>>().join(",");
+                let ch: Vec<String> = (1..32).filter(|&i| self.vf[i] != before[i]).map(|i| format!("vf{i} ({}) -> ({})", f(before[i]), f(self.vf[i]))).collect();
+                let ins: Vec<String> = [15usize, 26, 27].iter().map(|&i| format!("in vf{i} ({})", f(before[i]))).collect();
+                eprintln!("vu0call {start:#x} pc {pc:08x} ra {ra:08x} @{} | {} | {}", self.icount, ins.join(" "), ch.join(" "));
+                return r;
+            }
+        }
         self.vu0_exec((start & 0xff8) as usize)
     }
 
@@ -444,6 +462,8 @@ impl Cpu {
                                     _ => (fpu::rsqrt(s[fsf], t, CSR_CHOP), 13),
                                 };
                                 *q_pend = Some((cyc + lat, v));
+                                // I / D are set at issue here (the hardware sets them when Q lands)
+                                self.vi[16] = fpu::fdiv_status(self.vi[16], fpu::fdiv_flags(x - 0x38, s[fsf], t));
                             }
                             0x3b => {}
                             0x3c => self.set_vi(ft, s[fsf] & 0xffff),

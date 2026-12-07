@@ -375,6 +375,25 @@ fn sqrtss_nc(a: f32) -> f32 {
     }
     x
 }
+/// VU FDIV status bits (I = 0x10, D = 0x20) of DIV (kind 0) / SQRT (1) / RSQRT (2) with numerator s and operand t
+/// (as PCSX2's VUops and microVU): DIV 0/0 = I, x/0 = D; SQRT of a negative = I (Q is sqrt(|t|)); RSQRT 0/0 = I+D,
+/// x/0 = D, negative = I. Denormals count as zero. Games test I after SQRT (Gladiator's capsule shadow outline takes
+/// its fallback for a capsule seen along the light only when I is set; without it the outline is a star of wedges).
+#[inline]
+pub fn fdiv_flags(kind: u32, s: u32, t: u32) -> u32 {
+    let zero = |b: u32| b & 0x7f80_0000 == 0;
+    let neg = !zero(t) && t >> 31 != 0;
+    match kind {
+        0 => if zero(t) { if zero(s) { 0x10 } else { 0x20 } } else { 0 },
+        1 => if neg { 0x10 } else { 0 },
+        _ => if zero(t) { if zero(s) { 0x30 } else { 0x20 } } else if neg { 0x10 } else { 0 },
+    }
+}
+/// The status register (VI16) after an FDIV op with `flags` (`fdiv_flags`): I / D replaced, sticky IS / DS (<< 6) or'd.
+#[inline]
+pub fn fdiv_status(st: u32, flags: u32) -> u32 {
+    (st & !0x30) | flags | (flags << 6)
+}
 /// Needs a live `ChopGuard`; equals `div(a, b, CSR_CHOP)`.
 #[inline]
 pub fn div_nc(a: u32, b: u32) -> u32 {

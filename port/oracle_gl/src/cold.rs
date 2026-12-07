@@ -631,6 +631,15 @@ fn stub_k(c: &mut Cpu, k: &mut Kernel, pc: u32) -> bool {
             if *n > 0 && c.icount >= tr_from {
                 *n -= 1;
                 eprintln!("tracer {pc:08x} @{} {}", c.icount, (0..32).map(|i| format!("{i}={:x}", c.g(i) as u32)).collect::<Vec<_>>().join(" "));
+                // DL_TRACE_VF=1: also the VU0 float registers (as f32) and, once, VU0 micro / data memory to vu0m.bin / vu0d.bin
+                if std::env::var_os("DL_TRACE_VF").is_some() {
+                    let vf = (1..32).map(|i| format!("vf{i}=({})", c.vf[i].iter().map(|&b| format!("{}", f32::from_bits(b))).collect::<Vec<_>>().join(","))).collect::<Vec<_>>().join(" ");
+                    eprintln!("tracervf {pc:08x} @{} {vf}", c.icount);
+                    if !std::path::Path::new("vu0m.bin").exists() {
+                        let _ = std::fs::write("vu0m.bin", &c.mem.vu0m);
+                        let _ = std::fs::write("vu0d.bin", &c.mem.vu0d);
+                    }
+                }
                 if let Some(dir) = std::env::var_os("DL_EE_PROBE_CAPTURE") {
                     let dir = std::path::PathBuf::from(dir);
                     if !dir.join("regs.bin").exists() {

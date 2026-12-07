@@ -364,6 +364,10 @@ fn run() {
         c.mc.blank_default = true;
         // Normal play keeps the memory card between runs (APPDATA/Gladiator/saves); replays and DL_NO_SAVES=1 start from a blank card.
         // DL_REPLAY_DATA_DIR=dir: a replay runs on a copy of the memory card in dir/saves (never on the player's own saves)
+        // Normal play gets the host clock (save dates, sceCdReadClock); replays keep the fixed zero clock (deterministic)
+        if std::env::var_os("DL_PADLOG").is_none() {
+            ee_oracle::clock::set_real(true);
+        }
         if let Some(dir) = std::env::var_os("DL_REPLAY_DATA_DIR") {
             std::env::set_var("DL_DATA_DIR", dir);
         }

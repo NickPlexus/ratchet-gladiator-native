@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+pub mod disc_patch;
 pub mod gauss;
 pub mod kernel;
 pub mod libsd;

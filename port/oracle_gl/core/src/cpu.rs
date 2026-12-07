@@ -373,9 +373,15 @@ impl Cpu {
                     self.set_vi(it, self.vi[it].wrapping_add(1));
                 }
             }
-            56 => self.vi[22] = fpu::div(s[fsf], self.vf[ft][ftf], CSR_CHOP),
-            57 => self.vi[22] = fpu::sqrt(self.vf[ft][ftf], CSR_CHOP),
-            58 => self.vi[22] = fpu::rsqrt(s[fsf], self.vf[ft][ftf], CSR_CHOP),
+            56..=58 => {
+                let t = self.vf[ft][ftf];
+                self.vi[22] = match f {
+                    56 => fpu::div(s[fsf], t, CSR_CHOP),
+                    57 => fpu::sqrt(t, CSR_CHOP),
+                    _ => fpu::rsqrt(s[fsf], t, CSR_CHOP),
+                };
+                self.vi[16] = fpu::fdiv_status(self.vi[16], fpu::fdiv_flags((f - 56) as u32, s[fsf], t));
+            }
             60 => self.set_vi(ft, s[fsf] & 0xffff),
             61 => {
                 let v = self.vi[fs] as u16 as i16 as i32 as u32;
@@ -596,6 +602,15 @@ impl Cpu {
             1 => mapw(0, b, |_, y| if y == 0x8000_0000 { 0x7fff_ffff } else { (y as i32).unsigned_abs() }),
             2 => mapw(a, b, |x, y| if x == y { !0 } else { 0 }),
             3 => mapw(a, b, |x, y| if (x as i32) < (y as i32) { x } else { y }),
+            // PADSBH: low four halfwords subtract, high four add
+            4 => {
+                let (x, y) = (h8(a), h8(b));
+                let mut r = [0u16; 8];
+                for i in 0..8 {
+                    r[i] = if i < 4 { x[i].wrapping_sub(y[i]) } else { x[i].wrapping_add(y[i]) };
+                }
+                uh8(r)
+            }
             5 => maph(0, b, |_, y| if y == 0x8000 { 0x7fff } else { (y as i16).unsigned_abs() }),
             6 => maph(a, b, |x, y| if x == y { !0 } else { 0 }),
             7 => maph(a, b, |x, y| if (x as i16) < (y as i16) { x } else { y }),
@@ -688,12 +703,16 @@ impl Cpu {
                 return;
             }
             14 => (b & LO64) | (a << 64),
-            16 | 28 => {
+            // PMADDH / PMSUBH / PMULTH
+            16 | 20 | 28 => {
                 let (x, y) = (h8(a), h8(b));
                 let (mut l, mut h) = (w4(self.lo), w4(self.hi));
                 let p = |i: usize| (x[i] as i16 as i32).wrapping_mul(y[i] as i16 as i32) as u32;
-                let acc = sa == 16;
-                let add = |o: u32, v: u32| if acc { o.wrapping_add(v) } else { v };
+                let add = |o: u32, v: u32| match sa {
+                    16 => o.wrapping_add(v),
+                    20 => o.wrapping_sub(v),
+                    _ => v,
+                };
                 l[0] = add(l[0], p(0));
                 l[1] = add(l[1], p(1));
                 h[0] = add(h[0], p(2));
@@ -706,8 +725,40 @@ impl Cpu {
                 self.hi = uw4(h);
                 uw4([l[0], h[0], l[2], h[2]])
             }
+            // PHMADH / PHMSBH (as PCSX2 MMI.cpp, incl. the undocumented ~product in the odd words of PHMSBH)
+            17 | 21 => {
+                let (x, y) = (h8(a), h8(b));
+                let p = |i: usize| (x[i] as i16 as i32).wrapping_mul(y[i] as i16 as i32) as u32;
+                let pair = |n: usize| {
+                    let hi = p(n + 1);
+                    if sa == 17 { (hi.wrapping_add(p(n)), hi) } else { (hi.wrapping_sub(p(n)), !hi) }
+                };
+                let (l0, h0, l2, h2) = (pair(0), pair(2), pair(4), pair(6));
+                self.lo = uw4([l0.0, l0.1, l2.0, l2.1]);
+                self.hi = uw4([h0.0, h0.1, h2.0, h2.1]);
+                uw4([l0.0, h0.0, l2.0, h2.0])
+            }
             18 => a & b,
             19 => a ^ b,
+            // PDIVBW: four signed words of rs by the low halfword of rt
+            29 => {
+                let (x, d) = (w4(a), h8(b)[0]);
+                let (mut l, mut h) = ([0u32; 4], [0u32; 4]);
+                for n in 0..4 {
+                    let v = x[n] as i32;
+                    (l[n], h[n]) = if v == i32::MIN && d == 0xffff {
+                        (0x8000_0000, 0)
+                    } else if d != 0 {
+                        let dv = d as i16 as i32;
+                        (v.wrapping_div(dv) as u32, v.wrapping_rem(dv) as u32)
+                    } else {
+                        (if v < 0 { 1 } else { u32::MAX }, v as u32)
+                    };
+                }
+                self.lo = uw4(l);
+                self.hi = uw4(h);
+                return;
+            }
             26 => {
                 let y = h8(b);
                 uh8([y[2], y[1], y[0], y[3], y[6], y[5], y[4], y[7]])

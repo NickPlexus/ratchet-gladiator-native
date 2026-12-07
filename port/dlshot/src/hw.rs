@@ -637,21 +637,32 @@ impl Hw {
         eprintln!("hw: adapter {:?}", ad.get_info().name);
         let windowed = surface.is_some();
         let requested = std::env::var("DL_MSAA").ok().and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(if surface.is_some() && !adapter_is_integrated() { 8 } else { 1 });
+            // 16x by default on discrete GPUs (the best the adapter supports is picked below); the ordered (ROV) shadow
+            // volumes work at any sample count
+            .unwrap_or(if surface.is_some() && !adapter_is_integrated() { 16 } else { 1 });
         let feature = wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         let color = ad.get_texture_format_features(wgpu::TextureFormat::Rgba16Float).flags;
         let depth = ad.get_texture_format_features(wgpu::TextureFormat::Depth24PlusStencil8).flags;
-        let samples = [8, 4, 2].into_iter().find(|&n| n <= requested
+        let samples = [16, 8, 4, 2].into_iter().find(|&n| n <= requested
             && ad.features().contains(feature) && color.sample_count_supported(n)
             && depth.sample_count_supported(n)
             && color.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)).unwrap_or(1);
         let request_rov = std::env::var_os("DL_SHADOW_ROV").is_none_or(|v| v == "1");
-        let use_rov = request_rov && samples == 4 && ad.get_info().backend == wgpu::Backend::Dx12
-            && ad.features().contains(wgpu::Features::PASSTHROUGH_SHADERS);
-        let rov_formats = [wgpu::TextureFormat::Rg32Uint, wgpu::TextureFormat::Rgba32Uint]
-            .into_iter().filter(|&format| use_rov
+        let use_rov = request_rov && samples > 1 && ad.get_info().backend == wgpu::Backend::Dx12
+            && ad.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
+            && ad.get_texture_format_features(wgpu::TextureFormat::R32Uint).flags
+                .contains(wgpu::TextureFormatFeatureFlags::STORAGE_READ_WRITE);
+        // packed alpha: four 8-bit samples per word; the smallest format that holds every sample first
+        let rov_formats = [wgpu::TextureFormat::R32Uint, wgpu::TextureFormat::Rg32Uint, wgpu::TextureFormat::Rgba32Uint]
+            .into_iter().filter(|&format| use_rov && ShadowRov::format_words(format) >= samples.div_ceil(4)
                 && ad.get_texture_format_features(format).flags
                     .contains(wgpu::TextureFormatFeatureFlags::STORAGE_READ_WRITE));
+        if request_rov && rov_formats.clone().next().is_none() {
+            let rw = |f: wgpu::TextureFormat| ad.get_texture_format_features(f).flags.contains(wgpu::TextureFormatFeatureFlags::STORAGE_READ_WRITE);
+            eprintln!("hw: ROV off: dx12 {} passthrough {} r32 rw {} rg32 rw {} rgba32 rw {}", ad.get_info().backend == wgpu::Backend::Dx12,
+                ad.features().contains(wgpu::Features::PASSTHROUGH_SHADERS), rw(wgpu::TextureFormat::R32Uint),
+                rw(wgpu::TextureFormat::Rg32Uint), rw(wgpu::TextureFormat::Rgba32Uint));
+        }
         let mut required_features = if samples > 1 { feature } else { wgpu::Features::empty() };
         if rov_formats.clone().next().is_some() {
             required_features |= wgpu::Features::PASSTHROUGH_SHADERS;
@@ -660,7 +671,7 @@ impl Hw {
         let (dev, q) = pollster::block_on(ad.request_device(&wgpu::DeviceDescriptor { label: Some("hw gs"), required_features, ..Default::default() })).ok()?;
         // validation errors are logged, not fatal: one bad draw must not kill the render thread
         dev.on_uncaptured_error(std::sync::Arc::new(|e| eprintln!("wgpu error: {e}")));
-        let shadow_rov = rov_formats.into_iter().find_map(|format| ShadowRov::new(&dev, format));
+        let shadow_rov = rov_formats.into_iter().find_map(|format| ShadowRov::new(&dev, format, samples));
         if request_rov {
             eprintln!("hw: DX12 ROV shadow {}", if shadow_rov.is_some() { "enabled" } else { "unavailable" });
         }

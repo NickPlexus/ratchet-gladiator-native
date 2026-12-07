@@ -46,26 +46,33 @@ pub(super) struct ShadowRov {
 struct ShadowScratch {
     size: [u32; 2],
     view: TextureView,
+    touched: TextureView,
     depth: TextureView,
     volume: BindGroup,
     writeback: BindGroup,
 }
 
 impl ShadowRov {
-    pub(super) fn new(dev: &Device, packed_format: TextureFormat) -> Option<Self> {
-        let compact = packed_format == TextureFormat::Rg32Uint;
-        let transfer_source = include_str!("shadow_rov.wgsl");
-        let transfer_source = if compact {
-            Cow::Owned(transfer_source.replace("rgba32uint", "rg32uint"))
-        } else {
-            Cow::Borrowed(transfer_source)
-        };
-        let volume_source = include_str!("shadow_rov.hlsl");
-        let volume_source = if compact {
-            Cow::Owned(format!("#define SHADOW_VALUE uint2\n{volume_source}"))
-        } else {
-            Cow::Borrowed(volume_source)
-        };
+    /// Words (four 8-bit samples each) of a packed alpha format.
+    pub(super) fn format_words(format: TextureFormat) -> u32 {
+        match format {
+            TextureFormat::R32Uint => 1,
+            TextureFormat::Rg32Uint => 2,
+            _ => 4,
+        }
+    }
+
+    pub(super) fn new(dev: &Device, packed_format: TextureFormat, samples: u32) -> Option<Self> {
+        let words = Self::format_words(packed_format);
+        if samples > 16 || samples.div_ceil(4) > words {
+            return None;
+        }
+        let wgsl_format = match words { 1 => "r32uint", 2 => "rg32uint", _ => "rgba32uint" };
+        let transfer_source: Cow<str> = Cow::Owned(include_str!("shadow_rov.wgsl")
+            .replace("texture_storage_2d<rgba32uint", &format!("texture_storage_2d<{wgsl_format}"))
+            .replace("const SAMPLES: u32 = 4u;", &format!("const SAMPLES: u32 = {samples}u;")));
+        let volume_source: Cow<str> = Cow::Owned(format!(
+            "#define SAMPLES {samples}\n#define ALPHA_WORDS {words}\n{}", include_str!("shadow_rov.hlsl")));
         let scope = dev.push_error_scope(ErrorFilter::Validation);
         let transfer = dev.create_shader_module(ShaderModuleDescriptor {
             label: Some("GS shadow alpha transfer"),
@@ -116,6 +123,16 @@ impl ShadowRov {
                         sample_type: TextureSampleType::Depth,
                         view_dimension: TextureViewDimension::D2,
                         multisampled: true,
+                    },
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    count: None,
+                    ty: BindingType::StorageTexture {
+                        access: StorageTextureAccess::ReadWrite,
+                        format: TextureFormat::R32Uint,
+                        view_dimension: TextureViewDimension::D2,
                     },
                 },
             ],
@@ -169,7 +186,7 @@ impl ShadowRov {
                 primitive: Default::default(),
                 depth_stencil: None,
                 multisample: MultisampleState {
-                    count: 4,
+                    count: samples,
                     ..Default::default()
                 },
                 multiview_mask: None,
@@ -242,6 +259,22 @@ impl ShadowRov {
                     view_formats: &[],
                 })
                 .create_view(&Default::default());
+            let touched = dev
+                .create_texture(&TextureDescriptor {
+                    label: Some("GS shadow touched samples"),
+                    size: Extent3d {
+                        width: size[0],
+                        height: size[1],
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::R32Uint,
+                    usage: TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default());
             let volume = dev.create_bind_group(&BindGroupDescriptor {
                 label: Some("GS shadow volume bindings"),
                 layout: &self.volume.get_bind_group_layout(0),
@@ -254,19 +287,30 @@ impl ShadowRov {
                         binding: 1,
                         resource: BindingResource::TextureView(&target.depth_only_view),
                     },
+                    BindGroupEntry {
+                        binding: 2,
+                        resource: BindingResource::TextureView(&touched),
+                    },
                 ],
             });
             let writeback = dev.create_bind_group(&BindGroupDescriptor {
                 label: Some("GS shadow writeback bindings"),
                 layout: &self.writeback.get_bind_group_layout(0),
-                entries: &[BindGroupEntry {
-                    binding: 0,
-                    resource: BindingResource::TextureView(&view),
-                }],
+                entries: &[
+                    BindGroupEntry {
+                        binding: 0,
+                        resource: BindingResource::TextureView(&view),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: BindingResource::TextureView(&touched),
+                    },
+                ],
             });
             self.scratch = Some(ShadowScratch {
                 size,
                 view,
+                touched,
                 depth: target.depth_only_view.clone(),
                 volume,
                 writeback,
@@ -294,6 +338,10 @@ impl ShadowRov {
                 BindGroupEntry {
                     binding: 2,
                     resource: bounds.as_entire_binding(),
+                },
+                BindGroupEntry {
+                    binding: 3,
+                    resource: BindingResource::TextureView(&scratch.touched),
                 },
             ],
         });

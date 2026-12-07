@@ -709,6 +709,7 @@ impl Kernel {
                 if let Some(f) = self.iso.as_mut() {
                     let mut buf = vec![0u8; a[1] as usize * 2048];
                     if f.seek(SeekFrom::Start(a[0] as u64 * 2048)).is_ok() && f.read_exact(&mut buf).is_ok() {
+                        crate::disc_patch::apply(a[0], &mut buf);
                         for (i, b) in buf.iter().enumerate() {
                             cpu.wr8(a[2] + i as u32, *b);
                         }
