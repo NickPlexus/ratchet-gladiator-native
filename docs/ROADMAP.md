@@ -16,20 +16,29 @@
 - Deterministic input recording and headless replay (`dl-shot`), GPU-vs-software checks, built-in profiler.
 - Russian translation as a sixth language, with a no-Python patcher.
 
+## Done (December 2026)
+
+- Sound: the game's own 989snd driver and astrm streams in a thread of their own; audio output with a ~67 ms reserve and ±0.5 % speed control.
+- FMV movies on; movies no longer start black with GPU preparation on.
+- Gamepad for player one (SDL2, tested with a DualShock 4).
+- Co-op on a split screen and local multiplayer tested in the port.
+- Correct shadows on every level (VU DIV/SQRT/RSQRT status flags), per-sample ROV shadows, MSAA up to 16×, a soft shadows mode.
+- Any level's code can be compiled from the disc's level program (`port/tools/level_aot_prep.py`); Sarathos is compiled.
+- VU1 packet path without extra copies: DreadZone Station from 81 to ~91–98 FPS in the recorded-play benchmark.
+
 ## Next
 
-1. **Sound and music.** The game's own 989snd driver running natively (test bench `port/iop989`: kernel, SIF, SPU2 voices, libsd, reverb presets), then output through the system audio.
-2. **FMV movies back on**: they work and are switched off for now to keep testing simple.
-3. **Rare one-frame skeleton twitches** on sharp camera turns: trace the joint matrices on a recorded session.
-4. **Gamepads** (XInput / DualShock / DualSense) and key remapping.
-5. **Multiplayer, co-op and split-screen**: test, emulate a second controller.
-6. **Frame-time spikes** in the heaviest scenes.
-7. **Graphics menu** inside the game: resolution, window mode, render scale, brightness, MSAA, anisotropy.
-8. **USA and Japan discs**: address maps from the PAL build.
+1. **Grey artifacts in in-engine cutscenes** and the **Magma Cannon white square**.
+2. **On-screen counters**: current and average FPS and game speed.
+3. **Compile the remaining levels** (Dark Cathedral onwards) and keep every level at 100 % game speed.
+4. **Rare one-frame skeleton twitches** on sharp camera turns: trace the joint matrices on a recorded session.
+5. **Second controller** and key remapping.
+6. **Graphics menu** inside the game: resolution, window mode, render scale, brightness, MSAA, anisotropy.
+7. **USA and Japan discs**: address maps from the PAL build.
 
 ## Enhancements
 
-- **Modern lighting**: a switchable look with soft shadows, reflections, local lights and light scattering, drawn from the game's scene data (the high-level renderer path: mobies, ties, terrain, sky and particles from game memory).
+- **Modern lighting**: a switchable look with reflections, local lights and light scattering, drawn from the game's scene data (the high-level renderer path: mobies, ties, terrain, sky and particles from game memory).
 - **Skins**: the game's multiplayer skins in the story, models from the other Ratchet & Clank games, a skin menu. A replacement-model pass that draws any rigged model on Ratchet's own bones is in development.
 - **Subtitles where the game has none**: arena hosts, Clank's hints, side stories; transcribed, proofread and translated.
 - **Over-the-shoulder aiming** as an option.

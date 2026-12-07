@@ -675,6 +675,9 @@ impl Hw {
         if request_rov {
             eprintln!("hw: DX12 ROV shadow {}", if shadow_rov.is_some() { "enabled" } else { "unavailable" });
         }
+        if std::env::var_os("DL_SOFT_SHADOWS").is_some_and(|v| v == "1") {
+            eprintln!("hw: soft shadows {}", if shadow_rov.is_some() { "on" } else { "off (they need the DX12 ROV shadow path)" });
+        }
         let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("hw.wgsl"), source: wgpu::ShaderSource::Wgsl(include_str!("hw.wgsl").into()) });
         let bgl0 = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hw states"),

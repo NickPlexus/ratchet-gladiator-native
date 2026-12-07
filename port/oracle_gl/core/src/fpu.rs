@@ -531,15 +531,15 @@ unsafe fn vadd_pv(a: __m128i, b: __m128i) -> __m128i {
     noclamp_fix(a, b, _mm_add_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b)), r)
 }
 
-#[inline]
+#[inline(always)]
 pub fn vadd(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     unsafe { vadd_prepped(vprep(a), vprep(b)) }
 }
-#[inline]
+#[inline(always)]
 pub fn vsub(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     unsafe { vadd_prepped(vprep(a), _mm_xor_si128(vprep(b), _mm_set1_epi32(0x8000_0000u32 as i32))) }
 }
-#[inline]
+#[inline(always)]
 pub fn vmul(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     unsafe { vstore(vmul_pv(vprep(a), vprep(b))) }
 }

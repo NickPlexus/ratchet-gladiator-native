@@ -28,6 +28,53 @@ const MOUSE_FULL: f32 = 10.0;
 /// The game's stick dead zone (fraction of full deflection): any mouse motion starts just past it.
 const MOUSE_DEADZONE: f32 = 0.18;
 
+/// Debugging, read once (as in dl-shot), counted in vblanks:
+/// DL_POKE=addr=val,... (hex bytes) written every field from DL_POKE_FROM=N (default 0) to DL_POKE_TO=N (default forever);
+/// DL_RAMDUMP=a,b,... EE RAM at those fields -> dl-ramdump-<field>.ram in the working directory;
+/// DL_RAMDUMP_LEVEL=L: EE RAM once, 600 fields after the level byte (0x21de98) first becomes L -> dl-ramdump-level<L>.ram.
+fn debug_pokes_and_dumps(cpu: &mut Cpu) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    struct Dbg {
+        poke: Vec<(usize, u8)>,
+        from: u64,
+        to: u64,
+        dumps: Vec<u64>,
+        level: Option<u8>,
+    }
+    static DBG: std::sync::OnceLock<Option<Dbg>> = std::sync::OnceLock::new();
+    static FIELD: AtomicU64 = AtomicU64::new(0);
+    static LEVEL_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+    let Some(d) = DBG.get_or_init(|| {
+        let num = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
+        let poke: Vec<(usize, u8)> = std::env::var("DL_POKE").ok().map_or_else(Vec::new, |v| {
+            v.split(',').filter_map(|e| e.split_once('=')).filter_map(|(a, b)| Some((usize::from_str_radix(a, 16).ok()?, u8::from_str_radix(b, 16).ok()?))).collect()
+        });
+        let dumps: Vec<u64> = std::env::var("DL_RAMDUMP").ok().map_or_else(Vec::new, |v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
+        let level = num("DL_RAMDUMP_LEVEL").map(|l| l as u8);
+        (!poke.is_empty() || !dumps.is_empty() || level.is_some()).then(|| Dbg { poke, from: num("DL_POKE_FROM").unwrap_or(0), to: num("DL_POKE_TO").unwrap_or(u64::MAX), dumps, level })
+    }) else {
+        return;
+    };
+    let n = FIELD.fetch_add(1, Ordering::Relaxed);
+    if (d.from..d.to).contains(&n) {
+        for &(a, b) in &d.poke {
+            cpu.mem.ram[a] = b;
+        }
+    }
+    if d.dumps.contains(&n) {
+        let _ = std::fs::write(format!("dl-ramdump-{n}.ram"), &cpu.mem.ram);
+    }
+    if let Some(l) = d.level {
+        if cpu.mem.ram[0x21de98] == l && LEVEL_AT.load(Ordering::Relaxed) == u64::MAX {
+            LEVEL_AT.store(n, Ordering::Relaxed);
+        }
+        if LEVEL_AT.load(Ordering::Relaxed).checked_add(600) == Some(n) {
+            let _ = std::fs::write(format!("dl-ramdump-level{l}.ram"), &cpu.mem.ram);
+            eprintln!("DL_RAMDUMP_LEVEL: level {l} RAM written at field {n}");
+        }
+    }
+}
+
 fn mouse_axis(d: f32) -> f32 {
     static SENS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     let s = *SENS.get_or_init(|| std::env::var("DL_MOUSE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0));
@@ -47,6 +94,11 @@ static PC_SAMPLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// DL_SND_LLE=1: plays the 48 kHz stereo frames the game's own 989snd produces (`ee_oracle::snd_lle::SAMPLES`) on the
 /// default output device (linear resampling to the device rate; silence while the queue is empty).
 /// DL_AUDIO_GAIN scales this process's output from 0.0 (silent) to 1.0 (default).
+/// Audio frames (48 kHz) the player keeps queued: ~67 ms, enough to ride over one slow field.
+const TARGET_QUEUE: f64 = 3200.0;
+/// Times the audio queue ran dry (each is a short gap in the sound); reported in dl-play.log.
+static AUDIO_UNDERRUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn start_audio() -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let device = cpal::default_host().default_output_device()?;
@@ -64,26 +116,43 @@ fn start_audio() -> Option<cpal::Stream> {
         .unwrap_or(1.0)
         .clamp(0.0, 1.0);
     let (mut phase, mut a, mut b, mut started) = (0.0f64, (0.0f32, 0.0f32), (0.0f32, 0.0f32), false);
+    let mut fill = TARGET_QUEUE;
     let stream = device
         .build_output_stream(
             config,
             move |data: &mut [f32], _| {
                 let mut q = ee_oracle::snd_lle::SAMPLES.lock().unwrap();
-                if !started && q.len() < 1600 {
+                // (Re)start only with a cushion: after a hitch the queue refills before playing resumes, instead of
+                // crackling on every late field.
+                if !started && (q.len() as f64) < TARGET_QUEUE {
                     data.fill(0.0);
                     return;
                 }
                 started = true;
+                // Drift control: the game makes 48 kHz audio on the host's video pacing, the device plays on its own
+                // clock. Up to 0.5 % faster or slower playback keeps the queue near TARGET_QUEUE without audible pitch change.
+                fill += (q.len() as f64 - fill) * 0.05;
+                let rate_step = step * (1.0 + ((fill - TARGET_QUEUE) / TARGET_QUEUE * 0.005).clamp(-0.005, 0.005));
                 for frame in data.chunks_mut(channels) {
                     while phase >= 1.0 {
                         phase -= 1.0;
                         a = b;
-                        b = q.pop_front().map(|(l, r)| (l as f32 / 32768.0, r as f32 / 32768.0)).unwrap_or((0.0, 0.0));
+                        b = match q.pop_front() {
+                            Some((l, r)) => (l as f32 / 32768.0, r as f32 / 32768.0),
+                            None => {
+                                // ran dry: fade out the last sample instead of a hard step (click) and rebuffer
+                                if started {
+                                    started = false;
+                                    AUDIO_UNDERRUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                (b.0 * 0.995, b.1 * 0.995)
+                            }
+                        };
                     }
                     let t = phase as f32;
                     let l = (a.0 + (b.0 - a.0) * t) * gain;
                     let r = (a.1 + (b.1 - a.1) * t) * gain;
-                    phase += step;
+                    phase += rate_step;
                     match frame.len() {
                         1 => frame[0] = (l + r) * 0.5,
                         _ => {
@@ -365,7 +434,9 @@ fn run() {
         // Normal play keeps the memory card between runs (APPDATA/Gladiator/saves); replays and DL_NO_SAVES=1 start from a blank card.
         // DL_REPLAY_DATA_DIR=dir: a replay runs on a copy of the memory card in dir/saves (never on the player's own saves)
         // Normal play gets the host clock (save dates, sceCdReadClock); replays keep the fixed zero clock (deterministic)
-        if std::env::var_os("DL_PADLOG").is_none() {
+        // DL_REPLAY_REAL_CLOCK=1: a replay with the host clock too (the save list shows real dates and sorts as in the
+        // recorded session, so the recorded menu choices load the same save; not deterministic)
+        if std::env::var_os("DL_PADLOG").is_none() || std::env::var_os("DL_REPLAY_REAL_CLOCK").is_some_and(|v| v == "1") {
             ee_oracle::clock::set_real(true);
         }
         if let Some(dir) = std::env::var_os("DL_REPLAY_DATA_DIR") {
@@ -549,14 +620,25 @@ fn run() {
                         .name("gpu-prepare".into())
                         .spawn(move || {
                             loop {
-                                let Some(cap) = capture.wait_capture() else { break };
+                                // Movie pictures pass through here too: the render thread only reads this channel, and
+                                // waiting for game captures alone left movies black (sound only) in this mode.
+                                let cap = match capture.wait_capture_or_movie() {
+                                    Ok(Some(cap)) => cap,
+                                    Ok(None) => break,
+                                    Err(movie) => {
+                                        if tx.send(Err(movie)).is_err() {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                };
                                 let started = trace_slow_present.then(Instant::now);
                                 let tg = capture_target(&cap);
                                 let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
                                     hw::Hw::prepare(&cap, tg, render_scale, samples))).ok();
                                 let hero = hero_subs.as_deref().and_then(|subs| prepare_hero(subs, &cap));
                                 let prepared_at = started.map(|started| (started, Instant::now()));
-                                if tx.send((cap, frame, hero, prepared_at)).is_err() {
+                                if tx.send(Ok((cap, frame, hero, prepared_at))).is_err() {
                                     break;
                                 }
                             }
@@ -587,14 +669,20 @@ fn run() {
                     .map(std::io::BufWriter::new);
                 loop {
                     let waiting = trace.as_ref().map(|_| Instant::now());
-                    let (cap, frame, hero, prepared_at) = if let Some(rx) = &prepared {
+                    let next = if let Some(rx) = &prepared {
                         let Ok(packet) = rx.recv() else { break };
                         packet
                     } else {
                         match full.wait_capture_or_movie() {
-                            Ok(Some(cap)) => (cap, None, None, None),
+                            Ok(Some(cap)) => Ok((cap, None, None, None)),
                             Ok(None) => break,
-                            Err((mw, mh, rgba)) => {
+                            Err(movie) => Err(movie),
+                        }
+                    };
+                    let (cap, frame, hero, prepared_at) = match next {
+                        Ok(packet) => packet,
+                        Err((mw, mh, rgba)) => {
+                            {
                                 // a movie picture: shown instead of the game's target until the next field arrives
                                 let mut rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
                                 unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd as _, &mut rc) };
@@ -779,6 +867,7 @@ fn run() {
     cpu.vblank_cb = Some(Box::new(move |cpu: &mut Cpu| {
         w_ee += cb_end.elapsed().as_secs_f64();
         cpu.mem.ram[0x171e6b] = 1;
+        debug_pokes_and_dumps(cpu);
         let mut table_ms = 0.0;
         if cold {
             let lvl = cpu.mem.ram[0x21de98] as u32;
@@ -988,7 +1077,7 @@ fn run() {
                     static PREV: std::sync::Mutex<(u64, u64, u64)> = std::sync::Mutex::new((0, 0, 0));
                     let (ri, ist, rns) = (ee_oracle::REC_INSNS.load(R), ee_oracle::INTERP_STEPS.load(R), ee_oracle::REC_NS.load(R));
                     let mut p = PREV.lock().unwrap();
-                    let _ = writeln!(log, "snd-ee: {:.2} ms/field in the sound calls", ee_oracle::snd_lle::EE_NS.swap(0, R) as f64 / 60e6);
+                    let _ = writeln!(log, "snd-ee: {:.2} ms/field in the sound calls, audio underruns {}", ee_oracle::snd_lle::EE_NS.swap(0, R) as f64 / 60e6, AUDIO_UNDERRUNS.load(R));
                     let _ = writeln!(log, "ee-split: compiled {:.2}M insns {:.1} ms/field | interpreter {:.2}M steps per field", (ri - p.0) as f64 / 60e6, (rns - p.2) as f64 / 60e6, (ist - p.1) as f64 / 60e6);
                     *p = (ri, ist, rns);
                 }

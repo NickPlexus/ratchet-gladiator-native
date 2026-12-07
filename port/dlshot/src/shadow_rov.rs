@@ -40,7 +40,17 @@ pub(super) struct ShadowRov {
     seed: ComputePipeline,
     volume: RenderPipeline,
     writeback: RenderPipeline,
+    soft: Option<Soft>,
     scratch: Option<ShadowScratch>,
+}
+
+/// DL_SOFT_SHADOWS=1: blurred shadow edges (shadow_soft.wgsl). `radius` is in render pixels.
+struct Soft {
+    radius: u32,
+    seed: ComputePipeline,
+    factor: ComputePipeline,
+    blur: ComputePipeline,
+    writeback: RenderPipeline,
 }
 
 struct ShadowScratch {
@@ -50,6 +60,8 @@ struct ShadowScratch {
     depth: TextureView,
     volume: BindGroup,
     writeback: BindGroup,
+    /// Soft mode: alpha before the volumes, attenuation, blurred attenuation, final writeback bindings.
+    soft: Option<(TextureView, TextureView, TextureView, BindGroup)>,
 }
 
 impl ShadowRov {
@@ -163,6 +175,13 @@ impl ShadowRov {
                 },
             ],
         })];
+        let soft_module = soft_radius().map(|radius| (radius, dev.create_shader_module(ShaderModuleDescriptor {
+            label: Some("GS soft shadow"),
+            source: ShaderSource::Wgsl(Cow::Owned(include_str!("shadow_soft.wgsl")
+                .replace("texture_storage_2d<rgba32uint", &format!("texture_storage_2d<{wgsl_format}"))
+                .replace("const SAMPLES: u32 = 4u;", &format!("const SAMPLES: u32 = {samples}u;"))
+                .replace("const RADIUS: i32 = 4;", &format!("const RADIUS: i32 = {radius};")))),
+        })));
         let pipeline = |label, layout, module, vs, fs, buffers, write_mask| {
             dev.create_render_pipeline(&RenderPipelineDescriptor {
                 label: Some(label),
@@ -211,6 +230,23 @@ impl ShadowRov {
             &[],
             ColorWrites::ALPHA,
         );
+        let soft = soft_module.as_ref().map(|&(radius, ref module)| {
+            let compute = |entry| dev.create_compute_pipeline(&ComputePipelineDescriptor {
+                label: Some("GS soft shadow"),
+                layout: None,
+                module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+            Soft {
+                radius,
+                seed: compute("seed"),
+                factor: compute("factor"),
+                blur: compute("blur"),
+                writeback: pipeline("GS soft shadow writeback", None, module, "fullscreen", "write_alpha", &[], ColorWrites::ALPHA),
+            }
+        });
         if let Some(error) = pollster::block_on(scope.pop()) {
             eprintln!("hw: ROV shadow {packed_format:?} unavailable: {error}");
             return None;
@@ -220,6 +256,7 @@ impl ShadowRov {
             seed,
             volume,
             writeback,
+            soft,
             scratch: None,
         })
     }
@@ -234,9 +271,17 @@ impl ShadowRov {
         scale: u32,
     ) {
         let size = [target.w, target.h];
-        let Some([left, top, right, bottom]) = shadow_bounds(draws, size, scale) else {
+        let Some([mut left, mut top, mut right, mut bottom]) = shadow_bounds(draws, size, scale) else {
             return;
         };
+        // Soft mode spreads the attenuation by `radius`, so the seeded area grows by as much.
+        if let Some(soft) = &self.soft {
+            let pad = soft.radius + 1;
+            left = left.saturating_sub(pad);
+            top = top.saturating_sub(pad);
+            right = (right + pad).min(size[0]);
+            bottom = (bottom + pad).min(size[1]);
+        }
         let (width, height) = (right - left, bottom - top);
         if self
             .scratch
@@ -307,7 +352,34 @@ impl ShadowRov {
                     },
                 ],
             });
+            let soft = self.soft.as_ref().map(|soft| {
+                let mk = |label, format| dev
+                    .create_texture(&TextureDescriptor {
+                        label: Some(label),
+                        size: Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: TextureDimension::D2,
+                        format,
+                        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::STORAGE_BINDING,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default());
+                let before = mk("GS soft shadow alpha before", self.packed_format);
+                let factor = mk("GS soft shadow attenuation", TextureFormat::R32Uint);
+                let blurred = mk("GS soft shadow blurred attenuation", TextureFormat::R32Uint);
+                let writeback = dev.create_bind_group(&BindGroupDescriptor {
+                    label: Some("GS soft shadow writeback bindings"),
+                    layout: &soft.writeback.get_bind_group_layout(0),
+                    entries: &[
+                        BindGroupEntry { binding: 0, resource: BindingResource::TextureView(&blurred) },
+                        BindGroupEntry { binding: 1, resource: BindingResource::TextureView(&before) },
+                    ],
+                });
+                (before, factor, blurred, writeback)
+            });
             self.scratch = Some(ShadowScratch {
+                soft,
                 size,
                 view,
                 touched,
@@ -323,10 +395,9 @@ impl ShadowRov {
             contents: bytemuck::cast_slice(&[left, top, right, bottom]),
             usage: BufferUsages::UNIFORM,
         });
-        let seed = dev.create_bind_group(&BindGroupDescriptor {
-            label: Some("GS shadow seed bindings"),
-            layout: &self.seed.get_bind_group_layout(0),
-            entries: &[
+        let soft = self.soft.as_ref().zip(scratch.soft.as_ref());
+        let seed_pipeline = soft.map_or(&self.seed, |(soft, _)| &soft.seed);
+        let mut seed_entries = vec![
                 BindGroupEntry {
                     binding: 0,
                     resource: BindingResource::TextureView(color),
@@ -343,11 +414,18 @@ impl ShadowRov {
                     binding: 3,
                     resource: BindingResource::TextureView(&scratch.touched),
                 },
-            ],
+            ];
+        if let Some((_, (before, ..))) = soft {
+            seed_entries.push(BindGroupEntry { binding: 4, resource: BindingResource::TextureView(before) });
+        }
+        let seed = dev.create_bind_group(&BindGroupDescriptor {
+            label: Some("GS shadow seed bindings"),
+            layout: &seed_pipeline.get_bind_group_layout(0),
+            entries: &seed_entries,
         });
         {
             let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
-            pass.set_pipeline(&self.seed);
+            pass.set_pipeline(seed_pipeline);
             pass.set_bind_group(0, &seed, &[]);
             pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
         }
@@ -395,6 +473,35 @@ impl ShadowRov {
                 }
             }
         }
+        if let Some((soft, (before, factor, blurred, _))) = soft {
+            let factor_bg = dev.create_bind_group(&BindGroupDescriptor {
+                label: Some("GS soft shadow attenuation bindings"),
+                layout: &soft.factor.get_bind_group_layout(0),
+                entries: &[
+                    BindGroupEntry { binding: 0, resource: BindingResource::TextureView(&scratch.view) },
+                    BindGroupEntry { binding: 1, resource: BindingResource::TextureView(before) },
+                    BindGroupEntry { binding: 2, resource: bounds.as_entire_binding() },
+                    BindGroupEntry { binding: 3, resource: BindingResource::TextureView(&scratch.touched) },
+                    BindGroupEntry { binding: 4, resource: BindingResource::TextureView(factor) },
+                ],
+            });
+            let blur_bg = dev.create_bind_group(&BindGroupDescriptor {
+                label: Some("GS soft shadow blur bindings"),
+                layout: &soft.blur.get_bind_group_layout(0),
+                entries: &[
+                    BindGroupEntry { binding: 0, resource: BindingResource::TextureView(factor) },
+                    BindGroupEntry { binding: 2, resource: bounds.as_entire_binding() },
+                    BindGroupEntry { binding: 4, resource: BindingResource::TextureView(blurred) },
+                ],
+            });
+            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
+            pass.set_pipeline(&soft.factor);
+            pass.set_bind_group(0, &factor_bg, &[]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+            pass.set_pipeline(&soft.blur);
+            pass.set_bind_group(0, &blur_bg, &[]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        }
         {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("GS shadow alpha writeback"),
@@ -409,10 +516,26 @@ impl ShadowRov {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&self.writeback);
-            pass.set_bind_group(0, &scratch.writeback, &[]);
+            match soft {
+                Some((soft, (.., writeback))) => {
+                    pass.set_pipeline(&soft.writeback);
+                    pass.set_bind_group(0, writeback, &[]);
+                }
+                None => {
+                    pass.set_pipeline(&self.writeback);
+                    pass.set_bind_group(0, &scratch.writeback, &[]);
+                }
+            }
             pass.set_scissor_rect(left, top, width, height);
             pass.draw(0..3, 0..1);
         }
     }
+}
+
+/// DL_SOFT_SHADOWS=1 turns on blurred shadow edges; DL_SOFT_SHADOW_RADIUS (native pixels, 1..8, default 2) sets the
+/// penumbra width. The ROV path renders at internal scale 2, so the radius in render pixels is twice that.
+fn soft_radius() -> Option<u32> {
+    std::env::var("DL_SOFT_SHADOWS").ok().filter(|v| v == "1")?;
+    let native = std::env::var("DL_SOFT_SHADOW_RADIUS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(2).clamp(1, 8);
+    Some(native * 2)
 }

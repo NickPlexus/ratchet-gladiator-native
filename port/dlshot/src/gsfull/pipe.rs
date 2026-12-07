@@ -56,6 +56,29 @@ pub struct Field {
     pub timing: Option<super::gs::FieldTiming>,
 }
 
+/// [PC] (speed) The qword buffers of fields already drawn: a field's GS stream is megabytes, and allocating it fresh every
+/// field cost page faults and reallocation copies on the VU1 thread.
+static QS_POOL: Mutex<Vec<Vec<u128>>> = Mutex::new(Vec::new());
+
+fn take_qs() -> Vec<u128> {
+    QS_POOL.lock().ok().and_then(|mut p| p.pop()).unwrap_or_else(|| Vec::with_capacity(1 << 16))
+}
+
+impl Drop for Field {
+    fn drop(&mut self) {
+        let mut qs = std::mem::take(&mut self.qs);
+        if qs.capacity() == 0 {
+            return;
+        }
+        qs.clear();
+        if let Ok(mut p) = QS_POOL.lock() {
+            if p.len() < 8 {
+                p.push(qs);
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn thread_cycles() -> u64 {
     #[link(name = "kernel32")]
@@ -105,7 +128,8 @@ impl Pipe {
     }
 
     fn process_jobs(&mut self, jobs: impl IntoIterator<Item = Job>, crtc: Crtc, main_fbp: u32) -> Field {
-        let mut f = Field { crtc, main_fbp, ..Default::default() };
+        let mut f = Field::default();
+        (f.crtc, f.main_fbp, f.qs) = (crtc, main_fbp, take_qs());
         self.append_jobs(&mut f, jobs);
         f
     }
@@ -115,15 +139,14 @@ impl Pipe {
             match j {
                 Job::Vif1(w, marks, disp) => {
                     f.job_dispfb = disp;
-                    self.out.qs.clear();
+                    // [PC] (speed) VIF1 appends to the field's qwords in place (segment starts are then absolute) instead of
+                    // building them apart and copying them over.
+                    std::mem::swap(&mut self.out.qs, &mut f.qs);
                     self.out.segs.clear();
                     self.vif.feed(&w, &marks, &mut self.vu, &mut self.out);
+                    std::mem::swap(&mut self.out.qs, &mut f.qs);
                     ee_oracle::gs::recycle_words(w);
-                    let base = f.qs.len() as u32;
-                    f.qs.extend_from_slice(&self.out.qs);
-                    for &(s, p, g) in &self.out.segs {
-                        f.segs.push((base + s, p, g));
-                    }
+                    f.segs.extend_from_slice(&self.out.segs);
                 }
                 Job::Gif(qs, disp) => {
                     f.job_dispfb = disp;

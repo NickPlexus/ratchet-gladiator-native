@@ -26,6 +26,12 @@ pub fn register(set: &'static [Fn]) {
 /// does not match, it watches the one function that keeps it from matching (`Table::pending`, see there), for the
 /// current level's sets and for the front-end sets (whatever the level byte).
 pub fn register_level(level: u32, set: &'static [Fn]) {
+    // DL_AOT_OFF=4,5: the compiled code of these levels is not used (they run in the interpreter), for A/B checks.
+    static OFF: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let off = OFF.get_or_init(|| std::env::var("DL_AOT_OFF").map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default());
+    if off.contains(&level) {
+        return;
+    }
     register_at(Some(level), set);
 }
 
@@ -560,10 +566,11 @@ impl Cpu {
         self.rec_flush = false;
         let Some(t) = self.rec.as_ref() else { return };
         // [PC] (speed) A FlushCache before every DMA (the pause menu calls it thousands of times a field) re-checked
-        // all the entry probes each time. Checked at most once per 200k instructions; code is loaded over many
-        // fields and a level change is the vblank callback's rebuild anyway.
+        // all the entry probes each time. Checked at most once per 1M instructions (about a field or less; it was 200k,
+        // and the probe walk alone then cost 3-4 % of the game thread); code is loaded over many fields and a level
+        // change is the vblank callback's rebuild anyway.
         thread_local!(static LAST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
-        if LAST.with(|l| self.icount.wrapping_sub(l.get()) < 200_000) {
+        if LAST.with(|l| self.icount.wrapping_sub(l.get()) < 1_000_000) {
             return;
         }
         LAST.with(|l| l.set(self.icount));
