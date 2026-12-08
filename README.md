@@ -71,6 +71,7 @@ This is a separate project with its own code and its own direction. The runtime 
 | L1, L2, R2, L3, R3 | Shift, Ctrl, F, R, mouse wheel |
 | D-pad, Start, Select | arrows, Enter or Esc, Tab |
 | Mouse capture on/off, quit | F11, Alt+F4 |
+| FPS and game-speed counter on/off | F10 |
 
 Requirements: Windows 10/11 x64, a Direct3D 12 or Vulkan GPU (tested on an RX 5700 XT), 8 GB RAM.
 

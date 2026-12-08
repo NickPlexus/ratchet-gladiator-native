@@ -97,6 +97,65 @@ static PC_SAMPLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// Audio frames (48 kHz) the player keeps queued: ~67 ms, enough to ride over one slow field.
 const TARGET_QUEUE: f64 = 3200.0;
 /// Times the audio queue ran dry (each is a short gap in the sound); reported in dl-play.log.
+/// Guest fields (vblanks) so far, the level byte now, and whether the on-screen counters are shown (F10, DL_OSD=0 starts hidden).
+static GUEST_FIELDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CUR_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+static OSD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// On-screen counters: FPS (presented frames per second) and game speed (guest fields per second against the
+/// guest's field rate, 100 % = full speed), each now (last half second) and averaged since the level changed.
+struct Osd {
+    win_t: Instant,
+    win_frames: u64,
+    win_fields: u64,
+    avg_t: f64,
+    avg_frames: u64,
+    avg_fields: u64,
+    level: u32,
+}
+
+impl Osd {
+    fn new() -> Osd {
+        Osd { win_t: Instant::now(), win_frames: 0, win_fields: GUEST_FIELDS.load(std::sync::atomic::Ordering::Relaxed), avg_t: 0.0, avg_frames: 0, avg_fields: 0, level: u32::MAX }
+    }
+
+    /// After every presented game frame; gives the new picture every half second.
+    fn frame(&mut self, scale: u32) -> Option<(u32, u32, Vec<u16>)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.win_frames += 1;
+        let dt = self.win_t.elapsed().as_secs_f64();
+        if dt < 0.5 {
+            return None;
+        }
+        let fields_now = GUEST_FIELDS.load(Relaxed);
+        let fields = fields_now.saturating_sub(self.win_fields);
+        if dt > 1.5 {
+            // the counters were not drawn for a while (a movie, the window hidden): start a new window, keep the averages
+            (self.win_t, self.win_frames, self.win_fields) = (Instant::now(), 0, fields_now);
+            return None;
+        }
+        let level = CUR_LEVEL.load(Relaxed);
+        if level != self.level {
+            (self.level, self.avg_t, self.avg_frames, self.avg_fields) = (level, 0.0, 0, 0);
+        }
+        // a slow window (loading, a stall of the game thread) still counts: it is what the player saw
+        self.avg_t += dt;
+        self.avg_frames += self.win_frames;
+        self.avg_fields += fields;
+        let hz = ee_oracle::ver::field_hz();
+        let (fps, speed) = (self.win_frames as f64 / dt, fields as f64 / dt / hz * 100.0);
+        let (afps, aspeed) = (self.avg_frames as f64 / self.avg_t, self.avg_fields as f64 / self.avg_t / hz * 100.0);
+        (self.win_t, self.win_frames, self.win_fields) = (Instant::now(), 0, fields_now);
+        let white = [235.0, 235.0, 235.0];
+        let tint = |v: f64| if v >= 99.0 { [120.0, 235.0, 120.0] } else if v >= 90.0 { [245.0, 215.0, 80.0] } else { [245.0, 90.0, 80.0] };
+        let lines = [
+            (format!("FPS   {fps:5.1}  AVG {afps:5.1}"), white),
+            (format!("SPEED {:4.0}%  AVG {:4.0}%", speed.min(999.0), aspeed.min(999.0)), tint(speed)),
+        ];
+        Some(hw::osd::render(&lines, scale))
+    }
+}
+
 static AUDIO_UNDERRUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn start_audio() -> Option<cpal::Stream> {
@@ -476,7 +535,7 @@ fn run() {
 
     let fullscreen = std::env::var("DL_BORDERLESS").as_deref() == Ok("1");
     let mut gw = GameWin(Window::new(
-        "Ratchet: Gladiator (recompiled) | F11: mouse on/off",
+        "Ratchet: Gladiator (recompiled) | F11: mouse on/off | F10: FPS counter",
         DW,
         H,
         WindowOptions { none: fullscreen, borderless: fullscreen, title: !fullscreen, resize: !fullscreen, scale: minifb::Scale::FitScreen, scale_mode: minifb::ScaleMode::AspectRatioStretch, ..WindowOptions::default() },
@@ -648,7 +707,10 @@ fn run() {
                 });
                 let mut init: Option<Vec<u32>> = None;
                 let mut first = true;
+                let low_dump_on = std::env::var_os("DL_DUMP_LOWDRAW").is_some_and(|v| v == "1");
+                let (mut low_prev_prims, mut low_dumps) = (0usize, 0u32);
                 let mut last_present = None;
+                let mut osd = Osd::new();
                 let async_downloads = std::env::var_os("DL_GS_READBACK_ASYNC").is_some_and(|v| v != "0");
                 let download_device = h.download_device();
                 let download_worker = if async_downloads {
@@ -729,9 +791,20 @@ fn run() {
                         }
                     }));
                     if let Ok(Some(rgba)) = &r {
-                        if let Err(e) = hw::write_window_capture(&cap, tg, render_scale, rgba) {
-                            eprintln!("gpu: could not write window capture: {e}");
+                        // DL_DUMP_LOWDRAW=1: only the fields with far fewer prims than the one before (the grey/black cutscene
+                        // frames), the field before them too; at most 40 dumps
+                        let prims = cap.prims.len();
+                        let low = prims < 400 && low_prev_prims > 800;
+                        if !low_dump_on || (low && low_dumps < 40) {
+                            if low_dump_on {
+                                low_dumps += 1;
+                                eprintln!("gpu: low-draw field {} ({prims} prims after {low_prev_prims})", cap.gif_dump.as_ref().map_or(0, |d| d.field));
+                            }
+                            if let Err(e) = hw::write_window_capture(&cap, tg, render_scale, rgba) {
+                                eprintln!("gpu: could not write window capture: {e}");
+                            }
                         }
+                        low_prev_prims = prims;
                     }
                     full.recycle_capture(cap);
                     if let Err(e) = r {
@@ -745,7 +818,14 @@ fn run() {
                     let mut rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
                     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd as _, &mut rc) };
                     let tp = Instant::now();
-                    if !h.present_window((rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32) {
+                    let (cw, ch) = ((rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32);
+                    h.osd_show = OSD_ON.load(Relaxed);
+                    if h.osd_show {
+                        if let Some(pic) = osd.frame((ch / 360).clamp(1, 4)) {
+                            h.osd = Some(pic);
+                        }
+                    }
+                    if !h.present_window(cw, ch) {
                         continue;
                     }
                     let presented = Instant::now();
@@ -816,6 +896,10 @@ fn run() {
     let mut hw_ms = 0f64;
     let mut start_was = false;
     let (mut captured, mut f11_was, mut wheel, mut smooth) = (true, false, 0u32, (0f32, 0f32));
+    let mut f10_was = false;
+    if std::env::var("DL_OSD").is_ok_and(|v| v == "0") {
+        OSD_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
     // The mouse is released while the game is (probably) paused: Start toggles that guess; a click into the window takes
     // the mouse back (that click is not passed to the game).
     let (mut paused_guess, mut lmb_was, mut swallow_lmb) = (false, false, false);
@@ -868,6 +952,11 @@ fn run() {
         w_ee += cb_end.elapsed().as_secs_f64();
         cpu.mem.ram[0x171e6b] = 1;
         debug_pokes_and_dumps(cpu);
+        GUEST_FIELDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let level_now = cpu.mem.ram[0x21de98] as u32;
+        if CUR_LEVEL.swap(level_now, std::sync::atomic::Ordering::Relaxed) != level_now {
+            eprintln!("level: {level_now} from field {}", GUEST_FIELDS.load(std::sync::atomic::Ordering::Relaxed));
+        }
         let mut table_ms = 0.0;
         if cold {
             let lvl = cpu.mem.ram[0x21de98] as u32;
@@ -972,6 +1061,11 @@ fn run() {
             win.set_cursor_visibility(false);
         }
         lmb_was = lmb;
+        let f10 = win.is_key_down(Key::F10);
+        if f10 && !f10_was {
+            OSD_ON.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        f10_was = f10;
         let f11 = win.is_key_down(Key::F11);
         if f11 && !f11_was {
             captured = !captured;

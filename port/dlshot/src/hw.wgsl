@@ -7,7 +7,7 @@ override gs_anisotropy: f32 = 1.0;
 struct St {
     // w0 flags: 0 tme, 1 fst, 2 fge, 3 tcc, 4-5 tfx, 6 ate, 7-9 atst, 10-17 aref, 18 invert alpha test (fail ok),
     // 19 lcm, 20-21 L, 22-24 mxl, 25-27 mmin, 28 mmag, 29 fba, 30 texture = the target, 31 (with 30) PSMT8H through a palette
-    a: vec4<u32>, // flags, K (i32 x 16), tw, th
+    a: vec4<u32>, // flags, K (i16 x 16) low 16 bits + blend FIX bits 16-23, tw, th
     b: vec4<u32>, // wms, wmt, minu, maxu
     c: vec4<u32>, // minv, maxv, fogcol rgb, aux flags
     // c.w low 16: palette index or 16-bit target TA0/TA1. Bits 23/24 for a target read: 16-bit format / AEM.
@@ -272,7 +272,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         let mmag = (fl >> 28u) & 1u;
         let mmin = (fl >> 25u) & 7u;
         let mxl = (fl >> 22u) & 7u;
-        let k = f32(bitcast<i32>(s.a.y)) / 16.0;
+        let k = f32((bitcast<i32>(s.a.y) << 16u) >> 16u) / 16.0;
         var lod = k;
         if ((fl >> 19u) & 1u) == 0u {
             lod = -log2(abs(i.stq.z)) * f32(1u << ((fl >> 20u) & 3u)) + k;
@@ -353,8 +353,17 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         }
     }
     if (s.c.w & (1u << 16u)) != 0u && ((s.c.w & (1u << 18u)) == 0u || c.a >= 128.0) {
-        let dst = vec3<i32>(floor(clamp(textureLoad(blend_dst, vec2<i32>(i.pos.xy), 0).rgb, vec3<f32>(0.0), vec3<f32>(255.0))));
-        let rgb = dst + (((dst - vec3<i32>(c.rgb)) * i32(c.a)) >> vec3<u32>(7u));
+        // (A - B) * C / 128 + D with the codes in c.z bits 24-31 (A, B, D: 0 Cs, 1 Cd, 2 zero; C: 0 As, 1 Ad, 2 FIX)
+        let dpx = textureLoad(blend_dst, vec2<i32>(i.pos.xy), 0);
+        let dst = vec3<i32>(floor(clamp(dpx.rgb, vec3<f32>(0.0), vec3<f32>(255.0))));
+        let cs = vec3<i32>(c.rgb);
+        let code = s.c.z >> 24u;
+        let ca = select(vec3<i32>(0), select(cs, dst, (code & 3u) == 1u), (code & 3u) < 2u);
+        let cb = select(vec3<i32>(0), select(cs, dst, ((code >> 2u) & 3u) == 1u), ((code >> 2u) & 3u) < 2u);
+        let cd = select(vec3<i32>(0), select(cs, dst, ((code >> 6u) & 3u) == 1u), ((code >> 6u) & 3u) < 2u);
+        let csel = (code >> 4u) & 3u;
+        let cc = select(select(i32(c.a), i32(floor(dpx.a * 128.0 + 0.5)), csel == 1u), i32((s.a.y >> 16u) & 255u), csel == 2u);
+        let rgb = cd + (((ca - cb) * cc) >> vec3<u32>(7u));
         c = vec4<f32>(vec3<f32>(select(rgb & vec3<i32>(255), clamp(rgb, vec3<i32>(0), vec3<i32>(255)), (s.c.w & (1u << 17u)) != 0u)), c.a);
     }
     var a = c.a;

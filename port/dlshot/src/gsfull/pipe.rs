@@ -674,6 +674,8 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
                 .split(',')
                 .filter_map(|field| field.trim().parse().ok())
                 .collect();
+            // DL_DUMP_LOWDRAW=1: keep every field's GIF stream; dl-play writes the ones that turn out to be nearly empty
+            let dump_low = std::env::var_os("DL_DUMP_LOWDRAW").is_some_and(|v| v == "1");
             loop {
                 let t = Instant::now();
                 let Ok(FieldChunk { field: f, last }) = frx.recv() else { break };
@@ -696,7 +698,7 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
                             .or_else(|| sh.recycled_cap.lock().ok()?.take())
                             .unwrap_or_default());
                     }
-                    if dump_fields.contains(&(f.field + 1)) {
+                    if dump_low || dump_fields.contains(&(f.field + 1)) {
                         let dump = g.capture.as_mut().unwrap().gif_dump.get_or_insert_with(|| super::gs::GifDump {
                             field: f.field + 1,
                             qwords: Vec::new(),

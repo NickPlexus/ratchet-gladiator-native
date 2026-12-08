@@ -77,10 +77,20 @@ struct Key {
 }
 
 impl Key {
-    /// (Cd - Cs) * As + Cd needs the destination color in the shader.
+    /// A blend the fixed-function table cannot express: the shader reads the destination color.
     fn reads_blend_dst(self) -> bool {
-        self.blend == Some((1, 0, 0, 1))
+        shader_blend(self.blend)
     }
+}
+
+/// GS blends (A - B) * C + D with no fixed-function form, done in the shader from the destination color: for example
+/// (Cd - Cs) * As + Cd, and Cd * As + Cd (the Magma Cannon's flame, drawn white when it fell back to "write Cs").
+/// C = FIX reaches the shader in St a.y bits 16-23.
+fn shader_blend(blend: Option<(u8, u8, u8, u8)>) -> bool {
+    blend.is_some_and(|(a, b, c, d)| {
+        a != b && c != 3
+            && !matches!((a, b, d), (0, 1, 1) | (0, 2, 1) | (0, 2, 2) | (2, 0, 1) | (1, 0, 0) | (1, 2, 0) | (1, 2, 2) | (0, 1, 2) | (2, 1, 0) | (2, 1, 1))
+    })
 }
 
 #[derive(Clone)]
@@ -409,12 +419,20 @@ pub struct PreparedFrame {
 
 /// Hero skin swap pass (path B, Doc): hero_pass.rs.
 pub mod hero_pass;
+/// On-screen FPS and game speed counters (DL_OSD=0 off, F10 toggles).
+pub mod osd;
 
 pub struct Hw {
     /// The replacement hero for the next render (hero_pass.rs); taken by render_prepared.
     /// a movie picture shown instead of the game's target (`present_movie`): texture, its bind group, size
     pub movie: Option<(wgpu::Texture, wgpu::BindGroup, u32, u32)>,
     pub movie_active: bool,
+    /// On-screen counters (osd.rs): the picture to draw in the window's top-right corner on the next present
+    /// (width, height, 0..255 half floats as the blit shader reads them), and its texture.
+    pub osd: Option<(u32, u32, Vec<u16>)>,
+    osd_tex: Option<(wgpu::Texture, wgpu::BindGroup, u32, u32)>,
+    /// Draw the counters (the last picture given in `osd`).
+    pub osd_show: bool,
     pub hero: Option<hero_pass::HeroFrame>,
     hero_pass: Option<hero_pass::HeroPass>,
     anisotropy: f64,
@@ -736,7 +754,7 @@ impl Hw {
             }],
         });
         let anisotropy = std::env::var("DL_ANISO").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if windowed && !adapter_is_integrated() { 4 } else { 1 }).clamp(1, 16) as f64;
-        Some(Hw { movie: None, movie_active: false, hero: None, hero_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, ms_date_layout, surface: surface.map(|s| (s, None)), adapter: ad, pipes: HashMap::new(), texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() })
+        Some(Hw { movie: None, movie_active: false, osd: None, osd_tex: None, osd_show: false, hero: None, hero_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, ms_date_layout, surface: surface.map(|s| (s, None)), adapter: ad, pipes: HashMap::new(), texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() })
     }
 
     fn ensure_pipeline(&mut self, k: Key) {
@@ -889,9 +907,16 @@ impl Hw {
                 | (((tex1 >> 6) & 7) as u32) << 25
                 | (((tex1 >> 5) & 1) as u32) << 28
                 | ((reg(st, 0x4a + c) & 1) as u32) << 29;
-            let k = ((((tex1 >> 32) & 0xfff) as i32) << 20 >> 20) as u32;
+            // a.y: LOD K (12-bit signed, low 16 bits) and the blend's FIX (bits 16-23, for the shader blend)
+            let k = (((((tex1 >> 32) & 0xfff) as i32) << 20 >> 20) as u32 & 0xffff) | (((reg(st, 0x42 + c) >> 32) & 0xff) as u32) << 16;
             let (tw, th) = (1u32 << ((tex0 >> 26) & 15).min(10), 1u32 << ((tex0 >> 30) & 15).min(10));
-            let fog = reg(st, 0x3d) as u32 & 0xff_ffff;
+            let mut fog = reg(st, 0x3d) as u32 & 0xff_ffff;
+            // c.z bits 24-31: the blend's A, B, C, D codes for the shader blend (nonzero: A != B)
+            let alpha = reg(st, 0x42 + c);
+            let blend = (at & 0x40 != 0).then_some(((alpha & 3) as u8, ((alpha >> 2) & 3) as u8, ((alpha >> 4) & 3) as u8, ((alpha >> 6) & 3) as u8));
+            if shader_blend(blend) {
+                fog |= ((alpha & 0xff) as u32) << 24;
+            }
             let mut s = St([fl, k, tw, th, (clamp & 3) as u32, ((clamp >> 2) & 3) as u32, ((clamp >> 4) & 0x3ff) as u32, ((clamp >> 14) & 0x3ff) as u32, ((clamp >> 24) & 0x3ff) as u32, ((clamp >> 34) & 0x3ff) as u32, fog, 0]);
             sts.push(s);
             s.0[0] |= 1 << 18;
@@ -1188,7 +1213,7 @@ impl Hw {
             }
             let state = &draw_state.as_ref().unwrap().1;
             let blend = state.blend;
-            let reads_blend_dst = blend == Some((1, 0, 0, 1));
+            let reads_blend_dst = shader_blend(blend);
             let date = state.date;
             let mut bb = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
             let mut under = tex == -(1000 + fbp as i32) && ty != 6;
@@ -1246,6 +1271,18 @@ impl Hw {
             if let Some((a, b, _, d)) = blend {
                 if !reads_blend_dst && !matches!((a, b, d), (0, 1, 1) | (0, 2, 1) | (0, 2, 2) | (2, 0, 1) | (1, 0, 0) | (1, 2, 0) | (1, 2, 2) | (0, 1, 2) | (2, 1, 0) | (2, 1, 1)) && a != b {
                     stats.odd_blend += 1;
+                }
+            }
+            // Each blend outside the fixed-function table, once per process (the shader blend, or C = FIX drawn as Cs).
+            if let Some(bl @ (a, b, c, d)) = blend {
+                if reads_blend_dst || (a != b && !matches!((a, b, d), (0, 1, 1) | (0, 2, 1) | (0, 2, 2) | (2, 0, 1) | (1, 0, 0) | (1, 2, 0) | (1, 2, 2) | (0, 1, 2) | (2, 1, 0) | (2, 1, 1))) {
+                    static SEEN: std::sync::Mutex<Vec<(u8, u8, u8, u8)>> = std::sync::Mutex::new(Vec::new());
+                    let mut seen = SEEN.lock().unwrap();
+                    if !seen.contains(&bl) {
+                        seen.push(bl);
+                        let how = if reads_blend_dst { "shader blend" } else { "NOT SUPPORTED, drawn as Cs" };
+                        eprintln!("hw: blend A{a} B{b} C{c} D{d} (fix {}): {how}", state.fix * 128.0);
+                    }
                 }
             }
             let (fix, sc, ztst) = (state.fix, state.sc, state.ztst);
@@ -2221,6 +2258,42 @@ impl Hw {
                 pass.set_viewport((fw - vw) * 0.5, (fh - vh) * 0.5, vw, vh, 0.0, 1.0);
             }
             pass.draw(0..3, 0..1);
+            if !movie_on && self.osd_show {
+                if let Some((ow, oh, px)) = self.osd.take() {
+                    if self.osd_tex.as_ref().is_none_or(|t| t.2 != ow || t.3 != oh) {
+                        let tex = self.dev.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("osd"),
+                            size: wgpu::Extent3d { width: ow, height: oh, depth_or_array_layers: 1 },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        });
+                        let view = tex.create_view(&Default::default());
+                        let obg = self.dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: None,
+                            layout: bgl,
+                            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) }],
+                        });
+                        self.osd_tex = Some((tex, obg, ow, oh));
+                    }
+                    let t = self.osd_tex.as_ref().unwrap();
+                    self.q.write_texture(
+                        wgpu::TexelCopyTextureInfo { texture: &t.0, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                        bytemuck::cast_slice(&px),
+                        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ow * 8), rows_per_image: Some(oh) },
+                        wgpu::Extent3d { width: ow, height: oh, depth_or_array_layers: 1 },
+                    );
+                }
+                if let Some(t) = self.osd_tex.as_ref().filter(|t| t.2 + 8 <= w && t.3 + 8 <= h) {
+                    // 1:1 pixels in the corner (whole-pixel viewport: the linear sampler hits texel centres, sharp text)
+                    pass.set_bind_group(0, &t.1, &[]);
+                    pass.set_viewport((w - t.2 - 8) as f32, 8.0, t.2 as f32, t.3 as f32, 0.0, 1.0);
+                    pass.draw(0..3, 0..1);
+                }
+            }
         }
         self.q.submit([enc.finish()]);
         self.q.present(frame);
