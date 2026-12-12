@@ -29,6 +29,8 @@ pub const QUEUE: usize = 1;
 
 /// One EE field as the oracle hands it over: the graphics jobs and the CRTC registers at the end of the field.
 pub struct FieldIn {
+    /// Render this field normally but retain the last presented picture during the PAL Vox loader wait.
+    pub suppress_present: bool,
     pub jobs: Vec<Job>,
     pub crtc: Crtc,
     pub main_fbp: u32,
@@ -38,6 +40,8 @@ pub struct FieldIn {
 /// The GS-bound qwords of one field and where each run came from (see `Out::segs`).
 #[derive(Default)]
 pub struct Field {
+    pub suppress_present: bool,
+    packets: Option<PacketData>,
     pub qs: Vec<u128>,
     pub segs: Vec<(u32, u8, u8)>,
     /// GS -> memory downloads (madr, qwc), one per segment of path `PATH_DOWNLOAD`, in order.
@@ -102,6 +106,146 @@ pub struct Pipe {
     vif: Vif1,
     pub vu: Vu1,
     pub out: Out,
+    packet_capture: bool,
+    packet_job: usize,
+    packet_words: usize,
+}
+
+#[derive(Default)]
+struct PacketData {
+    vif: Vec<u8>,
+    jobs: Vec<u8>,
+    gif: Vec<u128>,
+    segs: Vec<(usize, u8, u8)>,
+    failed: bool,
+}
+
+// Counts all diagnostic buffers, including in-flight chunks and writer backlog.
+const PACKET_MEMORY_LIMIT: usize = 32 << 20;
+static PACKET_MEMORY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn packet_reserve<T>(v: &mut Vec<T>, additional: usize) -> Result<(), &'static str> {
+    let needed = v.len().checked_add(additional).ok_or("size overflow")?;
+    if needed <= v.capacity() { return Ok(()); }
+    let capacity = needed.checked_next_power_of_two().ok_or("size overflow")?;
+    let bytes = (capacity - v.capacity()).checked_mul(std::mem::size_of::<T>()).ok_or("size overflow")?;
+    PACKET_MEMORY.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+        used.checked_add(bytes).filter(|&n| n <= PACKET_MEMORY_LIMIT)
+    }).map_err(|_| "32 MiB capture memory limit")?;
+    if v.try_reserve_exact(capacity - v.len()).is_err() {
+        PACKET_MEMORY.fetch_sub(bytes, Ordering::Relaxed);
+        return Err("allocation refused");
+    }
+    Ok(())
+}
+
+impl Drop for PacketData {
+    fn drop(&mut self) {
+        PACKET_MEMORY.fetch_sub(self.vif.capacity() + self.jobs.capacity()
+            + self.gif.capacity() * std::mem::size_of::<u128>()
+            + self.segs.capacity() * std::mem::size_of::<(usize, u8, u8)>(), Ordering::Relaxed);
+    }
+}
+
+impl PacketData {
+    fn fail(&mut self) {
+        *self = Self::default();
+        self.failed = true;
+    }
+}
+
+struct PacketText<'a>(&'a mut Vec<u8>);
+impl std::fmt::Write for PacketText<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        packet_reserve(self.0, s.len()).map_err(|_| std::fmt::Error)?;
+        self.0.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+}
+
+struct PacketWriter {
+    ranges: Vec<(u64, u64)>,
+    tx: SyncSender<(u64, PacketData, String)>,
+}
+
+impl PacketWriter {
+    fn new() -> Option<Self> {
+        let dir = std::path::PathBuf::from(std::env::var_os("DL_PACKET_CAPTURE_DIR")?);
+        let spec = std::env::var("DL_PACKET_CAPTURE_FIELDS").unwrap_or_default();
+        let mut ranges = Vec::new();
+        for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed = (|| {
+                let (a, b) = item.split_once('-').unwrap_or((item, item));
+                let a = a.trim().parse::<u64>().ok()?;
+                let b = b.trim().parse::<u64>().ok()?;
+                (a > 0 && b >= a).then_some((a, b))
+            })();
+            match parsed {
+                Some(range) => ranges.push(range),
+                None => {
+                    eprintln!("packet capture disabled: invalid field range {item:?}");
+                    return None;
+                }
+            }
+        }
+        if ranges.is_empty() {
+            eprintln!("packet capture disabled: DL_PACKET_CAPTURE_FIELDS is empty");
+            return None;
+        }
+        let (tx, rx) = sync_channel::<(u64, PacketData, String)>(1);
+        match std::thread::Builder::new().name("gsfull-packets".into()).spawn(move || {
+            use std::io::Write;
+            while let Ok((field, data, meta)) = rx.recv() {
+                let path = dir.join(format!("f{field:06}"));
+                let result = (|| -> std::io::Result<()> {
+                    // A directory is complete only after metadata.txt has been written.
+                    std::fs::create_dir_all(&dir)?;
+                    std::fs::create_dir(&path)?;
+                    let mut vif = std::io::BufWriter::new(std::fs::File::create(path.join("vif1.bin"))?);
+                    vif.write_all(&data.vif)?;
+                    vif.flush()?;
+                    let mut gif = std::io::BufWriter::new(std::fs::File::create(path.join("gs_field.bin"))?);
+                    for q in &data.gif {
+                        gif.write_all(&q.to_le_bytes())?;
+                    }
+                    gif.flush()?;
+                    let mut segs = std::io::BufWriter::new(std::fs::File::create(path.join("gs_field_segs.txt"))?);
+                    for (offset, path, prog) in &data.segs {
+                        writeln!(segs, "{offset} {path} {prog}")?;
+                    }
+                    segs.flush()?;
+                    std::fs::write(path.join("vif1_jobs.txt"), &data.jobs)?;
+                    std::fs::write(path.join("metadata.txt"), meta)?;
+                    Ok(())
+                })();
+                match result {
+                    Ok(()) => eprintln!("packet capture: field {field} written to {}", path.display()),
+                    Err(e) => eprintln!("packet capture: field {field} FAILED at {}: {e}", path.display()),
+                }
+            }
+        }) {
+            Ok(_) => Some(Self { ranges, tx }),
+            Err(e) => {
+                eprintln!("packet capture disabled: writer thread: {e}");
+                None
+            }
+        }
+    }
+
+    fn selected(&self, field: u64) -> bool {
+        self.ranges.iter().any(|&(a, b)| a <= field && field <= b)
+    }
+
+    fn submit(&self, field: u64, data: PacketData, meta: String) {
+        if data.failed { return; }
+        if let Err(e) = self.tx.try_send((field, data, meta)) {
+            let reason = match e {
+                std::sync::mpsc::TrySendError::Full(_) => "writer queue full",
+                std::sync::mpsc::TrySendError::Disconnected(_) => "writer disconnected",
+            };
+            eprintln!("packet capture: field {field} SKIPPED: {reason}");
+        }
+    }
 }
 
 impl Pipe {
@@ -113,7 +257,10 @@ impl Pipe {
         let mi = if state.is_empty() { blank() } else { std::fs::read(format!("{state}/vu1MicroMem.bin")).ok() }?;
         let w: Vec<u32> = mi.get(..64)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         let out = Out { prog: super::vif::identify(&w), ..Default::default() };
-        Some(Pipe { vif: Vif1::new(), vu: Vu1::new(&d, &mi), out })
+        Some(Pipe {
+            vif: Vif1::new(), vu: Vu1::new(&d, &mi), out,
+            packet_capture: false, packet_job: 0, packet_words: 0,
+        })
     }
 
     /// One field's jobs in, its GS qwords out.
@@ -135,7 +282,40 @@ impl Pipe {
     }
 
     fn append_jobs(&mut self, f: &mut Field, jobs: impl IntoIterator<Item = Job>) {
+        if self.packet_capture && f.packets.is_none() {
+            f.packets = Some(PacketData::default());
+        }
         for j in jobs {
+            if let Some(data) = f.packets.as_mut().filter(|d| !d.failed) {
+                use std::fmt::Write;
+                let result = (|| -> Result<(), &'static str> {
+                    match &j {
+                        Job::Vif1(w, marks, disp) => {
+                            writeln!(PacketText(&mut data.jobs),
+                                "job {} VIF1 word_offset {} word_count {} dispfb {:#x} marks {:?}",
+                                self.packet_job, self.packet_words, w.len(), disp, marks
+                            ).map_err(|_| "job metadata allocation/limit")?;
+                            packet_reserve(&mut data.vif, w.len().checked_mul(4).ok_or("size overflow")?)?;
+                            for word in w { data.vif.extend_from_slice(&word.to_le_bytes()); }
+                            self.packet_words += w.len();
+                        }
+                        Job::Gif(qs, disp) => {
+                            writeln!(PacketText(&mut data.jobs), "job {} GIF qwords {} dispfb {:#x}", self.packet_job, qs.len(), disp)
+                                .map_err(|_| "job metadata allocation/limit")?;
+                        }
+                        Job::Download(madr, qwc) => {
+                            writeln!(PacketText(&mut data.jobs), "job {} DOWNLOAD madr {:#x} qwc {}", self.packet_job, madr, qwc)
+                                .map_err(|_| "job metadata allocation/limit")?;
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(reason) = result {
+                    eprintln!("packet capture: VIF input discarded: {reason}");
+                    data.fail();
+                }
+                self.packet_job += 1;
+            }
             match j {
                 Job::Vif1(w, marks, disp) => {
                     f.job_dispfb = disp;
@@ -306,11 +486,26 @@ pub struct GsFull {
 }
 
 impl GsFull {
+    /// Wake consumers before joining the renderer and destroying its Win32 window.
+    pub fn stop_render(&self) {
+        {
+            let mut slot = self.caps.lock().unwrap_or_else(|e| e.into_inner());
+            slot.closed = true;
+            slot.pending = None;
+            slot.movie = None;
+            self.capture_ready.notify_all();
+        }
+        let _downloads = self.downloads.lock().unwrap_or_else(|e| e.into_inner());
+        self.barrier_off.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.dl_ready.notify_all();
+    }
+
     /// The newest finished picture (each is handed out once).
     /// Wait for the newest captured field, or for the GS producer to finish.
     pub fn wait_capture(&self) -> Option<super::gs::Capture> {
         let slot = self.caps.lock().ok()?;
         let mut slot = self.capture_ready.wait_while(slot, |slot| slot.pending.is_none() && !slot.closed).ok()?;
+        if slot.closed { return None; }
         let cap = slot.pending.take();
         if cap.as_ref().is_some_and(|cap| self.no_frame_drop || cap.gif_dump.is_some()) {
             self.capture_ready.notify_one();
@@ -330,6 +525,7 @@ impl GsFull {
     pub fn wait_capture_or_movie(&self) -> Result<Option<super::gs::Capture>, (u32, u32, Vec<u8>)> {
         let Ok(slot) = self.caps.lock() else { return Ok(None) };
         let Ok(mut slot) = self.capture_ready.wait_while(slot, |slot| slot.pending.is_none() && slot.movie.is_none() && !slot.closed) else { return Ok(None) };
+        if slot.closed { return Ok(None); }
         if let Some(m) = slot.movie.take() {
             return Err(m);
         }
@@ -364,7 +560,7 @@ impl GsFull {
         let Ok(d) = self.downloads.lock() else { return };
         // the first frames of a level can keep the GPU thread busy for a second or more (HD textures): the EE waits for it, once; after a timeout the barrier is off
         let ok = if wait_for > 0 && !self.barrier_off.load(std::sync::atomic::Ordering::Relaxed) {
-            self.dl_ready.wait_timeout_while(d, std::time::Duration::from_secs(1), |_| !(self.published.load(std::sync::atomic::Ordering::SeqCst) >= wait_for && self.gpu_done.load(std::sync::atomic::Ordering::SeqCst) >= self.last_cap.load(std::sync::atomic::Ordering::SeqCst)))
+            self.dl_ready.wait_timeout_while(d, std::time::Duration::from_secs(1), |_| !self.barrier_off.load(std::sync::atomic::Ordering::Relaxed) && !(self.published.load(std::sync::atomic::Ordering::SeqCst) >= wait_for && self.gpu_done.load(std::sync::atomic::Ordering::SeqCst) >= self.last_cap.load(std::sync::atomic::Ordering::SeqCst)))
                 .map(|(g, t)| {
                     if t.timed_out() {
                                                 self.barrier_off.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -468,12 +664,11 @@ impl Drop for Flag {
 
 /// Starts the GS-full threads for the savestate `state` (its GS.bin is the starting local memory). The sender takes one
 /// `FieldIn` per EE field; one with no jobs draws nothing and presents nothing.
-pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSender<FieldIn>, Arc<GsFull>)> {
+pub fn start(state: &str, early_jobs: Option<Receiver<Job>>, gpu: bool) -> Option<(SyncSender<FieldIn>, Arc<GsFull>)> {
     // An empty `state` (cold boot): blank local memory, as the console's GS after the BIOS.
     let vram = if state.is_empty() { Some(vec![0u8; super::gs_mem::VRAM_SIZE]) } else { Gs::load_vram(&format!("{state}/GS.bin")) }?;
     let mut pipe = Pipe::new(state)?;
     let wide = super::wide::enabled();
-    let gpu = std::env::var("DL_GPU").map_or(true, |v| v != "0");
     let no_frame_drop = gpu && std::env::var_os("DL_GPU_NO_FRAME_DROP").is_some_and(|v| v == "1");
     let shared = Arc::new(GsFull { wide, gpu, no_frame_drop, ..Default::default() });
     let q = queue_len();
@@ -486,6 +681,8 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
     let log = std::env::var("RAC_GSFULL_LOG").is_ok_and(|v| v != "0");
     let trace_cycles = gpu && std::env::var_os("DL_TRACE_SLOW_PRESENT").is_some_and(|v| v != "0");
     let dump = std::env::var("RAC_GSFULL_DUMP").ok();
+    let packets = PacketWriter::new();
+    let packet_ranges = packets.as_ref().map(|p| p.ranges.clone()).unwrap_or_default();
     // Diagnostics: RAC_GSFULL_DROP=1 discards every field in the first stage (the EE thread then runs alone).
     let drop_fields = std::env::var("RAC_GSFULL_DROP").is_ok_and(|v| v != "0");
     // Stage 1: VIF1 + VU1.
@@ -514,6 +711,9 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
             let prof_win: Option<(u64, u64)> = std::env::var("DL_VU1PROF_WIN").ok()
                 .and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))));
             loop {
+                pipe.packet_capture = packet_ranges.iter().any(|&(a, b)| a <= n + 1 && n + 1 <= b);
+                pipe.packet_job = 0;
+                pipe.packet_words = 0;
                 if let Some((a, b)) = prof_win {
                     if n == a {
                         pipe.vu.aot.bail_at.clear();
@@ -585,6 +785,7 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
                     let (Some(vif_start), Some(vif_done)) = (started, done) else { continue };
                     f.crtc = inp.crtc;
                     f.main_fbp = inp.main_fbp;
+                    f.suppress_present = inp.suppress_present;
                     f.vu_ns = work;
                     f.vu_cycles = cycles;
                     f.timing = inp.ee_timing.map(|(ee_start, ee_ready)| super::gs::FieldTiming {
@@ -619,6 +820,7 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
                         let start = Instant::now();
                         let mut part = pipe.process_jobs(jobs.next(), inp.crtc, inp.main_fbp);
                         part.field = field;
+                        part.suppress_present = inp.suppress_present;
                         let ready = Instant::now();
                         work += (ready - start).as_nanos() as u64;
                         if ftx.send(FieldChunk { field: part, last: false }).is_err() {
@@ -634,6 +836,7 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
                     pipe.process(jobs.collect(), inp.crtc, inp.main_fbp)
                 };
                 f.field = field;
+                f.suppress_present = inp.suppress_present;
                 let done = Instant::now();
                 f.vu_ns = work + (done - start).as_nanos() as u64;
                 f.vu_cycles = if measure_cycles { thread_cycles().saturating_sub(before) } else { 0 };
@@ -676,11 +879,47 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
                 .collect();
             // DL_DUMP_LOWDRAW=1: keep every field's GIF stream; dl-play writes the ones that turn out to be nearly empty
             let dump_low = std::env::var_os("DL_DUMP_LOWDRAW").is_some_and(|v| v == "1");
+            let mut packet_data = None::<PacketData>;
             loop {
                 let t = Instant::now();
-                let Ok(FieldChunk { field: f, last }) = frx.recv() else { break };
+                let Ok(FieldChunk { field: mut f, last }) = frx.recv() else {
+                    if packet_data.is_some() {
+                        eprintln!("packet capture: incomplete field discarded: GS input closed");
+                    }
+                    break;
+                };
                 sh.ras.wait(t.elapsed().as_nanos() as u64);
                 let t = Instant::now();
+                if packets.as_ref().is_some_and(|p| p.selected(f.field + 1)) {
+                    let data = packet_data.get_or_insert_with(PacketData::default);
+                    let result = (|| -> Result<(), &'static str> {
+                        if data.failed { return Ok(()); }
+                        if let Some(mut input) = f.packets.take() {
+                            if input.failed { return Err("VIF input allocation/limit"); }
+                            // Transfer the first chunk without another multi-megabyte copy.
+                            if data.vif.is_empty() && data.jobs.is_empty() {
+                                std::mem::swap(&mut data.vif, &mut input.vif);
+                                std::mem::swap(&mut data.jobs, &mut input.jobs);
+                            } else {
+                                packet_reserve(&mut data.vif, input.vif.len())?;
+                                packet_reserve(&mut data.jobs, input.jobs.len())?;
+                                data.vif.extend_from_slice(&input.vif);
+                                data.jobs.extend_from_slice(&input.jobs);
+                            }
+                        }
+                        let offset = data.gif.len();
+                        packet_reserve(&mut data.segs, f.segs.len())?;
+                        packet_reserve(&mut data.gif, f.qs.len())?;
+                        data.segs.extend(f.segs.iter().map(|&(start, path, prog)| (offset + start as usize, path, prog)));
+                        data.gif.extend_from_slice(&f.qs);
+                        Ok(())
+                    })();
+                    if let Err(reason) = result {
+                        eprintln!("packet capture: field {} SKIPPED: {reason}", f.field + 1);
+                        data.fail();
+                    }
+                }
+
                 if sh.gpu {
                     let measure_cycles = log || trace_cycles;
                     let before = if measure_cycles { thread_cycles() } else { 0 };
@@ -722,11 +961,22 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
                     let capture_started = capture_start.take().unwrap_or(t);
                     sh.ras.work(capture_ns);
                     let capture_prims = cap.prims.len();
+                    if let Some(data) = packet_data.take().filter(|d| !d.failed) {
+                        let meta = format!(
+                            "format DL_PACKET_CAPTURE_V1\nfield {}\nvif1.bin: concatenated little-endian u32 words\nvif1_jobs.txt: zero-based job index; absolute VIF word offsets; marks in Rust Debug notation, relative to their job\nGS segments: absolute zero-based qword offset, decimal PATH, decimal program; final end is EOF; PATH 13 is a download with no qwords\ngs_field.bin: little-endian u128 qwords\nvif_words {}\ngif_qwords {}\nprimitives {}\nvu1_errors_total {}\njob_dispfb {:#x}\ncrtc {:x?}\nsnapshot unavailable: no GPU readback requested\n",
+                            f.field + 1, data.vif.len() / 4, data.gif.len(),
+                            capture_prims, f.vu_errors, f.job_dispfb, f.crtc
+                        );
+                        if let Some(writer) = &packets {
+                            writer.submit(f.field + 1, data, meta);
+                        }
+                    }
                     let publishing = f.timing.map(|_| Instant::now());
                     let write_slot = sh.caps.lock().and_then(|slot| sh.capture_ready.wait_while(slot, |slot| {
-                        slot.pending.as_ref().is_some_and(|cap| sh.no_frame_drop || cap.gif_dump.is_some())
+                        !slot.closed && slot.pending.as_ref().is_some_and(|cap| sh.no_frame_drop || cap.gif_dump.is_some())
                     }));
                     if let Ok(mut s) = write_slot {
+                        if s.closed { break; }
                         let publish_wait = publishing.map_or(0, |started| started.elapsed().as_nanos() as u64);
                         // a capture the GPU thread has not taken is dropped, but not its downloads
                         if let Some(mut old) = s.pending.take() {
@@ -743,6 +993,7 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
                             timing
                         });
                         cap.seq = f.field + 1;
+                        cap.suppress_present = f.suppress_present;
                         sh.last_cap.store(cap.seq, std::sync::atomic::Ordering::SeqCst);
                         s.pending = Some(cap);
                         drop(s);
@@ -771,6 +1022,17 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>) -> Option<(SyncSend
                 raster(&mut g, &f);
                 sh.push_downloads(&mut g.downloads, f.field + 1);
                 let pic = present(&mut g, &f.crtc);
+                if let Some(data) = packet_data.take().filter(|d| !d.failed) {
+                    let meta = format!(
+                        "format DL_PACKET_CAPTURE_V1\nfield {}\nvif1.bin: concatenated little-endian u32 words\nvif1_jobs.txt: zero-based job index; absolute VIF word offsets; marks in Rust Debug notation, relative to their job\nGS segments: absolute zero-based qword offset, decimal PATH, decimal program; final end is EOF; PATH 13 is a download with no qwords\ngs_field.bin: little-endian u128 qwords\nvif_words {}\ngif_qwords {}\nprimitives unavailable: software renderer has no Capture primitive list\nvu1_errors_total {}\njob_dispfb {:#x}\ncrtc {:x?}\nsnapshot {}x{} hash {:016x}; pixels not retained\n",
+                        f.field + 1, data.vif.len() / 4, data.gif.len(),
+                        f.vu_errors, f.job_dispfb, f.crtc,
+                        pic.w, pic.h, hash(&pic.rgba)
+                    );
+                    if let Some(writer) = &packets {
+                        writer.submit(f.field + 1, data, meta);
+                    }
+                }
                 let ns = t.elapsed().as_nanos() as u64;
                 sh.ras.work(ns);
                 super::gs_raster::PROBE_FIELD.fetch_add(1, Ordering::Relaxed);

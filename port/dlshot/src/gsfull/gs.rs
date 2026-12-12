@@ -87,6 +87,7 @@ pub struct FieldTiming {
 
 #[derive(Default)]
 pub struct Capture {
+    pub suppress_present: bool,
     /// 1-based number of the EE field this capture ends (downloads of the fields <= seq are in it)
     pub seq: u64,
     pub field_timing: Option<FieldTiming>,
@@ -111,6 +112,7 @@ pub struct Capture {
 
 impl Capture {
     pub fn clear(&mut self) {
+        self.suppress_present = false;
         self.field_timing = None;
         self.gif_dump = None;
         self.main_fbp = None;
@@ -968,9 +970,12 @@ impl Gs {
         }).map(|_| lv.iter().enumerate().map(|(l, &(bp, bw))| {
             self.decode_level_ready(tex0, texa, bp, bw, (storage_w >> l).max(1), (storage_h >> l).max(1))
         }).collect());
-        let levels = lv.iter().enumerate().map(|(l, &(bp, bw))| {
+        let levels: TextureLevels = lv.iter().enumerate().map(|(l, &(bp, bw))| {
             self.decode_level_ready(tex0, texa, bp, bw, (tw >> l).max(1), (th >> l).max(1))
         }).collect();
+        if let Some(level0) = levels.first() {
+            super::pcsx2_textures::dump(&self.vram, &self.clut_mirror, tex0, level0);
+        }
         if let Some(start) = start {
             TEX_DECODE_NS.fetch_add(start.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
@@ -994,6 +999,28 @@ impl Gs {
         self.tex_cache.insert(key, CachedTexture { texture: t.clone(), referenced: false });
         self.tex_cache_order.push_back(key);
         t
+    }
+
+    /// DL_TEX_DUMP in the software renderer: decodes the texture the next draw samples, once per distinct content.
+    fn dump_current_texture(&mut self, ctx: usize) {
+        use std::sync::{Mutex, OnceLock};
+        static SEEN: OnceLock<Mutex<std::collections::HashSet<(u64, u64, u64)>>> = OnceLock::new();
+        let (tex0, texa) = (self.r[0x06 + ctx] & !(7u64 << 61), self.r[0x3b]);
+        let psm = ((tex0 >> 20) & 0x3f) as u32;
+        let (tbp, tbw) = ((tex0 & 0x3fff) as u32, ((tex0 >> 14) & 0x3f) as u32);
+        let (tw, th) = (1u32 << ((tex0 >> 26) & 0xf).min(10), 1u32 << ((tex0 >> 30) & 0xf).min(10));
+        let (lo, hi) = Self::level_span(psm, tbp, tbw, tw, th);
+        if self.any_pending(lo, hi) {
+            self.flush(lo, hi);
+        }
+        self.finish();
+        let g: u64 = self.blk_gen[lo as usize..hi as usize].iter().map(|&x| x as u64).sum();
+        let clut = if matches!(psm, 0x13 | 0x14 | 0x1b | 0x24 | 0x2c) { self.clut_hash } else { 0 };
+        if !SEEN.get_or_init(Default::default).lock().unwrap().insert((tex0 ^ texa.rotate_left(17), g, clut)) {
+            return;
+        }
+        let level = self.decode_level(tex0, texa, tbp, tbw, tw, th);
+        super::pcsx2_textures::dump_content(&level);
     }
 
     pub fn tex_cache_len(&self) -> usize {
@@ -1338,6 +1365,9 @@ impl Gs {
             self.note_texture(ty, vs); // [PC] DEV RAC_TEXNAMES (gs/texname.rs)
         }
         let at = self.attrs();
+        if at & 0x10 != 0 && super::pcsx2_textures::dump_enabled() {
+            self.dump_current_texture(((at >> 9) & 1) as usize);
+        }
         if let Some((wlo, whi)) = watch() {
             let c = ((at >> 9) & 1) as usize;
             let fr = self.r[0x4c + c];

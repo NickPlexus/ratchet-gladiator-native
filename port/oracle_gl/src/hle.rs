@@ -359,24 +359,15 @@ impl Cpu {
         crate::snd_lle::record_rpc(&self.mem.ram, client, fno, send, ssize, rsize);
         // DL_SND_LLE=1: the game's own 989snd.irx answers (iop989); the HLE driver below is not used
         if crate::snd_lle::enabled() && (client == 0x1bd500 || client == 0x1bd528 || client == 0x1c2040)
-            && crate::snd_lle::rpc(&mut self.mem.ram, self.iso.as_ref(), client, fno, send, ssize, recv, rsize)
         {
-            // stream-channel read (cmd 56): the real driver has read the disc and DMAed the data; the EE-side busy words
-            // are cleared the way the HLE path does it (a little later, see cid 56 below)
-            if fno == 77 && send != 0 {
-                let count = self.mem.rd32(send).min(16);
-                let mut p = send + 4;
-                for _ in 0..count {
-                    let (cid, len) = (self.mem.rd16(p) as i16, self.mem.rd16(p + 2) as i16 as i32);
-                    if cid == 56 {
-                        crate::snd_lle::stream_begin(self.mem.rd32(p + 12), self.mem.rd32(p + 8) * 2048);
-                        self.mem.wr32(0x1c2010, 0);
-                        self.stream_busy = 3;
-                    }
-                    p += 4 + ((len.max(0) as u32 + 3) & !3);
+            if let Some(stream_read) = crate::snd_lle::rpc(&mut self.mem.ram, self.iso.as_ref(), client, fno, send, ssize, recv, rsize) {
+                // Keep busy publication delayed even if all data arrived inside the RPC.
+                if stream_read {
+                    self.mem.wr32(0x1c2010, 0);
+                    self.stream_busy = 3;
                 }
+                return;
             }
-            return;
         }
         // 989snd snd_BankLoadByLoc (boot 0x12df20 fno 3, async 0x12e088 fno 0x57): the reply is the bank's IOP
         // address, which the game only passes back in play commands (rac-rs plays from the level's own bank).

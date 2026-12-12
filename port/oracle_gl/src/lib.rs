@@ -9,6 +9,7 @@ pub mod clock;
 pub mod ru_font;
 pub mod cold;
 pub mod ver;
+pub mod presentation;
 pub mod cpu;
 pub use ee_core::fpu;
 pub mod gate;

@@ -279,3 +279,55 @@ fn tex_hash(vram: &[u8], tex0: u64, [x, y, w, h]: [u32; 4], region_x: bool) -> u
     }
     hash.digest()
 }
+
+/// DL_TEX_DUMP=dir: writes every texture the game samples (first level, RGBA) to `dir` as `<name>_<w>x<h>.rgba`.
+/// Indexed textures get the PCSX2 replacement name (texture hash, palette hash, format bits), others a hash of the pixels.
+pub(super) fn dump(vram: &[u8], clut: &[[u8; 4]], tex0: u64, level: &(u32, u32, Vec<u8>)) {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static SEEN: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| {
+        let dir = PathBuf::from(std::env::var_os("DL_TEX_DUMP").filter(|v| v != "0")?);
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    }) else {
+        return;
+    };
+    let bits = ((tex0 >> 20) & 0x3fff) as u32;
+    let psm = bits & 63;
+    let (tw, th) = (1 << ((bits >> 6) & 15).min(10), 1 << ((bits >> 10) & 15).min(10));
+    let name = if matches!(psm, 0x13 | 0x14 | 0x1b) {
+        let (start, count) = if psm == 0x14 {
+            let csa = ((tex0 >> 56) & 31) as usize;
+            let csa = if tex0 & (2 << 51) == 0 { csa & 15 } else { csa };
+            (csa * 16, 16)
+        } else {
+            (0, 256)
+        };
+        let palette = xxh3_64(clut[start..start + count].as_flattened());
+        format!("{:016x}-{:016x}-{:08x}", tex_hash(vram, tex0, [0, 0, tw, th], false), palette, bits & !(1 << 14))
+    } else {
+        format!("raw-{:016x}-{:02x}", xxh3_64(&level.2), psm)
+    };
+    let name = format!("{name}_{}x{}", level.0, level.1);
+    if !SEEN.get_or_init(Default::default).lock().unwrap().insert(name.clone()) {
+        return;
+    }
+    let _ = std::fs::write(dir.join(format!("{name}.rgba")), &level.2);
+}
+
+pub(super) fn dump_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DL_TEX_DUMP_SW").is_some_and(|v| v != "0") && std::env::var_os("DL_TEX_DUMP").is_some())
+}
+
+/// Software-renderer variant: named by the pixel content.
+pub(super) fn dump_content(level: &(u32, u32, Vec<u8>)) {
+    static SEEN: OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> = OnceLock::new();
+    let Some(dir) = std::env::var_os("DL_TEX_DUMP").map(PathBuf::from) else { return };
+    let hash = xxh3_64(&level.2);
+    if !SEEN.get_or_init(Default::default).lock().unwrap().insert(hash) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join(format!("tex-{hash:016x}_{}x{}.rgba", level.0, level.1)), &level.2);
+}

@@ -85,6 +85,8 @@ impl ShadowRov {
             .replace("const SAMPLES: u32 = 4u;", &format!("const SAMPLES: u32 = {samples}u;")));
         let volume_source: Cow<str> = Cow::Owned(format!(
             "#define SAMPLES {samples}\n#define ALPHA_WORDS {words}\n{}", include_str!("shadow_rov.hlsl")));
+        let oom_scope = dev.push_error_scope(ErrorFilter::OutOfMemory);
+        let internal_scope = dev.push_error_scope(ErrorFilter::Internal);
         let scope = dev.push_error_scope(ErrorFilter::Validation);
         let transfer = dev.create_shader_module(ShaderModuleDescriptor {
             label: Some("GS shadow alpha transfer"),
@@ -247,7 +249,10 @@ impl ShadowRov {
                 writeback: pipeline("GS soft shadow writeback", None, module, "fullscreen", "write_alpha", &[], ColorWrites::ALPHA),
             }
         });
-        if let Some(error) = pollster::block_on(scope.pop()) {
+        let validation_error = pollster::block_on(scope.pop());
+        let internal_error = pollster::block_on(internal_scope.pop());
+        let oom_error = pollster::block_on(oom_scope.pop());
+        if let Some(error) = internal_error.or(oom_error).or(validation_error) {
             eprintln!("hw: ROV shadow {packed_format:?} unavailable: {error}");
             return None;
         }

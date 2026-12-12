@@ -65,13 +65,58 @@ pub fn iop_write(dst: u32, bytes: &[u8]) {
     }
 }
 
-pub fn stream_begin(dest: u32, bytes: u32) {
-    *STREAM.lock().unwrap() = Some((dest & 0x01ff_ffff, (dest & 0x01ff_ffff) + bytes, bytes as i64));
+fn stream_request(client: u32, fno: u32, data: &[u8]) -> Option<(u32, u32, i64)> {
+    if client != 0x1bd500 || fno != 77 {
+        return None;
+    }
+    let word = |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?));
+    let count = word(0)? as usize;
+    if count > data.len().saturating_sub(4) / 4 {
+        return None;
+    }
+    let mut at = 4;
+    let mut request = None;
+    for _ in 0..count {
+        let header = word(at)?;
+        let len = (header >> 16) as i16;
+        if len < 0 {
+            return None;
+        }
+        let args = at + 4;
+        let end = args.checked_add((len as usize + 3) & !3)?;
+        data.get(args..end)?;
+        if header as u16 == 56 {
+            if len < 12 {
+                return None;
+            }
+            let bytes = word(args + 4)?.checked_mul(2048)?;
+            let dest = word(args + 8)? & 0x01ff_ffff;
+            let end = dest.checked_add(bytes)?;
+            if end > 0x0200_0000 {
+                return None;
+            }
+            // The stream channel has one current request; later commands replace it.
+            request = Some((dest, end, bytes as i64));
+        }
+        at = end;
+    }
+    request
+}
+
+fn register_rpc_stream(client: u32, fno: u32, data: &[u8], r: &RpcOut) -> bool {
+    if r.out.is_none() {
+        return false;
+    }
+    let request = stream_request(client, fno, data);
+    if let Some(request) = request {
+        *STREAM.lock().unwrap() = Some(request);
+    }
+    request.is_some()
 }
 
 /// True while the driver is still delivering the data of a stream read.
 pub fn stream_pending() -> bool {
-    STREAM.lock().unwrap().as_ref().is_some_and(|s| s.2 > 0)
+    !FAILED.load(std::sync::atomic::Ordering::Relaxed) && STREAM.lock().unwrap().as_ref().is_some_and(|s| s.2 > 0)
 }
 
 pub fn enabled() -> bool {
@@ -239,9 +284,9 @@ fn worker_main(mut l: Lle, rx: std::sync::mpsc::Receiver<Msg>, field_tx: std::sy
 }
 
 /// An EE RPC call to a 989snd client. `client` 0x1bd500 = the command client (sid 0x123456), the bank clients
-/// 0x1bd528 / 0x1c2040 = the loading server (sid 0x123457). True when it was answered here.
+/// 0x1bd528 / 0x1c2040 = the loading server (sid 0x123457). Some(new stream read) when answered here.
 #[allow(clippy::too_many_arguments)]
-pub fn rpc(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, send: u32, ssize: u32, recv: u32, rsize: u32) -> bool {
+pub fn rpc(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, send: u32, ssize: u32, recv: u32, rsize: u32) -> Option<bool> {
     let t = std::time::Instant::now();
     let r = rpc_inner(ee, iso, client, fno, send, ssize, recv, rsize);
     EE_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -249,10 +294,10 @@ pub fn rpc(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, se
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rpc_inner(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, send: u32, ssize: u32, recv: u32, rsize: u32) -> bool {
+fn rpc_inner(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, send: u32, ssize: u32, recv: u32, rsize: u32) -> Option<bool> {
     static BOOT_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if BOOT_FAILED.load(std::sync::atomic::Ordering::Relaxed) || FAILED.load(std::sync::atomic::Ordering::Relaxed) {
-        return false;
+        return None;
     }
     let mut g = WORKER.lock().unwrap();
     if g.is_none() {
@@ -268,11 +313,11 @@ fn rpc_inner(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, 
                 // once: the HLE driver answers from here on
                 BOOT_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
                 eprintln!("snd_lle: 989snd module not found: sound stays off");
-                return false;
+                return None;
             }
         }
     }
-    let Some(w) = g.as_mut() else { return false };
+    let Some(w) = g.as_mut() else { return None };
     let sid = if client == 0x1bd500 { 0x123456 } else { 0x123457 };
     let data: Vec<u8> = if send != 0 && ssize > 0 {
         let a = (send & 0x01ff_ffff) as usize;
@@ -282,11 +327,11 @@ fn rpc_inner(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, 
     };
     if w.tx.send(Msg::Rpc { sid, fno, data: data.clone(), rsize: rsize as usize, ee_base: ee.as_ptr() as usize, ee_len: ee.len() }).is_err() {
         FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
-        return false;
+        return None;
     }
     let Ok(r) = w.rpc_rx.recv() else {
         FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
-        return false;
+        return None;
     };
     // the field job posted at the last vblank ran before this RPC (same queue): its SIF DMA writes reach the EE now
     if w.inflight {
@@ -295,6 +340,9 @@ fn rpc_inner(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, 
             apply_writes(writes, ee);
         }
     }
+    // Previous field writes belong to the old request. Register the copied RPC payload
+    // only on success, before this RPC's DMA and the new (possibly synchronous) field.
+    let stream_read = register_rpc_stream(client, fno, &data, &r);
     match r.out {
         Some(b) => {
             if recv != 0 && rsize > 0 {
@@ -313,9 +361,8 @@ fn rpc_inner(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, 
             // the server did not finish: give the game the neutral reply (-1 framing) and stop forwarding
             let command = (fno == 77).then(|| data.get(4..8)).flatten();
             eprintln!("snd_lle: RPC {fno} failed (batch command {command:02x?}); falling back to HLE");
-            *STREAM.lock().unwrap() = None;
             FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
-            return false;
+            return None;
         }
     }
     apply_writes(r.writes, ee);
@@ -330,7 +377,7 @@ fn rpc_inner(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, 
             }
         }
     }
-    true
+    Some(stream_read)
 }
 
 /// One video field: the previous field's SIF DMA writes reach the EE now, and the sound thread starts the next field's IOP time
@@ -445,5 +492,83 @@ pub fn record_field() {
     if let Some(w) = REC.lock().unwrap().as_mut() {
         let _ = writeln!(w, "F");
         let _ = w.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn batch(commands: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut data = (commands.len() as u32).to_le_bytes().to_vec();
+        for &(cid, args) in commands {
+            data.extend_from_slice(&cid.to_le_bytes());
+            data.extend_from_slice(&(args.len() as u16).to_le_bytes());
+            data.extend_from_slice(args);
+            while data.len() & 3 != 0 {
+                data.push(0);
+            }
+        }
+        data
+    }
+
+    fn read_args(sectors: u32, dest: u32) -> Vec<u8> {
+        [123u32, sectors, dest].into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn sif_stream_batch_validation() {
+        let args = read_args(2, 0x8000_1000);
+        let data = batch(&[(17, &[1]), (56, &args), (33, &[])]);
+        assert_eq!(stream_request(0x1bd500, 77, &data), Some((0x1000, 0x2000, 4096)));
+        assert_eq!(stream_request(0x1bd528, 77, &data), None);
+        assert_eq!(stream_request(0x1bd500, 42, &data), None);
+        assert_eq!(stream_request(0x1bd500, 77, &batch(&[(33, &[])])), None);
+        for end in 0..data.len() {
+            assert_eq!(stream_request(0x1bd500, 77, &data[..end]), None);
+        }
+        let mut bad = data.clone();
+        bad[6..8].copy_from_slice(&(-1i16).to_le_bytes());
+        assert_eq!(stream_request(0x1bd500, 77, &bad), None);
+        for args in [vec![0; 8], read_args(u32::MAX, 0x1000), read_args(2, 0x01ff_f800)] {
+            assert_eq!(stream_request(0x1bd500, 77, &batch(&[(56, &args)])), None);
+        }
+        let mut commands = vec![(33, &[][..]); 17];
+        commands.push((56, &args));
+        assert!(stream_request(0x1bd500, 77, &batch(&commands)).is_some());
+        let next = read_args(1, 0x3000);
+        assert_eq!(stream_request(0x1bd500, 77, &batch(&[(56, &args), (56, &next)])), Some((0x3000, 0x3800, 2048)));
+    }
+
+    #[test]
+    fn sif_stream_immediate_dma_accounting() {
+        let mut ee = vec![0; 0x4000];
+        let data = batch(&[(56, &read_args(2, 0x1000))]);
+        *STREAM.lock().unwrap() = Some((0x1000, 0x1800, 2048));
+        // The previous field completes the old read, even when the new destination is identical.
+        apply_writes(vec![(0x1000, vec![1; 2048])], &mut ee);
+        assert!(!stream_pending());
+        let r = RpcOut { out: Some(vec![]), writes: vec![(0x1000, vec![2; 2048])] };
+        assert!(register_rpc_stream(0x1bd500, 77, &data, &r));
+        apply_writes(r.writes, &mut ee);
+        assert_eq!(*STREAM.lock().unwrap(), Some((0x1000, 0x2000, 2048)));
+        assert_eq!(ee[0x1000], 2);
+        // Neither another RPC nor a failed/malformed batch resets the remaining byte count.
+        let ok = RpcOut { out: Some(vec![]), writes: vec![] };
+        let failed = RpcOut { out: None, writes: vec![] };
+        assert!(!register_rpc_stream(0x1bd500, 77, &batch(&[(33, &[])]), &ok));
+        assert!(!register_rpc_stream(0x1bd500, 77, &data, &failed));
+        assert!(!register_rpc_stream(0x1bd500, 77, &data[..data.len() - 1], &ok));
+        assert_eq!(*STREAM.lock().unwrap(), Some((0x1000, 0x2000, 2048)));
+        // The current field, including DL_SND_SYNC, uses the same accounting after the RPC.
+        apply_writes(vec![(0x1800, vec![3; 2048])], &mut ee);
+        assert!(!stream_pending());
+        assert_eq!(ee[0x1800], 3);
+        // A whole read delivered inside the RPC must stay completed when HLE publishes busy later.
+        let r = RpcOut { out: Some(vec![]), writes: vec![(0x1000, vec![4; 4096])] };
+        assert!(register_rpc_stream(0x1bd500, 77, &data, &r));
+        apply_writes(r.writes, &mut ee);
+        assert!(!stream_pending());
+        *STREAM.lock().unwrap() = None;
     }
 }

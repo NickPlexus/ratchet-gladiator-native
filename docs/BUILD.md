@@ -63,6 +63,8 @@ $env:DL_MSAA = 4; $env:DL_ANISO = 4; $env:DL_BORDERLESS = 1
 
 The game writes `dl-play.log` (FPS and per-stage timings every second) and `dl-play.pad`, the recording of all input of the session.
 
+If the graphics renderer reports a fatal error during play, `Play.bat` launches the software renderer once. Resume from your usual save. The failed run writes `dl-play.err` and `dl-play.log`, also copied to `gpu-failures` if possible. The software run writes `dl-play-software.err` and `dl-play-software.log`. Set `DL_GPU=0` to start in software mode. A driver call that never returns can still block recovery.
+
 ## 4. Replays and tests (dl-shot)
 
 Every session's `dl-play.pad` can be replayed headless, field by field, with identical results:

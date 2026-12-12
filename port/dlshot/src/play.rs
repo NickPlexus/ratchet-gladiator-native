@@ -254,7 +254,7 @@ fn prepare_hero(subs: &[hero_skin::Sub], cap: &gsfull::gs::Capture) -> Option<hw
     Some(hw::hero_pass::HeroFrame { subs, ofx: 1792.0, ofy: 1824.0 })
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     // Per-monitor DPI awareness before any window exists: with display scaling (125 %, 150 %, 4K) the window then gets
     // real pixels (no blurry bitmap stretch by Windows) and the fullscreen rectangle is the monitor's true size.
     #[cfg(windows)]
@@ -262,7 +262,7 @@ fn main() {
         use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap();
+    std::thread::Builder::new().stack_size(256 << 20).spawn(run).unwrap().join().unwrap()
 }
 
 /// The n-th display (0-based) in Windows' enumeration order, if there is one.
@@ -440,6 +440,38 @@ impl GameWin {
     }
 }
 
+struct RenderThread {
+    full: std::sync::Arc<gsfull::pipe::GsFull>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for RenderThread {
+    fn drop(&mut self) {
+        self.stopping.store(true, Relaxed);
+        self.full.stop_render();
+        if let Some(handle) = self.handle.take() { let _ = handle.join(); }
+    }
+}
+
+// Armed for every exit, including a panic outside the per-field render call.
+struct RenderExit {
+    full: std::sync::Arc<gsfull::pipe::GsFull>,
+    failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stopping: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    last_presented: u64,
+}
+
+impl Drop for RenderExit {
+    fn drop(&mut self) {
+        if !self.stopping.load(Relaxed) {
+            self.failed.store(true, Relaxed);
+            eprintln!("gpu: fatal render exit; last successfully presented game field {}; requesting software restart (exit 76)", self.last_presented);
+        }
+        self.full.stop_render();
+    }
+}
+
 fn capture_target(cap: &gsfull::gs::Capture) -> hw::Target {
     let fbp = cap.main_fbp.unwrap_or(gsfull::MAIN_FBP);
     hw::Target { fbp, fbw: gsfull::MAIN_FBW, w: gsfull::MAIN_W, h: gsfull::main_height(fbp) }
@@ -457,7 +489,7 @@ fn game_thread_cycles() -> u64 {
     cycles
 }
 
-fn run() {
+fn run() -> std::process::ExitCode {
     static MAX_PRESENT_GAP_NS: AtomicU64 = AtomicU64::new(0);
     static LONG_PRESENT_GAPS: AtomicU64 = AtomicU64::new(0);
     let state = std::env::args().nth(1).unwrap_or_else(|| "states/s01".into());
@@ -531,7 +563,6 @@ fn run() {
     cpu.mem.gsq = Some(jtx);
     let mut jrx = Some(jrx);
     let early_jobs = if early_vif { jrx.take() } else { None };
-    let (ftx, full) = gsfull::pipe::start(if cold { "" } else { &state }, early_jobs).expect("gsfull start");
 
     let fullscreen = std::env::var("DL_BORDERLESS").as_deref() == Ok("1");
     let mut gw = GameWin(Window::new(
@@ -558,6 +589,22 @@ fn run() {
         }
     }
     gw.0.set_cursor_visibility(false);
+    let hwnd = gw.0.get_window_handle() as isize;
+    let renderer = if std::env::var("DL_GPU").is_ok_and(|v| v == "0") {
+        None
+    } else {
+        let hwnd = std::num::NonZeroIsize::new(hwnd).expect("Win32 window handle");
+        hw::Hw::window_with_fallback(|| wgpu::SurfaceTargetUnsafe::RawHandle {
+            raw_display_handle: Some(raw_window_handle::RawDisplayHandle::Windows(raw_window_handle::WindowsDisplayHandle::new())),
+            raw_window_handle: raw_window_handle::RawWindowHandle::Win32(raw_window_handle::Win32WindowHandle::new(hwnd)),
+        })
+    };
+    let gpu_failed = renderer.as_ref().map(hw::Hw::failure_flag);
+    let (ftx, full) = gsfull::pipe::start(if cold { "" } else { &state }, early_jobs, renderer.is_some()).expect("gsfull start");
+    if let Some(h) = &renderer {
+        let owner = full.clone();
+        h.wake_on_failure(move || owner.stop_render());
+    }
     let _audio = start_audio();
     let mut buf = vec![0u32; W * H];
     let mut wbuf = vec![0u32; DW * H];
@@ -576,6 +623,7 @@ fn run() {
     // The host plays PSS movies on the GPU path. DL_NO_MOVIES=1 skips them.
     if use_gpu && !std::env::var_os("DL_NO_MOVIES").is_some_and(|v| v != "0") {
         let movie_full = full.clone();
+        let movie_gpu_failed = gpu_failed.clone();
         let hwnd = gw.0.get_window_handle() as usize;
         let override_track = std::env::var("DL_MOVIE_TRACK").ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -601,7 +649,7 @@ fn run() {
                         wav.lock().unwrap().extend_from_slice(s);
                     }
                 },
-                &mut || movie_skip(hwnd, live_input),
+                &mut || movie_gpu_failed.as_ref().is_some_and(|failed| failed.load(Relaxed)) || movie_skip(hwnd, live_input),
             );
             if skipped {
                 ee_oracle::snd_lle::SAMPLES.lock().unwrap().clear();
@@ -631,30 +679,17 @@ fn run() {
             }
         }));
     }
+    // Drops before Cpu (which owns GameWin in its vblank callback): surface dies before HWND.
+    let mut render_thread = RenderThread { full: full.clone(), handle: None, stopping: Default::default() };
     if use_gpu {
         let (full, out) = (full.clone(), gpu_out.clone());
-        // the GPU thread draws into the game window's swapchain (minifb keeps the window and the input)
-        struct Target(wgpu::SurfaceTargetUnsafe, isize);
-        unsafe impl Send for Target {}
-        let hwnd = gw.0.get_window_handle() as isize;
-        let target = std::num::NonZeroIsize::new(hwnd).map(|h| {
-            let w = raw_window_handle::Win32WindowHandle::new(h);
-            Target(
-                wgpu::SurfaceTargetUnsafe::RawHandle {
-                    raw_display_handle: Some(raw_window_handle::RawDisplayHandle::Windows(raw_window_handle::WindowsDisplayHandle::new())),
-                    raw_window_handle: raw_window_handle::RawWindowHandle::Win32(w),
-                },
-                hwnd,
-            )
-        });
-        eprintln!("gpu: target {}", target.is_some());
-        std::thread::Builder::new()
+        // RenderThread joins before GameWin is dropped; Hw must satisfy Send (checked by spawn).
+        let mut h = renderer.expect("selected GPU renderer");
+        let stopping = render_thread.stopping.clone();
+        render_thread.handle = Some(std::thread::Builder::new()
             .name("gpu-render".into())
             .spawn(move || {
-                let target = target;
-                let hwnd = target.as_ref().map_or(0, |t| t.1);
-                eprintln!("gpu: creating");
-                let Some(mut h) = hw::Hw::with_window(target.map(|t| t.0)) else { eprintln!("gpu: no device"); return };
+                let mut render_end = RenderExit { full: full.clone(), failed: h.failure_flag(), stopping, last_presented: 0 };
                 eprintln!("gpu: ready");
                 let hero_subs = std::env::var("DL_HERO_SKIN").ok().and_then(|d| match hero_skin::Asset::load(std::path::Path::new(&d)) {
                     Ok(a) => {
@@ -730,6 +765,7 @@ fn run() {
                     .flatten()
                     .map(std::io::BufWriter::new);
                 loop {
+                    if h.failure_flag().load(Relaxed) { break; }
                     let waiting = trace.as_ref().map(|_| Instant::now());
                     let next = if let Some(rx) = &prepared {
                         let Ok(packet) = rx.recv() else { break };
@@ -776,6 +812,7 @@ fn run() {
                     let downloaded = trace.as_ref().map(|_| Instant::now());
                     let field_timing = cap.field_timing;
                     let capture_frame = cap.gif_dump.is_some();
+                    let suppress_present = cap.suppress_present && !first;
                     h.hero = if prepared.is_some() {
                         hero
                     } else {
@@ -806,13 +843,15 @@ fn run() {
                         }
                         low_prev_prims = prims;
                     }
+                    let seq = cap.seq;
                     full.recycle_capture(cap);
                     if let Err(e) = r {
                         let m = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
-                        eprintln!("gpu: render panic (field skipped): {m}");
+                        eprintln!("gpu: fatal render panic: {m}");
                         if let Ok(mut d) = hw::DIAG.lock() {
                             *d = format!("RENDER PANIC: {m}");
                         }
+                        break;
                     }
                     first = false;
                     let mut rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -825,9 +864,10 @@ fn run() {
                             h.osd = Some(pic);
                         }
                     }
-                    if !h.present_window(cw, ch) {
+                    if suppress_present || !h.present_window(cw, ch) {
                         continue;
                     }
+                    render_end.last_presented = seq;
                     let presented = Instant::now();
                     if let Some(previous) = last_present.replace(presented) {
                         let gap = presented.duration_since(previous).as_nanos() as u64;
@@ -889,7 +929,7 @@ fn run() {
                     }
                 }
             })
-            .expect("gpu thread");
+            .expect("gpu thread"));
     }
     let mut gbuf = vec![0u32; gw_w * gw_h];
     let mut hw_frames = 0u64;
@@ -904,7 +944,8 @@ fn run() {
     // the mouse back (that click is not passed to the game).
     let (mut paused_guess, mut lmb_was, mut swallow_lmb) = (false, false, false);
     let mut next = Instant::now();
-    let mut log = std::fs::File::create("dl-play.log").expect("log");
+    let log_path = std::env::var_os("DL_PLAY_LOG").unwrap_or_else(|| "dl-play.log".into());
+    let mut log = std::fs::File::create(&log_path).expect("log");
     let pad_replay = std::env::var_os("DL_PADLOG").map(|path| {
         let data = std::fs::read(path).expect("pad replay");
         assert!(!data.is_empty() && data.len() % 18 == 0, "invalid pad replay length");
@@ -948,7 +989,11 @@ fn run() {
 
     // 16:9: the game's own widescreen option (byte 0x171E6B in Gladiator PAL = Deadlocked NTSC-U 0x171DEB, Horizon deadlocked-patch config.c), locked on
     cpu.mem.ram[0x171e6b] = 1;
+    let run_gpu_failed = gpu_failed.clone();
     cpu.vblank_cb = Some(Box::new(move |cpu: &mut Cpu| {
+        if gpu_failed.as_ref().is_some_and(|failed| failed.load(Relaxed)) {
+            std::panic::resume_unwind(Box::new(Quit));
+        }
         w_ee += cb_end.elapsed().as_secs_f64();
         cpu.mem.ram[0x171e6b] = 1;
         debug_pokes_and_dumps(cpu);
@@ -996,6 +1041,7 @@ fn run() {
             }
         }
         let _ = ftx.send(FieldIn {
+            suppress_present: ee_oracle::presentation::pal_vox_loader_wait(cpu),
             jobs, crtc: Crtc::from_regs(&cpu.mem.gs), main_fbp: gsfull::video_main_fbp(),
             ee_timing: (trace_fields || hero_skin_on).then_some((cb_end, ts)),
         });
@@ -1038,7 +1084,7 @@ fn run() {
             };
             ours && unsafe { GetAsyncKeyState(VK_MENU as i32) < 0 && GetAsyncKeyState(VK_F4 as i32) < 0 }
         };
-        if !win.is_open() || alt_f4 {
+        if !win.is_open() || alt_f4 || gpu_failed.as_ref().is_some_and(|failed| failed.load(Relaxed)) {
             unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(std::ptr::null()) };
             std::panic::resume_unwind(Box::new(Quit));
         }
@@ -1251,7 +1297,7 @@ fn run() {
         cb_end = Instant::now();
         cpu.vblank();
     }));
-    let mut hlog = std::fs::OpenOptions::new().append(true).open("dl-play.log").expect("log");
+    let mut hlog = std::fs::OpenOptions::new().append(true).open(&log_path).expect("log");
     let mut hang_reported = 0u64;
     // DL_PCSAMPLE sampler: the game's main loop is compiled and never returns here, so a thread reads the guest PC
     // and RA (racy reads of the running game thread, debugging only) about every millisecond while the window is on.
@@ -1291,6 +1337,7 @@ fn run() {
         });
     }
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
+        if run_gpu_failed.as_ref().is_some_and(|failed| failed.load(Relaxed)) { break; }
         cpu.run_rec(4096);
         if let Some(s) = &cpu.stop {
             use std::io::Write;
@@ -1315,4 +1362,14 @@ fn run() {
         }
     }));
     let _ = r;
+    // Join and destroy the surface before Cpu drops its callback-owned Win32 window.
+    drop(render_thread);
+    if run_gpu_failed.as_ref().is_some_and(|failed| failed.load(Relaxed)) {
+        use std::io::Write;
+        let _ = writeln!(hlog, "GPU FATAL: clean software restart requested (exit 76); see stderr for cause and last presented field");
+        let _ = hlog.flush();
+        std::process::ExitCode::from(76)
+    } else {
+        std::process::ExitCode::SUCCESS
+    }
 }

@@ -90,6 +90,8 @@ pub struct Mem {
     /// [PC] (speed) Words the last captured VIF1 chain copied: the next one's buffer starts that large instead of
     /// growing (and recopying) from empty. Only a capacity, never state.
     pub vif1_words: usize,
+    trace_vif1_dma: bool,
+    trace_vif1_tadr_pc: Option<u32>,
 }
 
 pub const INTC_STAT: u32 = 0x1000_f000;
@@ -292,6 +294,8 @@ impl Mem {
             gsq: None,
             gs_field: 0,
             vif1_words: 0,
+            trace_vif1_dma: std::env::var_os("DL_TRACE_VIF1_DMA").is_some_and(|v| v == "1"),
+            trace_vif1_tadr_pc: None,
         }
     }
 
@@ -511,6 +515,17 @@ impl Mem {
     }
 
     fn hw_wr(&mut self, p: u32, v: u64, n: usize) {
+        if self.trace_vif1_dma {
+            for (reg, name) in [(VIF1, "CHCR"), (VIF1 + 0x30, "TADR")] {
+                if p < reg + 4 && p + n as u32 > reg {
+                    if reg == VIF1 + 0x30 {
+                        self.trace_vif1_tadr_pc = Some(self.pc);
+                    }
+                    eprintln!("vif1_dma write reg={name} pc={:08x} ee={} gs_field={} addr={p:08x} bytes={n} value={v:016x} old={:08x}",
+                        self.pc, self.now, self.gs_field, self.hw32(reg));
+                }
+            }
+        }
         if (0x1000_2000..0x1000_2100).contains(&p) || ((p == 0x1000_b000 || p == 0x1000_b400) && v & 0x100 != 0) {
             ipu_log(|| format!("ipu wr {p:08x} <- {v:08x} pc {:08x}  [madr {:08x} qwc {:x} tadr {:08x}]", self.pc, self.hw32((p & !0xff) + 0x10), self.hw32((p & !0xff) + 0x20), self.hw32((p & !0xff) + 0x30)));
         }
@@ -731,6 +746,15 @@ impl Mem {
         // DIR = 0 is a GS -> memory download (the pause menu grabs the frame), not a VIF code stream.
         let cap = (self.gsc.is_some() || self.gsq.is_some()) && chcr & 1 != 0;
         let madr0 = self.hw32(VIF1 + 0x10);
+        let trace = self.trace_vif1_dma;
+        let mut trace_tags = 0u32;
+        let mut trace_words = u64::from(qwc) * 4;
+        let mut trace_last = None;
+        let mut trace_stop = if mode == 0 { "NORMAL" } else { "MODE" };
+        if trace {
+            eprintln!("vif1_dma start pc={:08x} tadr_pc={:08x?} ee={} gs_field={} chcr={chcr:08x} madr={madr0:08x} qwc={:08x} tadr={tadr:08x} asr0={:08x} asr1={:08x}",
+                self.pc, self.trace_vif1_tadr_pc, self.now, self.gs_field, self.hw32(VIF1 + 0x20), asr[0], asr[1]);
+        }
         if let Some(g) = self.gsc.as_mut().filter(|g| g.log && chcr & 1 == 0) {
             *g.stats.entry(format!("vif1 download qwc {qwc:x} madr {madr0:x} mode {mode}")).or_insert(0) += 1;
             if std::env::var("ORACLE_GSSEQ").is_ok() {
@@ -754,11 +778,20 @@ impl Mem {
             loop {
                 n += 1;
                 if n > 1_000_000 {
+                    trace_stop = "LIMIT";
                     self.fault = Some(format!("VIF1 chain does not end (tadr {tadr:08x})"));
                     break;
                 }
                 let tag = self.rd64(tadr & 0x01ff_fff0);
                 let q = (tag & 0xffff) as u32;
+                if trace {
+                    // Match the walk's RAM-masked read, including when TADR has bit 31 set.
+                    let a = (tadr & 0x01ff_fff0) as usize;
+                    let hi = u64::from_le_bytes(self.ram[a + 8..a + 16].try_into().unwrap());
+                    trace_last = Some((tadr, (u128::from(hi) << 64) | u128::from(tag)));
+                    trace_tags += 1;
+                    trace_words += u64::from(q) * 4 + if chcr & 0x40 != 0 { 2 } else { 0 };
+                }
                 let id = ((tag >> 28) & 7) as u32;
                 let addr = ((tag >> 32) as u32) & 0x7fff_fff0;
                 tag_hi = tag as u32 & 0xffff_0000;
@@ -804,6 +837,9 @@ impl Mem {
                 madr = data.wrapping_add(q * 16);
                 tadr = next;
                 if end || (tag >> 31) & 1 != 0 && chcr & 0x80 != 0 {
+                    trace_stop = if end {
+                        match id { 0 => "REFE", 6 => "RET", _ => "END" }
+                    } else { "IRQ" };
                     break;
                 }
             }
@@ -813,6 +849,11 @@ impl Mem {
             self.gsc_vif1(words, marks);
         }
         let fin = (chcr & 0xffcf) | (asp as u32) << 4 | tag_hi;
+        if trace {
+            let (last_addr, last_tag) = trace_last.unwrap_or((0, 0));
+            eprintln!("vif1_dma stop pc={:08x} ee={} gs_field={} tags={trace_tags} words={trace_words} last_valid={} last_addr={last_addr:08x} last_tag={last_tag:032x} reason={trace_stop} irq={} chcr={fin:08x} madr={madr:08x} tadr={tadr:08x} asr0={:08x} asr1={:08x}",
+                self.pc, self.now, self.gs_field, trace_last.is_some(), (last_tag >> 31) & 1 != 0 && chcr & 0x80 != 0, asr[0], asr[1]);
+        }
         self.vif1_pend = Some([fin, madr, tadr, asr[0], asr[1]]);
         self.dma_due = self.now + self.dma_delay;
         self.set_due(self.dma_due.min(self.tick));

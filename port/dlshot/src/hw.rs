@@ -423,6 +423,8 @@ pub mod hero_pass;
 pub mod osd;
 
 pub struct Hw {
+    failed: Arc<std::sync::atomic::AtomicBool>,
+    failure_wake: Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>,
     /// The replacement hero for the next render (hero_pass.rs); taken by render_prepared.
     /// a movie picture shown instead of the game's target (`present_movie`): texture, its bind group, size
     pub movie: Option<(wgpu::Texture, wgpu::BindGroup, u32, u32)>,
@@ -446,10 +448,14 @@ pub struct Hw {
     dummy_bg: wgpu::BindGroup,
     view_uniforms: HashMap<u32, wgpu::Buffer>,
     readback_pack: Option<wgpu::ComputePipeline>,
+    readback_pack_failed: bool,
     ms_date_layout: wgpu::BindGroupLayout,
     pipes: HashMap<Key, wgpu::RenderPipeline>,
     /// The window's surface and its configuration + blit pipeline for that format (made at the first present).
     surface: Option<(wgpu::Surface<'static>, Option<(wgpu::SurfaceConfiguration, wgpu::RenderPipeline)>)>,
+    instance: wgpu::Instance,
+    window_handle: Option<wgpu::rwh::Win32WindowHandle>,
+    surface_recovery_attempted: bool,
     adapter: wgpu::Adapter,
     /// GPU textures by `Tex::key`: bind group, last field used, HD replacement flag.
     texs: HashMap<u64, (Arc<wgpu::BindGroup>, u64, u32)>,
@@ -633,6 +639,68 @@ pub fn adapter_is_integrated() -> bool {
     })
 }
 
+fn fallback_backends(primary: wgpu::Backends, selected: Option<wgpu::Backend>) -> Vec<wgpu::Backends> {
+    let same = selected.map(wgpu::Backends::from).unwrap_or(primary);
+    let mut attempts = vec![same];
+    if cfg!(target_os = "windows") {
+        for backend in [wgpu::Backends::DX12, wgpu::Backends::VULKAN, wgpu::Backends::GL] {
+            if backend != same { attempts.push(backend); }
+        }
+    }
+    attempts
+}
+
+fn claim_surface_recovery(attempted: &mut bool, device_failed: bool) -> bool {
+    !device_failed && !std::mem::replace(attempted, true)
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+
+    #[test]
+    fn surface_recovery_is_bounded_and_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Hw>();
+        assert_send::<wgpu::rwh::Win32WindowHandle>();
+        let mut attempted = false;
+        assert!(!claim_surface_recovery(&mut attempted, true));
+        assert!(!attempted);
+        assert!(claim_surface_recovery(&mut attempted, false));
+        // A successful present, timeout or outdated surface never resets this budget.
+        assert!(!claim_surface_recovery(&mut attempted, false));
+        assert!(!claim_surface_recovery(&mut attempted, true));
+    }
+
+    #[test]
+    fn fallback_order_and_boundaries() {
+        let plan = fallback_backends(wgpu::Backends::all(), Some(wgpu::Backend::Dx12));
+        assert_eq!(plan[0], wgpu::Backends::DX12);
+        if cfg!(target_os = "windows") {
+            assert_eq!(plan, [wgpu::Backends::DX12, wgpu::Backends::VULKAN, wgpu::Backends::GL]);
+            assert_eq!(fallback_backends(wgpu::Backends::VULKAN, Some(wgpu::Backend::Vulkan)),
+                [wgpu::Backends::VULKAN, wgpu::Backends::DX12, wgpu::Backends::GL]);
+        }
+        assert_eq!(fallback_backends(wgpu::Backends::GL, None)[0], wgpu::Backends::GL);
+    }
+}
+
+fn gpu_scopes(dev: &wgpu::Device) -> [wgpu::ErrorScopeGuard; 3] {
+    [dev.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
+     dev.push_error_scope(wgpu::ErrorFilter::Internal),
+     dev.push_error_scope(wgpu::ErrorFilter::Validation)]
+}
+
+fn finish_gpu_scopes(scopes: [wgpu::ErrorScopeGuard; 3]) -> Option<String> {
+    let mut error = None;
+    for scope in scopes.into_iter().rev() {
+        if let Some(e) = pollster::block_on(scope.pop()) {
+            error.get_or_insert_with(|| e.to_string());
+        }
+    }
+    error
+}
+
 impl Hw {
     pub fn new() -> Option<Hw> {
         Hw::with_window(None)
@@ -640,9 +708,42 @@ impl Hw {
 
     /// With `win`: the picture goes to that window's swapchain (`present_window`), no read back.
     pub fn with_window(win: Option<wgpu::SurfaceTargetUnsafe>) -> Option<Hw> {
-        let inst = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        Self::try_window(win, None, false, &mut None).map_err(|e| eprintln!("hw: startup failed: {e}")).ok()
+    }
+
+    /// The caller keeps the Win32 window alive until the render thread stops.
+    /// No unsafe Send wrapper is needed: Hw itself must satisfy Send.
+    pub fn window_with_fallback(mut target: impl FnMut() -> wgpu::SurfaceTargetUnsafe) -> Option<Hw> {
+        let primary = wgpu::InstanceDescriptor::new_without_display_handle_from_env().backends;
+        let mut selected = None;
+        match Self::try_window(Some(target()), Some(primary), false, &mut selected) {
+            Ok(hw) => return Some(hw),
+            Err(e) => eprintln!("hw: requested graphics failed: {e}"),
+        }
+        for backend in fallback_backends(primary, selected) {
+            eprintln!("hw: trying {backend:?} without ROV/MSAA");
+            match Self::try_window(Some(target()), Some(backend), true, &mut selected) {
+                Ok(hw) => return Some(hw),
+                Err(e) => eprintln!("hw: fallback {backend:?} failed: {e}"),
+            }
+        }
+        eprintln!("hw: GPU startup exhausted; using software GS");
+        None
+    }
+
+    fn try_window(win: Option<wgpu::SurfaceTargetUnsafe>, backend: Option<wgpu::Backends>, simple: bool, selected: &mut Option<wgpu::Backend>) -> Result<Hw, String> {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        if let Some(backend) = backend { desc.backends = backend; }
+        let inst = wgpu::Instance::new(desc);
+        let window_handle = match &win {
+            Some(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Windows(_)),
+                raw_window_handle: wgpu::rwh::RawWindowHandle::Win32(handle),
+            }) => Some(*handle),
+            _ => None,
+        };
         let surface = match win {
-            Some(t) => Some(unsafe { inst.create_surface_unsafe(t) }.ok()?),
+            Some(t) => Some(unsafe { inst.create_surface_unsafe(t) }.map_err(|e| format!("surface: {e}"))?),
             None => None,
         };
         let ad = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
@@ -651,13 +752,14 @@ impl Hw {
             force_fallback_adapter: false,
             apply_limit_buckets: false,
         }))
-        .ok()?;
-        eprintln!("hw: adapter {:?}", ad.get_info().name);
+        .map_err(|e| format!("adapter: {e}"))?;
+        *selected = Some(ad.get_info().backend);
+        eprintln!("hw: adapter {:?} ({:?})", ad.get_info().name, ad.get_info().backend);
         let windowed = surface.is_some();
-        let requested = std::env::var("DL_MSAA").ok().and_then(|v| v.parse::<u32>().ok())
+        let requested = if simple { 1 } else { std::env::var("DL_MSAA").ok().and_then(|v| v.parse::<u32>().ok())
             // 16x by default on discrete GPUs (the best the adapter supports is picked below); the ordered (ROV) shadow
             // volumes work at any sample count
-            .unwrap_or(if surface.is_some() && !adapter_is_integrated() { 16 } else { 1 });
+            .unwrap_or(if surface.is_some() && !adapter_is_integrated() { 16 } else { 1 }) };
         let feature = wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
         let color = ad.get_texture_format_features(wgpu::TextureFormat::Rgba16Float).flags;
         let depth = ad.get_texture_format_features(wgpu::TextureFormat::Depth24PlusStencil8).flags;
@@ -665,7 +767,7 @@ impl Hw {
             && ad.features().contains(feature) && color.sample_count_supported(n)
             && depth.sample_count_supported(n)
             && color.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)).unwrap_or(1);
-        let request_rov = std::env::var_os("DL_SHADOW_ROV").is_none_or(|v| v == "1");
+        let request_rov = !simple && std::env::var_os("DL_SHADOW_ROV").is_none_or(|v| v == "1");
         let use_rov = request_rov && samples > 1 && ad.get_info().backend == wgpu::Backend::Dx12
             && ad.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
             && ad.get_texture_format_features(wgpu::TextureFormat::R32Uint).flags
@@ -686,9 +788,28 @@ impl Hw {
             required_features |= wgpu::Features::PASSTHROUGH_SHADERS;
         }
         eprintln!("hw: MSAA {samples}x (requested {requested}x)");
-        let (dev, q) = pollster::block_on(ad.request_device(&wgpu::DeviceDescriptor { label: Some("hw gs"), required_features, ..Default::default() })).ok()?;
-        // validation errors are logged, not fatal: one bad draw must not kill the render thread
-        dev.on_uncaptured_error(std::sync::Arc::new(|e| eprintln!("wgpu error: {e}")));
+        let (dev, q) = pollster::block_on(ad.request_device(&wgpu::DeviceDescriptor { label: Some("hw gs"), required_features, ..Default::default() })).map_err(|e| format!("device: {e}"))?;
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failure_wake: Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>> = Arc::new(std::sync::OnceLock::new());
+        let errors = failed.clone();
+        let wake = failure_wake.clone();
+        dev.on_uncaptured_error(Arc::new(move |e| {
+            if !errors.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("hw: unrecoverable GPU error: {e}; restart required (GS VRAM cannot be migrated live)");
+            }
+            if let Some(wake) = wake.get() { wake(); }
+        }));
+        let lost = failed.clone();
+        let wake = failure_wake.clone();
+        dev.set_device_lost_callback(move |reason, message| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                if !lost.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("hw: device lost: {reason:?}: {message}; restart required");
+                }
+                if let Some(wake) = wake.get() { wake(); }
+            }
+        });
+        let scopes = gpu_scopes(&dev);
         let shadow_rov = rov_formats.into_iter().find_map(|format| ShadowRov::new(&dev, format, samples));
         if request_rov {
             eprintln!("hw: DX12 ROV shadow {}", if shadow_rov.is_some() { "enabled" } else { "unavailable" });
@@ -754,7 +875,15 @@ impl Hw {
             }],
         });
         let anisotropy = std::env::var("DL_ANISO").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if windowed && !adapter_is_integrated() { 4 } else { 1 }).clamp(1, 16) as f64;
-        Some(Hw { movie: None, movie_active: false, osd: None, osd_tex: None, osd_show: false, hero: None, hero_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, ms_date_layout, surface: surface.map(|s| (s, None)), adapter: ad, pipes: HashMap::new(), texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() })
+        let mut hw = Hw { failed, failure_wake, movie: None, movie_active: false, osd: None, osd_tex: None, osd_show: false, hero: None, hero_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, readback_pack_failed: false, ms_date_layout, instance: inst, window_handle, surface_recovery_attempted: false, surface: surface.map(|s| (s, None)), adapter: ad, pipes: HashMap::new(), texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() };
+        hw.ensure_pipeline(Key { blend: None, shadow_count: false, ztst: 1, zw: true, mask: 15, date: 0, samples });
+        hw.ensure_blit();
+        let surface_result = hw.configure_window(640, 448);
+        let errors = finish_gpu_scopes(scopes);
+        surface_result?;
+        if let Some(error) = errors { return Err(error); }
+        if hw.failed.load(std::sync::atomic::Ordering::Relaxed) { return Err("device lost during initialization".into()); }
+        Ok(hw)
     }
 
     fn ensure_pipeline(&mut self, k: Key) {
@@ -2022,7 +2151,14 @@ impl Hw {
     /// Size (scaled pixels) of the GPU target at `fbp` (debug).
     /// Uploads the replacement hero's textures (hero_pass.rs); `(width, height, RGBA8)` per texture index.
     pub fn set_hero_textures(&mut self, textures: &[(u32, u32, Vec<u8>)]) {
-        self.hero_pass = Some(hero_pass::HeroPass::new(&self.dev, &self.q, self.samples, textures));
+        let scopes = gpu_scopes(&self.dev);
+        let pass = hero_pass::HeroPass::new(&self.dev, &self.q, self.samples, textures);
+        if let Some(e) = finish_gpu_scopes(scopes) {
+            eprintln!("hw: optional hero initialization failed: {e}; keeping GS draws");
+            self.hero_pass = None;
+        } else if !self.failed.load(std::sync::atomic::Ordering::Relaxed) {
+            self.hero_pass = Some(pass);
+        }
     }
 
     pub fn target_dims(&self, fbp: u32) -> Option<(u32, u32)> {
@@ -2056,7 +2192,9 @@ impl Hw {
         if t.w == 0 || t.h == 0 {
             return None;
         }
-        let pipeline = self.readback_pack.get_or_insert_with(|| {
+        if self.readback_pack_failed { return self.begin_target_read(t.fbp); }
+        if self.readback_pack.is_none() {
+            let scopes = gpu_scopes(&self.dev);
             let module = self.dev.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Pack GS readback"),
                 source: wgpu::ShaderSource::Wgsl(r"
@@ -2078,11 +2216,20 @@ impl Hw {
                     }
                 ".into()),
             });
-            self.dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let pipeline = self.dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("Pack GS readback"), layout: None, module: &module, entry_point: Some("pack"),
                 compilation_options: Default::default(), cache: None,
-            })
-        });
+            });
+            if let Some(e) = finish_gpu_scopes(scopes) {
+                eprintln!("hw: optional packed readback pipeline failed: {e}; using texture readback");
+                self.readback_pack_failed = true;
+                if self.failed.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+                return self.begin_target_read(t.fbp);
+            }
+            if self.failed.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+            self.readback_pack = Some(pipeline);
+        }
+        let pipeline = self.readback_pack.as_ref().unwrap();
         let size = u64::from(t.w) * u64::from(t.h) * 4;
         let make_buffer = |label, usage| self.dev.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label), size, usage, mapped_at_creation: false,
@@ -2172,20 +2319,68 @@ impl Hw {
         }
     }
 
-    /// The target stretched over the window's swapchain (`with_window`), size `w` x `h`; presents it.
-    pub fn present_window(&mut self, w: u32, h: u32) -> bool {
-        if w == 0 || h == 0 {
-            return false;
+    pub fn failure_flag(&self) -> Arc<std::sync::atomic::AtomicBool> { self.failed.clone() }
+
+    /// Also release capture/download waits if a callback reports loss while rendering is idle.
+    pub fn wake_on_failure(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.failure_wake.set(Box::new(wake));
+        if self.failed.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Some(wake) = self.failure_wake.get() { wake(); }
         }
-        let movie_on = self.movie_active && self.movie.is_some();
-        if self.surface.is_none() || (!movie_on && !self.targets.contains_key(&self.main_fbp)) {
-            return false;
+    }
+
+    fn fail(&self, message: &str) {
+        if !self.failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("hw: {message}; stopping without live GS migration");
         }
+        if let Some(wake) = self.failure_wake.get() { wake(); }
+    }
+
+    fn recover_window(&mut self, w: u32, h: u32) -> Result<(), String> {
+        if !claim_surface_recovery(&mut self.surface_recovery_attempted,
+            self.failed.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err("surface lost again or device failed; restart required".into());
+        }
+        let handle = self.window_handle.ok_or("surface recovery requires the original Win32 handle")?;
+        // No acquired SurfaceTexture exists on Lost. Drain earlier submissions before
+        // dropping the old swapchain (DX12 allows only one flip swapchain per HWND).
+        self.dev.poll(wgpu::PollType::Wait {
+            submission_index: None, timeout: Some(std::time::Duration::from_secs(2)),
+        }).map_err(|e| format!("surface recovery GPU wait: {e}"))?;
+        if self.failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("device failed before surface recovery".into());
+        }
+        let scopes = gpu_scopes(&self.dev);
+        // Vulkan HAL can panic on native creation failure; never retry a partial recovery.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
+            drop(self.surface.take());
+            // SAFETY: this is the original handle, captured on the window's owner thread.
+            // Windows HALs use its HWND directly; RenderThread joins before GameWin drops.
+            // No window messages or owner-thread-only window operations are performed here.
+            let surface = unsafe { self.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Windows(wgpu::rwh::WindowsDisplayHandle::new())),
+                raw_window_handle: wgpu::rwh::RawWindowHandle::Win32(handle),
+            }) }.map_err(|e| format!("recreate surface: {e}"))?;
+            self.surface = Some((surface, None));
+            self.configure_window(w, h)
+        }));
+        let error = finish_gpu_scopes(scopes);
+        result.map_err(|_| "surface recovery panicked; restart required".to_string())??;
+        if let Some(e) = error { return Err(format!("surface recovery: {e}")); }
+        if self.failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("device failed during surface recovery".into());
+        }
+        eprintln!("hw: surface recreated on the same device; GS resources preserved (one attempt only)");
+        Ok(())
+    }
+
+    fn configure_window(&mut self, w: u32, h: u32) -> Result<(), String> {
         self.ensure_blit();
-        let Some((surface, cfg)) = self.surface.as_mut() else { return false };
+        let Some((surface, cfg)) = self.surface.as_mut() else { return Ok(()) };
         if cfg.as_ref().is_none_or(|(c, _)| c.width != w || c.height != h) {
             let caps = surface.get_capabilities(&self.adapter);
-            let fmt = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
+            let fmt = caps.formats.iter().copied().find(|f| !f.is_srgb()).or_else(|| caps.formats.first().copied()).ok_or("surface has no formats")?;
+            let alpha_mode = *caps.alpha_modes.first().ok_or("surface has no alpha modes")?;
             let mode = [wgpu::PresentMode::Immediate, wgpu::PresentMode::Mailbox].into_iter().find(|m| caps.present_modes.contains(m)).unwrap_or(wgpu::PresentMode::Fifo);
             let c = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -2195,7 +2390,7 @@ impl Hw {
                 present_mode: mode,
                 desired_maximum_frame_latency: std::env::var("DL_PRESENT_LATENCY").ok()
                     .and_then(|value| value.parse::<u32>().ok()).filter(|value| (1..=3).contains(value)).unwrap_or(1),
-                alpha_mode: caps.alpha_modes[0],
+                alpha_mode,
                 color_space: Default::default(),
                 view_formats: vec![],
             };
@@ -2218,12 +2413,42 @@ impl Hw {
             });
             *cfg = Some((c, pipe));
         }
+        Ok(())
+    }
+
+    /// The target stretched over the window's swapchain, size `w` x `h`.
+    pub fn present_window(&mut self, w: u32, h: u32) -> bool {
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let movie_on = self.movie_active && self.movie.is_some();
+        if self.surface.is_none() || (!movie_on && !self.targets.contains_key(&self.main_fbp)) {
+            return false;
+        }
+        if self.failed.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+        if self.surface.as_ref().is_some_and(|(_, cfg)| cfg.as_ref().is_none_or(|(c, _)| c.width != w || c.height != h)) {
+            let scopes = gpu_scopes(&self.dev);
+            let result = self.configure_window(w, h);
+            let error = finish_gpu_scopes(scopes);
+            if let Err(e) = result { self.fail(&e); return false; }
+            if let Some(e) = error { self.fail(&e); return false; }
+        }
+        let Some((surface, cfg)) = self.surface.as_mut() else { return false };
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-            _ => {
-                if let Some((c, _)) = cfg.as_ref() {
-                    surface.configure(&self.dev, c);
-                }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return false,
+            wgpu::CurrentSurfaceTexture::Outdated => {
+                let scopes = gpu_scopes(&self.dev);
+                if let Some((c, _)) = cfg.as_ref() { surface.configure(&self.dev, c); }
+                if let Some(e) = finish_gpu_scopes(scopes) { self.fail(&e); }
+                return false;
+            }
+            wgpu::CurrentSurfaceTexture::Lost => {
+                if let Err(e) = self.recover_window(w, h) { self.fail(&e); }
+                return false;
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                self.fail("surface acquisition validation error");
                 return false;
             }
         };
