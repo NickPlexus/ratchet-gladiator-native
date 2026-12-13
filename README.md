@@ -77,6 +77,8 @@ Requirements: Windows 10/11 x64, a Direct3D 12 or Vulkan GPU (tested on an RX 57
 
 ## Known issues
 
+[Latest test build v2026.12.13.1](../../releases/tag/v2026.12.13.1) adds AOT for Shaar and Orxon and requires a fresh press to skip prerecorded movies.
+
 [v2026.12.13](https://github.com/NickPlexus/ratchet-gladiator-native/releases/tag/v2026.12.13) — Experimental PAL build: validates the dimensions of the scene grid in 12 campaign overlays before filling the buffer. Tested offline on Kronos with the interpreter, AOT and interrupt dispatch. The ship reached Shaar in a local playtest. Blue full-screen flashes still recur during its opening scene. Full playback of the Kronos arrival and Shellshock introduction remains unverified.
 
 We are actively working on these.
