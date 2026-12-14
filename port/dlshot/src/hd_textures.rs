@@ -202,6 +202,28 @@ fn compose(
     };
     let (left, top, width, height) = (rx * factor, ry * factor, rw * factor, rh * factor);
     let mut levels = Vec::with_capacity(original.len());
+    // Hand-authored mip levels (fades, detail textures) differ from a box filter of the level above. Regenerating
+    // them from the replacement would brighten distant surfaces, so from the first such level on the original
+    // mip RGB is kept (nearest-upscaled to the replacement's grid).
+    let mut authored_from = original.len();
+    for n in 1..original.len() {
+        let (pw, ph, prev) = &original[n - 1];
+        let (nw, nh, cur) = &original[n];
+        let mut diff = 0u64;
+        for y in 0..*nh {
+            for x in 0..*nw {
+                for c in 0..3 {
+                    let at = |a: u32, b: u32| prev[((b.min(*ph - 1) * *pw + a.min(*pw - 1)) * 4 + c) as usize] as u32;
+                    let avg = (at(2 * x, 2 * y) + at(2 * x + 1, 2 * y) + at(2 * x, 2 * y + 1) + at(2 * x + 1, 2 * y + 1) + 2) / 4;
+                    diff += u64::from(avg.abs_diff(u32::from(cur[((y * *nw + x) * 4 + c) as usize])));
+                }
+            }
+        }
+        if diff > u64::from(*nw) * u64::from(*nh) * 3 * 6 {
+            authored_from = n;
+            break;
+        }
+    }
     for (n, (nw, nh, source)) in original.iter().enumerate() {
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
         for y in 0..h {
@@ -228,6 +250,9 @@ fn compose(
                         let count = (ex - sx) * (ey - sy);
                         rgba.extend(sum.map(|total| ((total + count / 2) / count) as u8));
                     }
+                } else if n >= authored_from {
+                    let p = (((y * *nh / h) * *nw + x * *nw / w) * 4) as usize;
+                    rgba.extend_from_slice(&source[p..p + 3]);
                 } else {
                     let (pw, ph, prev): &(u32, u32, Vec<u8>) = &levels[n - 1];
                     let coords = [

@@ -11,6 +11,7 @@ use dlcore::gsfull;
 use dlhw as hw;
 mod gamepad;
 mod prof;
+mod cutscene_hold;
 
 use ee_oracle::cpu::Cpu;
 use gsfull::crtc::Crtc;
@@ -255,6 +256,9 @@ fn prepare_hero(subs: &[hero_skin::Sub], cap: &gsfull::gs::Capture) -> Option<hw
 }
 
 fn main() -> std::process::ExitCode {
+    if let Some(dir) = std::env::var_os("DL_HD_KEYS") {
+        return match gsfull::hd_keys(std::path::Path::new(&dir)) { Ok(()) => std::process::ExitCode::SUCCESS, Err(e) => { eprintln!("DL_HD_KEYS: {e}"); std::process::ExitCode::FAILURE } };
+    }
     // Per-monitor DPI awareness before any window exists: with display scaling (125 %, 150 %, 4K) the window then gets
     // real pixels (no blurry bitmap stretch by Windows) and the fullscreen rectangle is the monitor's true size.
     #[cfg(windows)]
@@ -279,7 +283,7 @@ fn monitor_nth(n: usize) -> Option<windows_sys::Win32::Graphics::Gdi::HMONITOR> 
     v.get(n).copied()
 }
 
-fn movie_skip(hwnd: usize, live_input: bool) -> bool {
+fn movie_skip(hwnd: usize, live_input: bool, armed: &mut bool) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_ESCAPE, VK_F4, VK_MENU, VK_RETURN, VK_SPACE,
     };
@@ -300,10 +304,14 @@ fn movie_skip(hwnd: usize, live_input: bool) -> bool {
         if focused && GetAsyncKeyState(VK_MENU as i32) < 0 && GetAsyncKeyState(VK_F4 as i32) < 0 {
             return true;
         }
-        focused && live_input && (
-            [VK_RETURN, VK_SPACE, VK_ESCAPE].iter().any(|&key| GetAsyncKeyState(key as i32) < 0)
-                || gamepad::poll(true).is_some_and(|pad| pad.buttons & (gamepad::START | 0x40) != 0)
-        )
+        if !focused || !live_input {
+            *armed = false;
+            return false;
+        }
+        let down = [VK_RETURN, VK_SPACE, VK_ESCAPE].iter().any(|&key| GetAsyncKeyState(key as i32) < 0)
+            || gamepad::poll(true).is_some_and(|pad| pad.buttons & (gamepad::START | 0x40) != 0);
+        // A button held when the movie opens must be released before it can skip.
+        std::mem::replace(armed, !down) && down
     }
 }
 
@@ -566,7 +574,7 @@ fn run() -> std::process::ExitCode {
 
     let fullscreen = std::env::var("DL_BORDERLESS").as_deref() == Ok("1");
     let mut gw = GameWin(Window::new(
-        "Ratchet: Gladiator (recompiled) | F11: mouse on/off | F10: FPS counter",
+        "Ratchet: Gladiator",
         DW,
         H,
         WindowOptions { none: fullscreen, borderless: fullscreen, title: !fullscreen, resize: !fullscreen, scale: minifb::Scale::FitScreen, scale_mode: minifb::ScaleMode::AspectRatioStretch, ..WindowOptions::default() },
@@ -635,6 +643,7 @@ fn run() -> std::process::ExitCode {
             ee_oracle::snd_lle::SAMPLES.lock().unwrap().clear();
             let wav = std::sync::Mutex::new(Vec::<(i16, i16)>::new());
             let dump = std::env::var_os("DL_MOVIE_WAV");
+            let mut skip_armed = false;
             let (pictures, skipped) = movie::play(
                 iso,
                 lba,
@@ -649,7 +658,7 @@ fn run() -> std::process::ExitCode {
                         wav.lock().unwrap().extend_from_slice(s);
                     }
                 },
-                &mut || movie_gpu_failed.as_ref().is_some_and(|failed| failed.load(Relaxed)) || movie_skip(hwnd, live_input),
+                &mut || movie_gpu_failed.as_ref().is_some_and(|failed| failed.load(Relaxed)) || movie_skip(hwnd, live_input, &mut skip_armed),
             );
             if skipped {
                 ee_oracle::snd_lle::SAMPLES.lock().unwrap().clear();
@@ -745,6 +754,8 @@ fn run() -> std::process::ExitCode {
                 let low_dump_on = std::env::var_os("DL_DUMP_LOWDRAW").is_some_and(|v| v == "1");
                 let (mut low_prev_prims, mut low_dumps) = (0usize, 0u32);
                 let mut last_present = None;
+                let mut cutscene_hold = cutscene_hold::Hold::default();
+                let hold_enabled = !std::env::var_os("DL_CUTSCENE_HOLD").is_some_and(|v| v == "0");
                 let mut osd = Osd::new();
                 let async_downloads = std::env::var_os("DL_GS_READBACK_ASYNC").is_some_and(|v| v != "0");
                 let download_device = h.download_device();
@@ -780,6 +791,7 @@ fn run() -> std::process::ExitCode {
                     let (cap, frame, hero, prepared_at) = match next {
                         Ok(packet) => packet,
                         Err((mw, mh, rgba)) => {
+                            cutscene_hold.reset();
                             {
                                 // a movie picture: shown instead of the game's target until the next field arrives
                                 let mut rc = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -812,7 +824,11 @@ fn run() -> std::process::ExitCode {
                     let downloaded = trace.as_ref().map(|_| Instant::now());
                     let field_timing = cap.field_timing;
                     let capture_frame = cap.gif_dump.is_some();
-                    let suppress_present = cap.suppress_present && !first;
+                    // Keep the swapchain's last full image briefly, while still executing
+                    // every GS draw and readback against the real, changing render targets.
+                    let hold_present = hold_enabled && !first && cutscene_hold.update(
+                        cap.seq, &cutscene_hold::inspect(&cap), Instant::now());
+                    let suppress_present = (cap.suppress_present && !first) || hold_present;
                     h.hero = if prepared.is_some() {
                         hero
                     } else {
@@ -864,7 +880,11 @@ fn run() -> std::process::ExitCode {
                             h.osd = Some(pic);
                         }
                     }
-                    if suppress_present || !h.present_window(cw, ch) {
+                    if suppress_present {
+                        continue;
+                    }
+                    if !h.present_window(cw, ch) {
+                        cutscene_hold.reset();
                         continue;
                     }
                     render_end.last_presented = seq;
@@ -987,15 +1007,12 @@ fn run() -> std::process::ExitCode {
     let mut ee_icount = cpu.icount;
     struct Quit;
 
-    // 16:9: the game's own widescreen option (byte 0x171E6B in Gladiator PAL = Deadlocked NTSC-U 0x171DEB, Horizon deadlocked-patch config.c), locked on
-    cpu.mem.ram[0x171e6b] = 1;
     let run_gpu_failed = gpu_failed.clone();
     cpu.vblank_cb = Some(Box::new(move |cpu: &mut Cpu| {
         if gpu_failed.as_ref().is_some_and(|failed| failed.load(Relaxed)) {
             std::panic::resume_unwind(Box::new(Quit));
         }
         w_ee += cb_end.elapsed().as_secs_f64();
-        cpu.mem.ram[0x171e6b] = 1;
         debug_pokes_and_dumps(cpu);
         GUEST_FIELDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let level_now = cpu.mem.ram[0x21de98] as u32;

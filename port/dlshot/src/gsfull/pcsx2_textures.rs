@@ -331,3 +331,38 @@ pub(super) fn dump_content(level: &(u32, u32, Vec<u8>)) {
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join(format!("tex-{hash:016x}_{}x{}.rgba", level.0, level.1)), &level.2);
 }
+
+/// DL_HD_KEYS=<dir>: reads `<id>.idx` files (u32 w, h, psm; w*h index bytes; 256 RGBA palette entries) and writes
+/// `keys.tsv` with the PCSX2 replacement name each texture would have in the game, so extracted assets can be
+/// upscaled straight into a pack without capturing them in a level first.
+pub(super) fn hd_keys(dir: &std::path::Path) -> std::io::Result<()> {
+    use super::gs_mem::{wr_px, VRAM_SIZE};
+    let tables = luts();
+    let mut vram = vec![0u8; VRAM_SIZE];
+    let mut out = String::new();
+    let mut files: Vec<_> = std::fs::read_dir(dir)?.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "idx")).collect();
+    files.sort();
+    for path in files {
+        let d = std::fs::read(&path)?;
+        let u = |i: usize| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap());
+        let (w, h, psm) = (u(0), u(1), u(2));
+        let n = (w * h) as usize;
+        if !w.is_power_of_two() || !h.is_power_of_two() || d.len() < 12 + n + 1024 || w > 1024 || h > 1024 {
+            continue;
+        }
+        let bw = (w / 64).max(1);
+        for y in 0..h {
+            for x in 0..w {
+                unsafe { wr_px(vram.as_mut_ptr(), tables, psm, 0, bw, x, y, d[12 + (y * w + x) as usize] as u32) };
+            }
+        }
+        let tex0 = (bw as u64) << 14 | (psm as u64) << 20 | (w.ilog2() as u64) << 26 | (h.ilog2() as u64) << 30;
+        let hash = tex_hash(&vram, tex0, [0, 0, w, h], false);
+        let count = if psm == 0x14 { 16 } else { 256 };
+        let pal: Vec<[u8; 4]> = (0..count).map(|i| d[12 + n + i * 4..12 + n + i * 4 + 4].try_into().unwrap()).collect();
+        let palette = xxh3_64(pal.as_flattened());
+        let bits = ((tex0 >> 20) & 0x3fff) as u32;
+        out += &format!("{}\t{hash:016x}-{palette:016x}-{bits:08x}\n", path.file_stem().unwrap().to_string_lossy());
+    }
+    std::fs::write(dir.join("keys.tsv"), out)
+}

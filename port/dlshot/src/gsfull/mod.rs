@@ -24,6 +24,10 @@ pub fn video_main_fbp() -> u32 {
 pub const MAIN_FBW: u32 = 8;
 pub const MAIN_W: u32 = 512;
 pub const MAIN_H: u32 = 448; // the game shows 448 lines (rows 448..511 of the 512-row buffer are other buffers' data: do not show)
+pub fn hd_keys(dir: &std::path::Path) -> std::io::Result<()> {
+    pcsx2_textures::hd_keys(dir)
+}
+
 pub fn main_height(fbp: u32) -> u32 {
     if fbp == 0xf4 { 416 } else { MAIN_H }
 }
