@@ -2,12 +2,12 @@
 
 ## Install and play
 
-1. Download [GladiatorPC-Setup-2026.12.16.1.exe](../../releases/download/v2026.12.16.1/GladiatorPC-Setup-2026.12.16.1.exe) and run it.
+1. Download [GladiatorPC-Setup-2026.12.16.2.exe](../../releases/download/v2026.12.16.2/GladiatorPC-Setup-2026.12.16.2.exe) and run it.
 2. Select your original PAL ISO of **Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)**, disc ID **SCES-53285**. You supply the disc image.
 3. Pick an installation folder and click **Install**. Windows may ask for administrator approval if you use Program Files. Wait for verification and copying to finish.
-4. Open **Ratchet꞉ Gladiator** from the desktop shortcut. The game uses the verified ISO copy in the installation folder.
+4. Choose **Close and Play** when setup finishes, or open **Ratchet꞉ Gladiator** from the desktop shortcut. The game uses the verified ISO copy in the installation folder.
 
-The Windows preview targets Windows 10/11 x64 with Direct3D 12 or Vulkan. Keep at least 6 GB free for a standard installation, plus space for the download. [Release notes and checksums](../../releases/tag/v2026.12.16.1) · [Инструкция на русском](README.ru.md)
+The Windows preview targets Windows 10/11 x64 with Direct3D 12 or Vulkan. Keep at least 6 GB free for a standard installation, plus space for the download. [Release notes and checksums](../../releases/tag/v2026.12.16.2) · [Инструкция на русском](README.ru.md)
 
 ![Sarathos in the Windows port](docs/img/sarathos_combat.webp)
 
