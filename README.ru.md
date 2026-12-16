@@ -4,7 +4,7 @@
 
 ## Установка
 
-1. Скачай и запусти [GladiatorPC-Setup-2026.12.16.2.exe](../../releases/download/v2026.12.16.2/GladiatorPC-Setup-2026.12.16.2.exe).
+1. Скачай и запусти [GladiatorPC-Setup-2026.12.16.3.exe](../../releases/download/v2026.12.16.3/GladiatorPC-Setup-2026.12.16.3.exe).
 2. Выбери свой оригинальный PAL ISO **Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)**, диск **SCES-53285**.
 3. Выбери папку и нажми **Install**. В Program Files Windows может запросить права администратора. Дождись проверки и копирования ISO.
 4. Нажми **Закрыть и играть** после установки или запусти игру с ярлыка **Ratchet꞉ Gladiator** на рабочем столе. Порт использует копию диска из папки установки.
