@@ -1,10 +1,25 @@
 # Ratchet: Gladiator — native PC port
 
-**Ratchet: Gladiator** (PAL, SCES-53285; *Ratchet: Deadlocked* in North America) running natively on Windows. The game's own code is recompiled ahead of time into native code, and our own GPU renderer draws the picture. Bring your disc image, run `Setup.bat` and play.
+## Install on Windows
+
+1. Download [GladiatorPC-Setup-2026.12.16.exe](../../releases/download/v2026.12.16/GladiatorPC-Setup-2026.12.16.exe) from the [2026.12.16 test release](../../releases/tag/v2026.12.16).
+2. Run the EXE and select your original PAL ISO of **Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)**, disc ID **SCES-53285**. The download contains the port and installer. You supply the disc image.
+3. Choose an installation folder. The default is **Program Files** and may prompt for Windows administrator approval. Optionally select the Russian translation.
+4. Click **Install** and wait for the installer to verify and copy the disc image. It creates a **Ratchet꞉ Gladiator** desktop shortcut. Launch the game with that shortcut. It uses the ISO copy in the installation folder.
+
+Windows 10/11 x64 and a Direct3D 12 or Vulkan GPU are required. Keep about 6 GB free for installation, or 11 GB with the Russian translation, plus space for the download.
+
+**Ratchet: Gladiator** (PAL, SCES-53285; *Ratchet: Deadlocked* in North America) running natively on Windows. The game's own code is recompiled ahead of time into native code, and our own GPU renderer draws the picture.
 
 [Русская версия](README.ru.md) · [Build from source](docs/BUILD.md) · [Roadmap](docs/ROADMAP.md) · [Russian translation](docs/RUSSIAN.md)
 
+Contributor notes: [Controller routing](docs/preview-2026.12.16/CONTROLLERS.md) · [Rendering and performance](docs/preview-2026.12.16/RENDERING.md) · [Build and packaging](docs/preview-2026.12.16/PACKAGING.md)
+
 ![Sarathos in the port, 1080p](docs/img/sarathos_combat.webp)
+
+## What changed in 2026.12.16
+
+The test release adds the EXE installer, automatic controller routing and full-width views in Station co-op, and a stabilization change for shop menus. See the [release notes](../../releases/tag/v2026.12.16) for limitations.
 
 ## What works
 
@@ -58,10 +73,6 @@ This is a separate project with its own code and its own direction. The runtime 
 
 ## Play
 
-1. Download the latest [release](../../releases) and unpack it anywhere.
-2. Run `Setup.bat` and pick your **Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)** disc image. It is checked by size and SHA-1. The setup can also make the Russian edition next to the game and put a shortcut on the desktop.
-3. Run `Play.bat` (or `Play Soft Shadows.bat`).
-
 | Action | Keys |
 |---|---|
 | Move / camera | WASD / mouse |
@@ -77,7 +88,7 @@ Requirements: Windows 10/11 x64, a Direct3D 12 or Vulkan GPU (tested on an RX 57
 
 ## Known issues
 
-[Latest test build v2026.12.13.1](../../releases/tag/v2026.12.13.1) adds AOT for Shaar and Orxon and requires a fresh press to skip prerecorded movies.
+[Previous test build v2026.12.13.1](../../releases/tag/v2026.12.13.1) adds AOT for Shaar and Orxon and requires a fresh press to skip prerecorded movies.
 
 [v2026.12.13](https://github.com/NickPlexus/ratchet-gladiator-native/releases/tag/v2026.12.13) — Experimental PAL build: validates the dimensions of the scene grid in 12 campaign overlays before filling the buffer. Tested offline on Kronos with the interpreter, AOT and interrupt dispatch. The ship reached Shaar in a local playtest. Blue full-screen flashes still recur during its opening scene. Full playback of the Kronos arrival and Shellshock introduction remains unverified.
 
