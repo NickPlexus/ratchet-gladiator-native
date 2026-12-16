@@ -11,6 +11,8 @@ The Windows preview targets Windows 10/11 x64 with Direct3D 12 or Vulkan. Keep a
 
 ![Sarathos in the Windows port](docs/img/sarathos_combat.webp)
 
+[Detailed December 12–17 development notes](docs/CHANGELOG-2026.12.16.md)
+
 ## Playable features
 
 | Area | What the preview provides |
