@@ -2,7 +2,7 @@
 
 ## What changed this week
 
-The December 16 game preview rolls up the work from December 12–16. Version 2026.12.16.1 keeps that game executable and fixes a separate installer startup bug. The notes below distinguish the base preview, earlier public test builds and opt-in experiments.
+The December 16 game build rolls up the work from December 12–16. Its installer revisions share the same game executable. The [current download](https://github.com/NickPlexus/ratchet-gladiator-native/releases/latest) includes the installer and launcher fixes through .3.
 
 ### Widescreen, menus and HUD
 
@@ -45,6 +45,8 @@ The December 16 game preview rolls up the work from December 12–16. Version 20
 
 - Replaced the archive-first workflow with a single EXE and a six-language installer UI. It verifies the original PAL ISO, copies it into the installation directory and creates a desktop shortcut. The game window uses the shipped icon.
 - The .1 update fixes a focus-handler crash when opening the setup form. Normal startup and clean close were checked on the packaged EXE. Installation into Program Files through UAC still needs a dedicated pass.
+- The .2 update fixes mouse selection in the language picker, centers the window controls and adds **Close** and **Close and Play**. The desktop shortcut starts the game without a console and shows the logo while the game loads.
+- The .3 update removes the pink fringe around the logo. The installer EXE passed its self-test. A fixture with a game window and a frame log verified the splash transition.
 
 ## Further reading
 

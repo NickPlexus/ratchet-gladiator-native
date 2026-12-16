@@ -2,9 +2,9 @@
 
 ## Runtime requirements and installation
 
-See the [installation instructions](../../README.md#install-on-windows). The installer accepts the original PAL SCES-53285 ISO of 4,420,075,520 bytes with SHA-1 092b5cf23f309b8426cdec2b8a871da939c2bbf7. The setup EXE embeds a ZIP containing the application and installer assets. It unpacks into a private temporary directory, verifies the embedded payload and launches the PowerShell installer UI. The UI can request elevation when writing into Program Files.
+See the [installation instructions](../../README.md#install-and-play). The installer accepts the original PAL SCES-53285 ISO of 4,420,075,520 bytes with SHA-1 `092b5cf23f309b8426cdec2b8a871da939c2bbf7`. The setup EXE verifies its embedded ZIP, extracts it to a private temporary directory and opens the PowerShell installer UI. The UI can request elevation when writing into Program Files.
 
-The worker validates the disc and the installed copy. Optional Russian patching creates a second image. The desktop shortcut invokes Play.bat from the installed directory, uses the icon in dl-play.exe and runs the installed ISO. The window uses the shipped gladiator.ico. Writable settings, saves and runtime logs use %APPDATA%\Gladiator. The launcher does not need the ISO path selected during setup after installation succeeds.
+The worker validates the disc and the installed copy. Optional Russian patching creates a second image. The desktop shortcut and **Close and Play** run `Launch Gladiator.exe`, which shows the centered logo and invokes `Play.bat` without a console. The shortcut and game window use the game icon. The installed ISO supplies the game data, and writable saves and logs use `%APPDATA%\Gladiator`.
 
 ## Source and build
 
@@ -25,4 +25,4 @@ Installers use dl-play.exe, Play.bat, stubs.txt, PAL hooks, optional translation
 - Release compilation succeeded. The controller routing test covered its one- and two-controller slot decisions using synthetic values. SDL separation and disconnect were exercised in virtual-device tests during co-op development.
 - Installer EXE self-test passed. The original PAL ISO passed an isolated verify-and-copy test with matching SHA-1. Program Files UAC and the final installation end-to-end need a separate Windows test.
 - The Station test validated the wide layout and separate movement with one physical controller before release bundling. Two physical gamepads, shops and the remaining split-screen visual issues still need acceptance on the packaged preview.
-- Verify downloads with SHA256SUMS.txt. The release intentionally uses a preview label. Report the exact EXE release and renderer when filing an issue.
+- The [current release](https://github.com/NickPlexus/ratchet-gladiator-native/releases/latest) carries the installer and its SHA-256 checksum. The .1, .2 and .3 packaging revisions share the same December 16 game binary. Report the exact release and renderer when filing an issue.

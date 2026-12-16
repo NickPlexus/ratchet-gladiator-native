@@ -4,10 +4,10 @@
 
 - Static recompilation of the game's EE code: ~17 000 functions, PAL function table mapped and split to a fixpoint, code-hash guards for level overlays.
 - Cold boot straight from the disc image: no BIOS, no savestates; disc streaming, level loading, 989snd and memory-card RPC answered natively.
-- The game's own 60 Hz mode from boot, 16:9 locked on, frame pacing at 59.94 Hz.
+- The game's PAL 60 Hz mode from boot, with 59.94 Hz target pacing and widescreen presentation.
 - GPU renderer (wgpu, Direct3D 12 / Vulkan): the GS stream on the GPU with the GS's own blend, LOD, texture-function and palette maths; render targets and texture-from-target effects on the GPU; destination alpha through the stencil; shadows with rasterizer-ordered views; glow chain at native scale; 2–3× internal resolution, MSAA, anisotropic filtering, brightness option.
 - Correct textures: floor garbage (PSMT8H/CLUT), texture change after VRAM writes, Ratchet's face (XGKICK chains), black arena screens, ripples between lamps.
-- Speed: AOT-compiled VU1 and VU0 programs, inline GS queue, split recompiled groups, fast ISO reads; heavy scenes from 20 to 60 FPS.
+- Speed work: AOT-compiled VU1 and VU0 programs, an inline GS queue, split recompiled groups and faster ISO reads.
 - Ratchet's skeleton fixed (VU0/VU1 maths).
 - Stability: host stack leak, GPU thread death on large mip chains, stream-loader hang, all fixed.
 - Pause menu with its live background (GS → EE readback).
@@ -28,7 +28,7 @@
 
 ## Current preview
 
-- The Windows EXE installer creates a desktop shortcut, verifies the PAL ISO and keeps the installed copy.
+- The Windows EXE installer creates a desktop shortcut, verifies the PAL ISO and keeps the installed copy. The shortcut launches the game with a splash logo and without a console.
 - Widescreen HUD placement and on-screen FPS and game-speed counters are available. F10 toggles the counters.
 - Station co-op has independent inputs and two full-width views. Automatic controller selection is enabled on Station.
 

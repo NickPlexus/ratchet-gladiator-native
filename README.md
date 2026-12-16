@@ -1,17 +1,25 @@
 # Ratchet: Gladiator for Windows
 
+An unofficial native PC port of the European PS2 release of *Ratchet: Gladiator*, known as *Ratchet: Deadlocked* in North America. Play through the campaign from your original disc image with mouse and keyboard or a gamepad, widescreen HUD placement, and persistent saves.
+
 ## Install and play
 
 1. Download [GladiatorPC-Setup-2026.12.16.3.exe](../../releases/download/v2026.12.16.3/GladiatorPC-Setup-2026.12.16.3.exe) and run it.
-2. Select your original PAL ISO of **Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)**, disc ID **SCES-53285**. You supply the disc image.
-3. Pick an installation folder and click **Install**. Windows may ask for administrator approval if you use Program Files. Wait for verification and copying to finish.
+2. Select your original PAL ISO of **Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)**, disc ID **SCES-53285**.
+3. Pick a new installation folder and click **Install**. Windows may ask for administrator approval if you use Program Files. Wait for verification and copying to finish.
 4. Choose **Close and Play** when setup finishes, or open **Ratchet꞉ Gladiator** from the desktop shortcut. The game uses the verified ISO copy in the installation folder.
 
-The Windows preview targets Windows 10/11 x64 with Direct3D 12 or Vulkan. Keep at least 6 GB free for a standard installation, plus space for the download. [Release notes and checksums](../../releases/tag/v2026.12.16.3) · [Инструкция на русском](README.ru.md)
+You need Windows 10/11 x64 and a Direct3D 12 or Vulkan GPU. Allow at least 6 GB on the destination drive plus temporary space for setup and the download. Supply your own disc image and keep a backup if you plan to use it outside the port.
 
-![Sarathos in the Windows port](docs/img/sarathos_combat.webp)
+[Current release and checksums](https://github.com/NickPlexus/ratchet-gladiator-native/releases/latest) · [Gameplay screenshots](#screenshots) · [Инструкция на русском](README.ru.md)
 
-[Detailed December 12–17 development notes](docs/CHANGELOG-2026.12.16.md)
+![Ratchet: Gladiator Windows installer with ISO and installation folder selection](docs/img/windows-installer.png)
+
+## What changed in December
+
+The current release brings the PAL build together in a single Windows installer. It supports six installer languages, adds **Close and Play** at the end of setup, and opens a centered logo while the game starts from its desktop shortcut. The December game build widens both Station co-op views, separates player input, and keeps armory and robot-shop layouts steadier during short gaps in frame detection.
+
+The PAL recompiler gained coverage across several later campaign levels, including Orxon, Torval, Stygia and Ghost Station. In a matched Orxon development replay, median guest speed rose from **23.7 to 51.7 fields per second**. Captures, test conditions and remaining rendering issues are documented in the [December 12–17 development notes](docs/CHANGELOG-2026.12.16.md).
 
 ## Playable features
 
@@ -19,19 +27,32 @@ The Windows preview targets Windows 10/11 x64 with Direct3D 12 or Vulkan. Keep a
 | --- | --- |
 | Campaign | Cold boot from the PAL disc, story levels, arena challenges, shops, in-engine scenes and prerecorded movies. The campaign has been completed in development builds. |
 | Local co-op | DreadZone Station has two full-width views. With one controller, P1 uses keyboard and mouse and P2 uses the controller. With two connected controllers, both are assigned automatically on Station. One wired DualShock 4 was used in development testing. Two physical controllers still need a pass on the packaged preview. |
-| Local multiplayer | Maps and matches have run in development. The preview has no online support claim. |
+| Local multiplayer | Development playtests have covered local maps and matches. The packaged build has limited multiplayer test coverage. |
 | Display | PAL 60 Hz mode and a 16:9 presentation with widescreen HUD placement. Borderless mode and per-monitor selection are available. |
 | Input | Keyboard and mouse, SDL2 controllers, mouse release and recapture, and support for analog sticks and triggers. |
 | Saves | The virtual memory card and its backup are under `%APPDATA%\Gladiator\saves`. This folder is separate from the install directory. |
 | Diagnostics | `F10` toggles current and average output FPS and game speed. Logs and field-by-field P1 input recordings support comparisons between builds. |
 
-The December preview also ships a standalone installer, uses the game icon for the desktop shortcut and window, and adds a bounded stabilization rule for shop layout. The rule still needs a visual pass through opening, scrolling and closing both shops in the packaged build.
+For routine play, the desktop shortcut opens the game with the installed ISO and the game icon. When trying another build, use a fresh install folder and keep the save folder listed above. A full opening, scrolling and closing pass through both shops is still pending on the packaged build.
+
+## Screenshots
+
+Screenshots from Windows development builds cover arena training, the campaign, local co-op and multiplayer.
+
+| | |
+| --- | --- |
+| ![Arena training](docs/img/arena_training.webp) | ![Magma Cannon in the arena](docs/img/arena_magma_cannon.webp) |
+| ![Ratchet and Clank in an in-engine cutscene](docs/img/cutscene_ratchet_clank.webp) | ![Sarathos jetpack troopers](docs/img/sarathos_jetpacks.webp) |
+| ![Boss fight on Sarathos](docs/img/sarathos_boss.webp) | ![Local split-screen co-op](docs/img/coop_splitscreen.webp) |
+| ![Local multiplayer match](docs/img/multiplayer.webp) | ![B6-Obliterator combat on Sarathos](docs/img/sarathos_combat.webp) |
 
 ## How the port works
 
 The runtime grew from [rac-rs](https://github.com/AsobiCodes/rac-rs) and runs the PAL game program using static recompilation with interpreter fallback. It boots from the disc image and implements the disc, virtual memory card, input and sound services needed by the game. Ahead-of-time compiled blocks are checked against the loaded overlay before use. VU programs, GS packets, and frame timing have separate profiling paths, so output FPS and simulation speed can be measured independently.
 
-The GPU renderer uses wgpu with Direct3D 12 or Vulkan. It implements GS blending, palette and texture sampling, render-target reads, depth and destination-alpha tests. Internal resolution, MSAA and anisotropic filtering can be adjusted. The port loads community PCSX2-format texture replacements. Keep them in a `replacements` folder next to the game or set `DL_PCSX2_HD_DIR`. The [community HD pack preview](../../releases/tag/v2026.12.14-hd2) is a separate download.
+The GPU renderer uses wgpu with Direct3D 12 or Vulkan. It implements GS blending, palette and texture sampling, render-target reads, depth and destination-alpha tests. The Direct3D 12 shadow path uses rasterizer-ordered views to preserve draw order. The [graphics configuration reference](docs/BUILD.md#3-run) covers internal resolution, MSAA, anisotropic filtering, borderless mode and monitor selection.
+
+The port loads PCSX2-format texture replacements from a `replacements` folder next to the game or from `DL_PCSX2_HD_DIR`. A separate [community texture pack archive](https://github.com/NickPlexus/ratchet-gladiator-native/releases/download/v2026.11.30.1/replacements-hd-pack.zip) is available. The [December 14 mipmap experiment](https://github.com/NickPlexus/ratchet-gladiator-native/releases/tag/v2026.12.14-hd2) is an archived executable for the December 13.1 build.
 
 The original 989snd and astrm components handle sound. Sustained slow fields can still starve the audio queue. The FPS and game-speed counters help distinguish a renderer that delivers fewer frames from a simulation that is running below full speed.
 
@@ -69,7 +90,7 @@ Next up are split-screen draw ordering, smoother frame pacing, cutscene and tran
 
 ## Contribute or report a bug
 
-Include the release, GPU and renderer, level or challenge, and the last action before the issue. For stutters, include the FPS and speed counters or a short recording. For controller issues, include how each pad was connected, player number, and whether reconnecting changed anything.
+Include the release, GPU and renderer, level or challenge, and the last action before the issue. For stutters, include the FPS and speed counters or a short recording. For controller issues, include how each pad was connected, player number, and whether reconnecting changed anything. The installed launcher saves `dl-play.log` and `dl-play.err` in `%APPDATA%\Gladiator`. Copy the logs before reopening the game so they capture the affected run.
 
 - [Controller routing and guest pad reports](docs/preview-2026.12.16/CONTROLLERS.md)
 - [Rendering issues and reproducible captures](docs/preview-2026.12.16/RENDERING.md)

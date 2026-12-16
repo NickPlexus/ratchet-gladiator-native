@@ -1,10 +1,10 @@
 # Building and running from source
 
-You need your own disc image of **Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)**, SCES-53285, 4 420 075 520 bytes, SHA-1 `092b5cf23f309b8426cdec2b8a871da939c2bbf7`. Everything else is in this repository.
+You need your own disc image of **Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)**, SCES-53285, 4 420 075 520 bytes, SHA-1 `092b5cf23f309b8426cdec2b8a871da939c2bbf7`. The repository includes generated PAL code. Cargo and the build tools fetch dependencies for a fresh checkout.
 
 ## Just play
 
-Take the [release](../../releases): `Setup.bat` asks for the image, checks it and can make the Russian edition; `Play.bat` starts the game. The steps below are for building the same `dl-play.exe` yourself.
+For a ready-to-play Windows installation, follow the [EXE installer instructions](../README.md#install-and-play). This guide builds the Windows player and replay tools from the public source tree. See the [release build notes](preview-2026.12.16/PACKAGING.md#source-and-build) for the source coverage of the packaged executable.
 
 ## 1. Tools
 
@@ -31,7 +31,7 @@ Output in `port\gen_gl\target\release`:
 
 ## 3. Run
 
-Copy `dl-play.exe` next to the files from `launcher\` together with `port\gladiator_60hz_hooks.txt` and `port\stubs.txt`. Run `Setup.bat` once, then `Play.bat`. For the Russian edition also put `gladiator_ru.dpatch` from the release there (it is 81 MB, kept out of git).
+Copy `dl-play.exe` next to the files from `launcher\` together with `port\gladiator_60hz_hooks.txt` and `port\stubs.txt`. Run `Setup.bat` once, then `Play.bat`. This is the source checkout's batch launcher. If you already have the separate `gladiator_ru.dpatch` file, place it next to the scripts to use that launcher's Russian edition workflow.
 
 Or by hand, from the folder with `stubs.txt`:
 
@@ -61,13 +61,13 @@ $env:DL_MSAA = 4; $env:DL_ANISO = 4; $env:DL_BORDERLESS = 1
 | `DL_PCSX2_HD_DIR` | folder with a PCSX2-format texture replacement pack (default: a `replacements` folder next to `dl-play.exe`); the [optional community HD pack](https://github.com/NickPlexus/ratchet-gladiator-native/releases/download/v2026.11.30.1/replacements-hd-pack.zip) can be unpacked next to the game |
 | `DL_HD_DIR` | folder with our own PNG-by-id replacements (`port/tools/hd_texture_pack.py`) |
 
-The game writes `dl-play.log` (FPS and per-stage timings every second) and `dl-play.pad`, the recording of all input of the session.
+The game writes `dl-play.log` with FPS and per-stage timings every second. The preview records P1 input in `dl-play.pad`. Reproducing a local co-op issue may also require the second player's inputs.
 
 If the graphics renderer reports a fatal error during play, `Play.bat` launches the software renderer once. Resume from your usual save. The failed run writes `dl-play.err` and `dl-play.log`, also copied to `gpu-failures` if possible. The software run writes `dl-play-software.err` and `dl-play-software.log`. Set `DL_GPU=0` to start in software mode. A driver call that never returns can still block recovery.
 
 ## 4. Replays and tests (dl-shot)
 
-Every session's `dl-play.pad` can be replayed headless, field by field, with identical results:
+Use `dl-play.pad` to replay the recorded input headless, field by field. Match the executable, starting save, disc and environment when comparing runs.
 
 ```powershell
 $env:COLD_HOOKS = "...\gladiator_60hz_hooks.txt"

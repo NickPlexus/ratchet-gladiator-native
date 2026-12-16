@@ -6,12 +6,14 @@
 
 1. Скачай и запусти [GladiatorPC-Setup-2026.12.16.3.exe](../../releases/download/v2026.12.16.3/GladiatorPC-Setup-2026.12.16.3.exe).
 2. Выбери свой оригинальный PAL ISO **Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)**, диск **SCES-53285**.
-3. Выбери папку и нажми **Install**. В Program Files Windows может запросить права администратора. Дождись проверки и копирования ISO.
+3. Выбери новую папку и нажми **Install**. В Program Files Windows может запросить права администратора. Дождись проверки и копирования ISO.
 4. Нажми **Закрыть и играть** после установки или запусти игру с ярлыка **Ratchet꞉ Gladiator** на рабочем столе. Порт использует копию диска из папки установки.
 
-Нужны Windows 10/11 x64, видеокарта с Direct3D 12 или Vulkan и около 6 ГБ под стандартную установку плюс место для скачанного файла.
+Нужны Windows 10/11 x64, видеокарта с Direct3D 12 или Vulkan и около 6 ГБ на диске назначения плюс место для самого установщика и временных файлов.
 
-[Подробный список изменений за 12–17 декабря](docs/CHANGELOG-2026.12.16.md)
+![Установщик Ratchet: Gladiator с выбором ISO и папки игры](docs/img/windows-installer.png)
+
+[Актуальный релиз и контрольные суммы](https://github.com/NickPlexus/ratchet-gladiator-native/releases/latest) · [Восемь кадров из игры](README.md#screenshots) · [Подробный список изменений за 12–17 декабря](docs/CHANGELOG-2026.12.16.md)
 
 ## Что доступно
 
