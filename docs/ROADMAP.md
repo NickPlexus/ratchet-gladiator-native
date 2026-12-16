@@ -26,15 +26,20 @@
 - Any level's code can be compiled from the disc's level program (`port/tools/level_aot_prep.py`); Sarathos is compiled.
 - VU1 packet path without extra copies: DreadZone Station from 81 to ~91–98 FPS in the recorded-play benchmark.
 
+## Current preview
+
+- The Windows EXE installer creates a desktop shortcut, verifies the PAL ISO and keeps the installed copy.
+- Widescreen HUD placement and on-screen FPS and game-speed counters are available. F10 toggles the counters.
+- Station co-op has independent inputs and two full-width views. Automatic controller selection is enabled on Station.
+
 ## Next
 
-1. **Grey artifacts in in-engine cutscenes** and the **Magma Cannon white square**.
-2. **On-screen counters**: current and average FPS and game speed.
-3. **Compile the remaining levels** (Dark Cathedral onwards) and keep every level at 100 % game speed.
-4. **Rare one-frame skeleton twitches** on sharp camera turns: trace the joint matrices on a recorded session.
-5. **Second controller** and key remapping.
-6. **Graphics menu** inside the game: resolution, window mode, render scale, brightness, MSAA, anisotropy.
-7. **USA and Japan discs**: address maps from the PAL build.
+1. Reproduce colored cutscene artifacts, transparent surfaces disappearing, and edge-of-view culling.
+2. Isolate lower-view draw loss and missing P2 vendor prompt text. Validate two physical controllers and extend coverage beyond Station.
+3. Stabilize frame pacing and audio under real play, with a matching recorded input for comparisons.
+4. Verify shop layouts and fix the remaining overlay clipping and subtitle timing.
+5. Add an in-game graphics settings page and controller remapping.
+6. Extend disc support using verified region-specific address maps.
 
 ## Enhancements
 
