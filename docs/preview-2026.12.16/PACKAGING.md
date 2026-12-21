@@ -2,7 +2,7 @@
 
 ## Runtime requirements and installation
 
-See the [installation instructions](../../README.md#install-and-play). The installer accepts the original PAL SCES-53285 ISO of 4,420,075,520 bytes with SHA-1 `092b5cf23f309b8426cdec2b8a871da939c2bbf7`. The setup EXE verifies its embedded ZIP, extracts it to a private temporary directory and opens the PowerShell installer UI. The UI can request elevation when writing into Program Files.
+See the [installation instructions](../../README.md#-quick-start). The installer accepts the original PAL SCES-53285 ISO of 4,420,075,520 bytes with SHA-1 `092b5cf23f309b8426cdec2b8a871da939c2bbf7`. The setup EXE verifies its embedded ZIP, extracts it to a private temporary directory and opens the PowerShell installer UI. The UI can request elevation when writing into Program Files.
 
 The worker validates the disc and the installed copy. Optional Russian patching creates a second image. The desktop shortcut and **Close and Play** run `Launch Gladiator.exe`, which shows the centered logo and invokes `Play.bat` without a console. The shortcut and game window use the game icon. The installed ISO supplies the game data, and writable saves and logs use `%APPDATA%\Gladiator`.
 

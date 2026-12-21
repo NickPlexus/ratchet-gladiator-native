@@ -248,6 +248,35 @@ pub fn snapshot(ram: &[u8]) -> Option<Pose> {
     Some(Pose { joints, rows, pos, scale, vp })
 }
 
+/// DL_REPROJECT: this field's world -> clip matrix (row vectors), None in the menus or when it is not finite.
+pub fn camera_snapshot(ram: &[u8]) -> Option<[[f32; 4]; 4]> {
+    if rd_u32(ram, MENU_FLAG) != 0 {
+        return None;
+    }
+    // 0x223670 on the station (level 1); other levels keep it nearby (Kronos: 0x223470): the first matrix around it
+    // that looks like a perspective world -> clip (z column = w column, a big w translation, invertible)
+    static AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(VIEW_PROJ);
+    let read = |at: usize| -> [[f32; 4]; 4] { std::array::from_fn(|r| std::array::from_fn(|c| rd_f32(ram, at + 16 * r + 4 * c))) };
+    let looks = |m: &[[f32; 4]; 4]| {
+        if !m.iter().flatten().all(|v| v.is_finite() && v.abs() < 1e7) || m[3][3].abs() < 100.0 {
+            return false;
+        }
+        let wmax = (0..4).map(|r| m[r][3].abs()).fold(0f32, f32::max);
+        let zw = (0..4).map(|r| (m[r][2] - m[r][3]).abs()).fold(0f32, f32::max);
+        let det = m[0][0] * (m[1][1] * m[2][3] - m[1][3] * m[2][1]) - m[0][1] * (m[1][0] * m[2][3] - m[1][3] * m[2][0])
+            + m[0][3] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        zw < 0.01 * wmax && det.abs() > 1e-3
+    };
+    let mut at = AT.load(std::sync::atomic::Ordering::Relaxed);
+    if !looks(&read(at)) {
+        at = (0x222000..0x225000).step_by(16).find(|&a| looks(&read(a)))?;
+        AT.store(at, std::sync::atomic::Ordering::Relaxed);
+        eprintln!("reproject: world -> clip matrix at {at:#x}");
+    }
+    let vp = camera_vp(ram, read(at));
+    vp.iter().flatten().all(|v| v.is_finite()).then_some(vp)
+}
+
 /// The camera record next to the hero pointer: rows (forward, right, up) at 0x230580 and the position at 0x2305b0.
 pub const CAMERA: usize = 0x230580;
 

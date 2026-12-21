@@ -483,6 +483,10 @@ impl Vu1 {
                 u.dst = ft;
                 u.reads[0] = fs;
             }
+            31 if !crate::gsfull::vu1aot::clip_old() => {
+                u.clip = Some(((clip_prev << 6) & 0xff_ffff) | crate::gsfull::vu1aot::clip_bits(s, t[3]));
+                u.reads = [fs, ft, NONE];
+            }
             31 => {
                 let w = fz(t[3]).abs();
                 let mut c = (clip_prev << 6) & 0xff_ffff;
@@ -932,12 +936,13 @@ impl Vu1 {
                 return Ok(Some(target()));
             }
             0x24 => {
-                let t = ((bvi(self, is) as usize) * 8) & 0x3ff8;
+                // JR/JALR read VI directly (PCSX2 _vuJR); the branch backup is only for IBxx.
+                let t = ((if jr_hazard() { bvi(self, is) } else { vi(self, is) } as usize) * 8) & 0x3ff8;
                 self.note_jr(t);
                 return Ok(Some(t));
             }
             0x25 => {
-                let t = ((bvi(self, is) as usize) * 8) & 0x3ff8;
+                let t = ((if jr_hazard() { bvi(self, is) } else { vi(self, is) } as usize) * 8) & 0x3ff8;
                 self.note_jr(t);
                 self.set_vi(it, ((pc + 16) / 8) as u32);
                 return Ok(Some(t));
@@ -1194,4 +1199,10 @@ impl<S: Path1> Path1 for Tee<'_, S> {
             s.xgkick(data, addr);
         }
     }
+}
+
+/// DL_VU1_JR_HAZARD=1: old behaviour, JR/JALR read VI through the branch backup.
+fn jr_hazard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DL_VU1_JR_HAZARD").is_some_and(|v| v == "1"))
 }

@@ -200,16 +200,51 @@ macro_rules! st {
         ::std::arch::x86_64::_mm_storeu_ps(($d).add($a) as *mut f32, $v)
     };
 }
-/// CLIP: judgement of s.xyz against |t.w|, shifted onto the previous judgements (24 bits).
+/// CLIP: judgement of s.xyz against |t.w|, shifted onto the previous judgements (24 bits). As the VU (PCSX2 _vuCLIP):
+/// integer compare of the sign-magnitude bits, a denormal w reads as 0x007fffff, exponent 255 is an ordinary big number.
+/// DL_CLIP_OLD=1: the old float compare (denormals flushed, exponent 255 clamped).
 macro_rules! clip {
     ($s:expr, $t:expr, $prev:expr) => {{
-        let s = cl!($s);
+        let s = $s;
         let t = $t;
+        if !$crate::gsfull::vu1aot::clip_old() {
+            use ::std::arch::x86_64::*;
+            let si = _mm_castps_si128(s);
+            let wa = _mm_and_si128(_mm_castps_si128(_mm_shuffle_ps::<0xff>(t, t)), _mm_set1_epi32(0x7fff_ffff));
+            let den = _mm_cmpeq_epi32(_mm_and_si128(wa, _mm_set1_epi32(0x7f80_0000)), _mm_setzero_si128());
+            let w = _mm_or_si128(_mm_andnot_si128(den, wa), _mm_and_si128(den, _mm_set1_epi32(0x007f_ffff)));
+            let gt = (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(si, w))) & 7) as usize;
+            let lt = (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(_mm_xor_si128(si, _mm_set1_epi32(i32::MIN)), w))) & 7) as usize;
+            (($prev << 6) & 0xff_ffff) | $crate::gsfull::vu1aot::SPREAD3[gt] | ($crate::gsfull::vu1aot::SPREAD3[lt] << 1)
+        } else {
+        let s = cl!(s);
         let w = ::std::arch::x86_64::_mm_and_ps(cl!(::std::arch::x86_64::_mm_shuffle_ps::<0xff>(t, t)), absm!());
         let nw = ::std::arch::x86_64::_mm_xor_ps(w, ::std::arch::x86_64::_mm_castsi128_ps(::std::arch::x86_64::_mm_set1_epi32(i32::MIN)));
         let gt = (::std::arch::x86_64::_mm_movemask_ps(::std::arch::x86_64::_mm_cmpgt_ps(s, w)) & 7) as usize;
         let lt = (::std::arch::x86_64::_mm_movemask_ps(::std::arch::x86_64::_mm_cmplt_ps(s, nw)) & 7) as usize;
         (($prev << 6) & 0xff_ffff) | $crate::gsfull::vu1aot::SPREAD3[gt] | ($crate::gsfull::vu1aot::SPREAD3[lt] << 1)
+        }
     }};
+}
+/// DL_CLIP_OLD=1: CLIP compares as floats (the behaviour before 20.12).
+#[inline(always)]
+pub(crate) fn clip_old() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OLD.get_or_init(|| std::env::var_os("DL_CLIP_OLD").is_some_and(|v| v == "1"))
+}
+/// CLIP of the VU on raw bits (PCSX2 _vuCLIP): the six new judgement bits of s.xyz against |t.w|.
+#[inline(always)]
+pub(crate) fn clip_bits(s: [u32; 4], tw: u32) -> u32 {
+    let w = if tw & 0x7f80_0000 != 0 { (tw & 0x7fff_ffff) as i32 } else { 0x007f_ffff };
+    let mut c = 0;
+    for l in 0..3 {
+        if s[l] as i32 > w {
+            c |= 1 << (2 * l);
+        }
+        if (s[l] ^ 0x8000_0000) as i32 > w {
+            c |= 2 << (2 * l);
+        }
+    }
+    c
 }
 pub(crate) use {absm, arr, cl, clip, ftoi, itof, lane, ld, ldr, splat, st, vmax, vmin};

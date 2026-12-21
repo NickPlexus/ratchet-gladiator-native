@@ -27,7 +27,33 @@ pub mod fxhash;
 pub mod dl_sync;
 
 /// The host's movie player (dl-play): disc image, stream LBA, byte length, and PAL audio stream ID.
-pub static MOVIE_HOOK: std::sync::OnceLock<Box<dyn Fn(std::fs::File, u32, u32, u8) + Send + Sync>> = std::sync::OnceLock::new();
+/// Returns true when the player skipped the movie (the game's own player answers 1 only for a Start press, 0 when watched).
+pub static MOVIE_HOOK: std::sync::OnceLock<Box<dyn Fn(std::fs::File, u32, u32, u8) -> bool + Send + Sync>> = std::sync::OnceLock::new();
+/// The title's "Press START" for the host movie player: the game draws it over its own player's picture (0x489550 →
+/// 0x449d20); cold.rs runs that drawer once into a scratch list and rasterises its sprites from the font atlas in RAM.
+/// Coverage maps are in the game's screen pixels (`w` x `h`), inside the box (`x0`, `y0`, `bw`, `bh`); values are
+/// the texel alpha (0..=128). The main text's colour pulses between `colors` (RGBA, A 0x80 = 1) with the game's counter
+/// (period 100 fields, from `count0`); the shadow is `shadow` coloured.
+#[derive(Clone, Debug)]
+pub struct TitleText {
+    pub w: u32,
+    pub h: u32,
+    pub x0: i32,
+    pub y0: i32,
+    pub bw: u32,
+    pub bh: u32,
+    pub shadow_cov: Vec<u8>,
+    pub main_cov: Vec<u8>,
+    pub shadow: u32,
+    pub colors: [u32; 2],
+    pub count0: u32,
+}
+/// Set by cold.rs for the movie the hook is playing (None: no text over it).
+pub static TITLE_TEXT: std::sync::Mutex<Option<TitleText>> = std::sync::Mutex::new(None);
+/// Window client width / height (f32 bits, 0 = not known yet), set by the player: the wide view's aspect (cold.rs horplus).
+pub static WINDOW_ASPECT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// LoadExecPS2 (syscall 6) the game asked for: the program and its arguments (dl-play starts the program again with them).
+pub static LOAD_EXEC: std::sync::Mutex<Option<(String, Vec<String>)>> = std::sync::Mutex::new(None);
 pub mod snd989;
 pub mod spu2;
 pub mod rec;

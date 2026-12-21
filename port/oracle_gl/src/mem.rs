@@ -422,8 +422,11 @@ impl Mem {
         match loc {
             Loc::Hw(p) => self.hw_rd(p, n),
             Loc::Gs(o) if (o & !7) == 0x1000 => {
-                // CSR: FINISH and VSINT set, FIELD toggles per read.
-                self.gs_field ^= 0x2000;
+                // CSR: FINISH and VSINT set. FIELD flips once per vblank (`Cpu::vblank`), as the GS does in interlaced mode;
+                // DL_CSR_FIELD_OLD=1: it toggles on every read (old behaviour, which dropped 3D fields on the 60 Hz Shaar intro).
+                if csr_field_old() {
+                    self.gs_field ^= 0x2000;
+                }
                 (0x0000_000a | self.gs_field) as u64
             }
             Loc::Rom => 0,
@@ -1052,4 +1055,10 @@ impl Mem {
             || d & 0x8000 != 0;
         (intc, dmac)
     }
+}
+
+/// DL_CSR_FIELD_OLD=1: GS CSR.FIELD toggles on every read instead of once per vblank.
+pub fn csr_field_old() -> bool {
+    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OLD.get_or_init(|| std::env::var_os("DL_CSR_FIELD_OLD").is_some_and(|v| v == "1"))
 }

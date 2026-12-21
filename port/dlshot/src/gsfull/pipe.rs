@@ -365,8 +365,16 @@ pub fn raster(g: &mut Gs, f: &Field) {
         capture.main_fbp = Some(f.main_fbp);
     }
     let last1 = f.segs.iter().rposition(|s| s.1 == 1).map(|x| x as i64).unwrap_or(-1);
+    if let Some(capture) = g.capture.as_mut() {
+        capture.hud_start = None;
+    }
     let mut dl = f.downloads.iter();
     for (i, seg) in f.segs.iter().enumerate() {
+        if last1 >= 0 && i as i64 == last1 + 1 {
+            if let Some(capture) = g.capture.as_mut() {
+                capture.hud_start = Some(capture.prims.len());
+            }
+        }
         if seg.1 == PATH_DOWNLOAD {
             if let Some(&(madr, qwc)) = dl.next() {
                 g.download(madr, qwc);

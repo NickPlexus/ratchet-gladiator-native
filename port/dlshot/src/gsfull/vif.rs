@@ -346,6 +346,27 @@ impl Vif1 {
                         }
                     }
                 }
+                if self.buf.is_empty() {
+                    if let St::Unpack { cmd, imm, num, left } = self.st {
+                        if left <= end - i {
+                            if !self.pend.is_empty() {
+                                self.flush(vu);
+                            }
+                            let base = ((imm & 0x3ff) + if imm & 0x8000 != 0 { self.tops } else { 0 }) as usize;
+                            out.stats.unpack_fill += unpack_core(&w[i..i + left], cmd, imm, num, base,
+                                self.cl, self.wl, self.mode, self.mask, &mut self.row, &self.col, &mut vu.data);
+                            let last = i + left - 1;
+                            i += left;
+                            self.st = St::Idle;
+                            let rem = end - i;
+                            let pad = 3 - ((ph as usize + (last - at)) & 3);
+                            if self.unpack_from_tag && rem < 4 && rem == pad && rem > 0 {
+                                self.st = St::Pad(rem);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 match &mut self.st {
                     St::Idle => {
                         let code = w[i];
@@ -373,7 +394,8 @@ impl Vif1 {
                             continue;
                         }
                         out.seg(2);
-                        for &x in &w[i..i + take] {
+                        let prefix = if self.qn == 0 { 0 } else { (4 - self.qn).min(take) };
+                        for &x in &w[i..i + prefix] {
                             self.qw[self.qn] = x;
                             self.qn += 1;
                             if self.qn == 4 {
@@ -382,6 +404,18 @@ impl Vif1 {
                                 out.qs.push(q[0] as u128 | (q[1] as u128) << 32 | (q[2] as u128) << 64 | (q[3] as u128) << 96);
                                 out.stats.direct_qw += 1;
                             }
+                        }
+                        let mut chunks = w[i + prefix..i + take].chunks_exact(4);
+                        if let Some(q) = chunks.clone().last() {
+                            self.qw.copy_from_slice(q);
+                        }
+                        out.qs.extend(chunks.by_ref().map(|q| {
+                            q[0] as u128 | (q[1] as u128) << 32 | (q[2] as u128) << 64 | (q[3] as u128) << 96
+                        }));
+                        out.stats.direct_qw += ((take - prefix) / 4) as u64;
+                        for &x in chunks.remainder() {
+                            self.qw[self.qn] = x;
+                            self.qn += 1;
                         }
                         i += take;
                         if done {
@@ -756,9 +790,7 @@ fn copy_v4(src: &[u32], base: usize, num: usize, data: &mut [[u32; 4]]) {
     let mut k = 0usize;
     while k < num {
         let run = (num - k).min(1024 - a);
-        for (d, s) in data[a..a + run].iter_mut().zip(src[k * 4..(k + run) * 4].chunks_exact(4)) {
-            d.copy_from_slice(s);
-        }
+        data[a..a + run].as_flattened_mut().copy_from_slice(&src[k * 4..(k + run) * 4]);
         k += run;
         a = (a + run) & 0x3ff;
     }
@@ -774,6 +806,23 @@ fn unpack_core(src: &[u32], cmd: u32, imm: u32, num: u32, base: usize, cl: u32, 
     let usn = imm & 0x4000 != 0;
     let elems = vn as usize + 1;
     let (cl, wl) = (cl.max(1), wl.max(1));
+    if !masked && mode == 0 && cl == wl && vl == 0 {
+        if vn == 3 && src.len() >= num as usize * 4 {
+            copy_v4(src, base, num as usize, mem);
+            return 0;
+        }
+        if vn == 2 && src.len() >= num as usize * 3 {
+            for (k, s) in src[..num as usize * 3].chunks_exact(3).enumerate() {
+                let d = &mut mem[(base + k) & 0x3ff];
+                d[..3].copy_from_slice(s);
+                // V3 unpacks use V4 logic on hardware: W gets the next stream word (PCSX2 UNPACK_V4).
+                if !v3_old() {
+                    d[3] = src.get(k * 3 + 3).copied().unwrap_or(d[3]);
+                }
+            }
+            return 0;
+        }
+    }
     let mut fills = 0u64;
     let rd = |k: usize, e: usize| -> u32 {
         // element e of source vector k
@@ -794,6 +843,32 @@ fn unpack_core(src: &[u32], cmd: u32, imm: u32, num: u32, base: usize, cl: u32, 
             _ => 0,
         }
     };
+    if !masked && mode == 0 && wl <= cl {
+        for k in 0..num as usize {
+            let addr = (base + k + (k / wl as usize) * (cl - wl) as usize) & 0x3ff;
+            let dst = &mut mem[addr];
+            if vl == 3 {
+                let w = src.get(k / 2).copied().unwrap_or(0);
+                let v = (w >> ((k & 1) * 16)) & 0xffff;
+                *dst = [(v & 0x1f) << 3, ((v >> 5) & 0x1f) << 3, ((v >> 10) & 0x1f) << 3, ((v >> 15) & 1) << 7];
+            } else {
+                match vn {
+                    0 => *dst = [rd(k, 0); 4],
+                    1 => { let (x, y) = (rd(k, 0), rd(k, 1)); *dst = [x, y, x, y]; }
+                    2 => {
+                        dst[0] = rd(k, 0);
+                        dst[1] = rd(k, 1);
+                        dst[2] = rd(k, 2);
+                        if !v3_old() {
+                            dst[3] = rd(k, 3);
+                        }
+                    }
+                    _ => *dst = [rd(k, 0), rd(k, 1), rd(k, 2), rd(k, 3)],
+                }
+            }
+        }
+        return 0;
+    }
     let mut sk = 0usize; // source vector index
     for k in 0..num {
         let cyc = k % wl;
@@ -810,6 +885,9 @@ fn unpack_core(src: &[u32], cmd: u32, imm: u32, num: u32, base: usize, cl: u32, 
                 for e in 0..elems {
                     dv[e] = rd(sk, e);
                 }
+                if vn == 2 {
+                    dv[3] = rd(sk, 3);
+                }
                 match vn {
                     0 => dv = [dv[0]; 4],
                     1 => dv = [dv[0], dv[1], dv[0], dv[1]],
@@ -822,7 +900,7 @@ fn unpack_core(src: &[u32], cmd: u32, imm: u32, num: u32, base: usize, cl: u32, 
         }
         let dst = &mut mem[addr];
         for e in 0..4usize {
-            if vn == 2 && e == 3 && vl != 3 && !fill {
+            if vn == 2 && e == 3 && vl != 3 && !fill && v3_old() {
                 continue;
             }
             let m = if masked || fill { (mask >> (cyc.min(3) * 8 + e as u32 * 2)) & 3 } else { 0 };
@@ -846,4 +924,10 @@ fn unpack_core(src: &[u32], cmd: u32, imm: u32, num: u32, base: usize, cl: u32, 
     }
 
     fills
+}
+
+/// DL_VIF_V3_OLD=1: old behaviour, V3 unpacks leave the W lane untouched.
+fn v3_old() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DL_VIF_V3_OLD").is_some_and(|v| v == "1"))
 }

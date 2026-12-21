@@ -5393,7 +5393,7 @@ pub(crate) unsafe fn run(vu: &mut Vu1, entry: usize, top: u32, itop: u32, sink: 
             i1 = (i3.wrapping_add(0x5)) & 0xffff;
             // 2470
             let u = _mm_sub_ps(cl!(f1), cl!(f18));
-            jt = ((hzo as usize) * 8) & 0x3ff8;
+            jt = ((i1 as usize) * 8) & 0x3ff8;
             i15 = (1168);
             f14 = u;
             m_2470_0 = u;

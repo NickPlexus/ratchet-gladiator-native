@@ -1,113 +1,230 @@
-# Ratchet: Gladiator for Windows
+<p align="center">
+  <img src="docs/img/banner_dreadzone.png" alt="Ratchet: Gladiator — native PC port of the PAL release" width="100%">
+</p>
 
-An unofficial native PC port of the European PS2 release of *Ratchet: Gladiator*, known as *Ratchet: Deadlocked* in North America. Play through the campaign from your original disc image with mouse and keyboard or a gamepad, widescreen HUD placement, and persistent saves.
+<p align="center">
+  <b>An unofficial native Windows port of the European PS2 release of <i>Ratchet: Gladiator</i></b><br>
+  (known as <i>Ratchet: Deadlocked</i> in North America). Runs from your own disc image.
+</p>
 
-## Install and play
+<p align="center">
+  <a href="../../releases/download/v2026.12.21/GladiatorPC-Setup-2026.12.21.exe"><b>⬇ Download the installer (v2026.12.21)</b></a>
+  &nbsp;·&nbsp; <a href="#-system-requirements">Requirements</a>
+  &nbsp;·&nbsp; <a href="#-gallery">Gallery</a>
+  &nbsp;·&nbsp; <a href="#-known-issues">Known issues</a>
+  &nbsp;·&nbsp; <a href="README.ru.md">Русская версия</a>
+</p>
 
-1. Download [GladiatorPC-Setup-2026.12.16.3.exe](../../releases/download/v2026.12.16.3/GladiatorPC-Setup-2026.12.16.3.exe) and run it.
-2. Select your original PAL ISO of **Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)**, disc ID **SCES-53285**.
-3. Pick a new installation folder and click **Install**. Windows may ask for administrator approval if you use Program Files. Wait for verification and copying to finish.
-4. Choose **Close and Play** when setup finishes, or open **Ratchet꞉ Gladiator** from the desktop shortcut. The game uses the verified ISO copy in the installation folder.
+<img src="docs/img/divider_dreadzone.png" width="100%" alt="">
 
-You need Windows 10/11 x64 and a Direct3D 12 or Vulkan GPU. Allow at least 6 GB on the destination drive plus temporary space for setup and the download. Supply your own disc image and keep a backup if you plan to use it outside the port.
+## ⚡ Quick start
 
-[Current release and checksums](https://github.com/NickPlexus/ratchet-gladiator-native/releases/latest) · [Gameplay screenshots](#screenshots) · [Инструкция на русском](README.ru.md)
+> You only need this section to play.
 
-![Ratchet: Gladiator Windows installer with ISO and installation folder selection](docs/img/windows-installer.png)
+1. **Download** [GladiatorPC-Setup-2026.12.21.exe](../../releases/download/v2026.12.21/GladiatorPC-Setup-2026.12.21.exe) and run it.
+2. **Pick your ISO**: *Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)*, disc ID **SCES-53285**. Other regions are not supported yet.
+3. **Pick an empty folder** and press **Install**. Setup checks the image and copies it into the game folder.
+4. Press **Close and Play**, or start **Ratchet꞉ Gladiator** from the desktop shortcut later.
 
-## What changed in December
+**New in v2026.12.21:**
 
-The current release brings the PAL build together in a single Windows installer. It supports six installer languages, adds **Close and Play** at the end of setup, and opens a centered logo while the game starts from its desktop shortcut. The December game build widens both Station co-op views, separates player input, and keeps armory and robot-shop layouts steadier during short gaps in frame detection.
+- **True widescreen at any window shape** (Hor+): 4:3, 16:9, 21:9, 32:9 and wider. You see more at the sides, and objects no longer vanish at the screen edges. Details and screenshots: [docs/WIDESCREEN.md](docs/WIDESCREEN.md).
+- **In-engine cutscenes at 60 Hz** no longer flash empty frames (fixed on the Shaar arrival and the Vox scene).
+- **Glass is back**: the Station hub glass floor, Kronos platforms and other glass surfaces no longer disappear with the camera angle.
 
-The PAL recompiler gained coverage across several later campaign levels, including Orxon, Torval, Stygia and Ghost Station. In a matched Orxon development replay, median guest speed rose from **23.7 to 51.7 fields per second**. Captures, test conditions and remaining rendering issues are documented in the [December 12–17 development notes](docs/CHANGELOG-2026.12.16.md).
+The game no longer needs the Microsoft Visual C++ Redistributable.
 
-## Playable features
+<p align="center">
+  <img src="docs/img/windows-installer.png" alt="Installer: ISO and installation folder selection" width="70%">
+</p>
 
-| Area | What the preview provides |
-| --- | --- |
-| Campaign | Cold boot from the PAL disc, story levels, arena challenges, shops, in-engine scenes and prerecorded movies. The campaign has been completed in development builds. |
-| Local co-op | DreadZone Station has two full-width views. With one controller, P1 uses keyboard and mouse and P2 uses the controller. With two connected controllers, both are assigned automatically on Station. One wired DualShock 4 was used in development testing. Two physical controllers still need a pass on the packaged preview. |
-| Local multiplayer | Development playtests have covered local maps and matches. The packaged build has limited multiplayer test coverage. |
-| Display | PAL 60 Hz mode and a 16:9 presentation with widescreen HUD placement. Borderless mode and per-monitor selection are available. |
-| Input | Keyboard and mouse, SDL2 controllers, mouse release and recapture, and support for analog sticks and triggers. |
-| Saves | The virtual memory card and its backup are under `%APPDATA%\Gladiator\saves`. This folder is separate from the install directory. |
-| Diagnostics | `F10` toggles current and average output FPS and game speed. Logs and field-by-field P1 input recordings support comparisons between builds. |
+<img src="docs/img/divider_dreadzone.png" width="100%" alt="">
 
-For routine play, the desktop shortcut opens the game with the installed ISO and the game icon. When trying another build, use a fresh install folder and keep the save folder listed above. A full opening, scrolling and closing pass through both shops is still pending on the packaged build.
+## 🖥 System requirements
 
-## Screenshots
+| | **Recommended** (developer's PC, the reference for testing) | **Lowest tested** |
+| --- | --- | --- |
+| OS | Windows 10 / 11, 64-bit | Windows 11, 64-bit |
+| CPU | Intel Core i5-10400F or AMD Ryzen 5 3600 | Intel Pentium Gold 6500Y (laptop) |
+| GPU | AMD Radeon RX 5700 XT or NVIDIA GeForce RTX 2070 Super / RTX 3060, Direct3D 12 or Vulkan | Intel UHD Graphics 615 |
+| RAM | 16 GB | 16 GB |
+| Disk | 6 GB free on the install drive, plus room for the installer | same |
+| Result | The whole campaign is playable. Busy scenes can still drop below 60 FPS (see [Known issues](#-known-issues)). | Starts and runs, but at 20–30 FPS and 35–60 % game speed, with long pauses during movies. Not playable, useful only as a floor. |
 
-Screenshots from Windows development builds cover arena training, the campaign, local co-op and multiplayer.
+The game is a PS2 title translated to native code, so a fast CPU core matters more than a powerful GPU. Integrated graphics are fine for menus but not for gameplay.
+
+<img src="docs/img/divider_dreadzone.png" width="100%" alt="">
+
+## 📸 Gallery
+
+Current build, with the widescreen HUD:
 
 | | |
 | --- | --- |
+| ![DreadZone Station hub, glass walkway](docs/img/station_hub_glass.webp) | ![DreadZone Station hub and the dome](docs/img/station_hub_dome.webp) |
+| ![Dropship arriving at the Temple of Shaar](docs/img/shaar_dropship.webp) | ![Temple of Shaar overview](docs/img/shaar_temple_overview.webp) |
+| ![Jetpack troopers on Shaar](docs/img/shaar_troopers.webp) | ![The temple gate on Shaar](docs/img/shaar_temple_gate.webp) |
+
+Earlier development builds (older HUD):
+
+| | |
+| --- | --- |
+| ![Local split-screen co-op](docs/img/coop_splitscreen.webp) | ![Local multiplayer match](docs/img/multiplayer.webp) |
+| ![Boss fight on Sarathos](docs/img/sarathos_boss.webp) | ![Ratchet and Clank in an in-engine cutscene](docs/img/cutscene_ratchet_clank.webp) |
 | ![Arena training](docs/img/arena_training.webp) | ![Magma Cannon in the arena](docs/img/arena_magma_cannon.webp) |
-| ![Ratchet and Clank in an in-engine cutscene](docs/img/cutscene_ratchet_clank.webp) | ![Sarathos jetpack troopers](docs/img/sarathos_jetpacks.webp) |
-| ![Boss fight on Sarathos](docs/img/sarathos_boss.webp) | ![Local split-screen co-op](docs/img/coop_splitscreen.webp) |
-| ![Local multiplayer match](docs/img/multiplayer.webp) | ![B6-Obliterator combat on Sarathos](docs/img/sarathos_combat.webp) |
+| ![Sarathos jetpack troopers](docs/img/sarathos_jetpacks.webp) | ![B6-Obliterator combat on Sarathos](docs/img/sarathos_combat.webp) |
 
-## How the port works
+<img src="docs/img/divider_dreadzone.png" width="100%" alt="">
 
-The runtime grew from [rac-rs](https://github.com/AsobiCodes/rac-rs) and runs the PAL game program using static recompilation with interpreter fallback. It boots from the disc image and implements the disc, virtual memory card, input and sound services needed by the game. Ahead-of-time compiled blocks are checked against the loaded overlay before use. VU programs, GS packets, and frame timing have separate profiling paths, so output FPS and simulation speed can be measured independently.
+## 🎮 What works
 
-The GPU renderer uses wgpu with Direct3D 12 or Vulkan. It implements GS blending, palette and texture sampling, render-target reads, depth and destination-alpha tests. The Direct3D 12 shadow path uses rasterizer-ordered views to preserve draw order. The [graphics configuration reference](docs/BUILD.md#3-run) covers internal resolution, MSAA, anisotropic filtering, borderless mode and monitor selection.
+| Area | Status |
+| --- | --- |
+| **Campaign** | Boots straight from the PAL disc: story levels, arena challenges, shops, in-engine scenes and prerecorded movies. The campaign has been completed start to finish in development builds. |
+| **Speed** | Every single-player planet runs as compiled native code: DreadZone Station, Catacrom, Sarathos, Kronos, Shaar, Valix, Orxon, Torval, Stygia, Maraxus, Ghost Station and the final level. The game runs in its 60 Hz mode. |
+| **Display** | Hor+ widescreen at any window shape, 4:3 to 32:9 and wider ([details](docs/WIDESCREEN.md)), with the HUD anchored to the screen edges, borderless full screen, monitor selection, internal resolution scaling, MSAA and anisotropic filtering. |
+| **Input** | Keyboard and mouse, SDL2 gamepads (tested with a wired DualShock 4), analog sticks and triggers, mouse release and recapture. |
+| **Local co-op** | DreadZone Station shows two full-width views. One controller: P1 on keyboard and mouse, P2 on the controller. Two controllers are assigned automatically on Station. |
+| **Local multiplayer** | Maps and matches were played in development builds; the packaged build has limited test coverage. |
+| **Sound** | The game's own 989snd and astrm drivers: music, effects and voice as on the console. |
+| **Saves** | A virtual memory card with a backup in `%APPDATA%\Gladiator\saves`, separate from the install folder, so reinstalling never touches your progress. |
+| **Texture packs** | PCSX2-format replacement packs load from a `replacements` folder next to the game. See the [community HD pack](https://github.com/NickPlexus/ratchet-gladiator-native/releases/download/v2026.11.30.1/replacements-hd-pack.zip). |
+| **Languages** | All five languages of the PAL disc. A Russian edition is documented in [docs/RUSSIAN.md](docs/RUSSIAN.md). |
 
-The port loads PCSX2-format texture replacements from a `replacements` folder next to the game or from `DL_PCSX2_HD_DIR`. A separate [community texture pack archive](https://github.com/NickPlexus/ratchet-gladiator-native/releases/download/v2026.11.30.1/replacements-hd-pack.zip) is available. The [December 14 mipmap experiment](https://github.com/NickPlexus/ratchet-gladiator-native/releases/tag/v2026.12.14-hd2) is an archived executable for the December 13.1 build.
+<img src="docs/img/divider_dreadzone.png" width="100%" alt="">
 
-The original 989snd and astrm components handle sound. Sustained slow fields can still starve the audio queue. The FPS and game-speed counters help distinguish a renderer that delivers fewer frames from a simulation that is running below full speed.
+## ⌨ Controls
 
-## Related projects
+| Action | Keyboard and mouse | Gamepad |
+| --- | --- | --- |
+| Move / camera | W A S D / mouse | left stick / right stick |
+| Fire (R1) | Left mouse | R1 / RB |
+| Jump (✕) | Space | ✕ / A |
+| Square (□) | E | □ / X |
+| Circle (○) | C | ○ / B |
+| Weapon select (△) | Q or right mouse | △ / Y |
+| L1 / L2 / R2 | Left Shift / Left Ctrl / F | L1 / L2 / R2 |
+| L3 / R3 | R / mouse wheel (scroll) | stick clicks |
+| D-pad | Arrow keys | D-pad |
+| Start (pause) / Select | Enter or Esc / Tab | Start / Select |
+| Show FPS and game speed | F10 | — |
+| Release / recapture the mouse | F11 | — |
+| Quit | Alt+F4 | — |
+
+<img src="docs/img/divider_dreadzone.png" width="100%" alt="">
+
+## 🛠 Settings, saves and logs
+
+The desktop shortcut works without any setup. Advanced options are environment variables read at start-up:
+
+| Variable | What it does |
+| --- | --- |
+| `DL_RENDER_SCALE` | Internal resolution multiplier. |
+| `DL_MSAA`, `DL_ANISO` | Anti-aliasing samples and anisotropic filtering. On a weak GPU try `DL_MSAA=1`. |
+| `DL_BORDERLESS`, `DL_MONITOR` | Borderless full screen and which monitor to use. |
+| `DL_DISPLAY_GAIN` | Brightness of dark areas (`1` = original). |
+| `DL_MOUSE` | Mouse sensitivity. |
+| `DL_NO_MOVIES` | `1` skips prerecorded movies. |
+| `DL_PCSX2_HD_DIR` | Folder with a PCSX2-format texture pack. |
+| `DL_DATA_DIR` | Where saves and logs go (default `%APPDATA%\Gladiator`). |
+
+The full list is in [docs/BUILD.md](docs/BUILD.md#3-run).
+
+| What | Where |
+| --- | --- |
+| Saves and their backup | `%APPDATA%\Gladiator\saves` |
+| Logs of the last run | `%APPDATA%\Gladiator\dl-play.log` and `dl-play.err` |
+| Input recording of the last run (P1) | `%APPDATA%\Gladiator\dl-play.pad` |
+
+To try another build, install it into a fresh folder. Saves stay where they are.
+
+<img src="docs/img/divider_dreadzone.png" width="100%" alt="">
+
+## 🩺 Troubleshooting
+
+| Problem | What to do |
+| --- | --- |
+| `VCRUNTIME140.dll` was not found (versions before v2026.12.21) | Update to the current release, or install the [Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe). |
+| Setup rejects the ISO | Only the European PAL disc **SCES-53285** is supported. Make a clean 1:1 image of your disc; patched or other-region images will not pass verification. |
+| Short freezes the first time a scene or effect appears | The GPU is preparing shaders on the fly. A shader cache is being worked on. |
+| Low FPS or stutter | Press **F10**. If *speed* is below 100 %, the CPU cannot keep up; if only *FPS* is low, lower `DL_RENDER_SCALE` or `DL_MSAA`. |
+| Sound crackles or drops out | Happens during long slow stretches; it recovers once the game is back to full speed. |
+| The mouse is stuck in the window | Press **F11**. |
+| Anything else | Copy `dl-play.log` and `dl-play.err` **before** starting the game again and [open an issue](../../issues). |
+
+<img src="docs/img/divider_dreadzone.png" width="100%" alt="">
+
+## 🐞 Known issues
+
+Being fixed now:
+
+- **Objects at the sides flicker or get clipped in some in-engine cutscenes**, such as the arrival on Torval. Gameplay uses the wide view; some cutscene cameras still cull as if the screen were 4:3.
+- **Wide screens and menus:** the weapon menu is stretched for the first seconds after it opens; the full map and the minimap are not adapted to widescreen yet.
+- **Robot rails** have not been rechecked after the glass fix and may still disappear at some camera angles.
+
+Also open:
+
+- **Split-screen:** the lower Station view can lose geometry or HUD between frames; the P2 vendor prompt may show without text. Co-op beyond Station needs more testing.
+- **Performance:** busy scenes can drop below 60 FPS even on the recommended PC, and the first appearance of a new effect can stutter. Profiling and a shader cache are next.
+- **Menus and subtitles:** some overlay clipping and subtitle timing issues remain.
+
+The plan is in the [roadmap](docs/ROADMAP.md); reproducible captures are listed in [rendering notes](docs/preview-2026.12.16/RENDERING.md).
+
+<img src="docs/img/divider_dreadzone.png" width="100%" alt="">
+
+## 📝 Reporting a bug
+
+Please include:
+
+1. The release (for example `v2026.12.21`), your CPU, GPU and Windows version.
+2. The planet or challenge, and what you did right before the problem.
+3. For stutter: the F10 counters or a short recording.
+4. For controllers: how each pad is connected and which player it is.
+5. `dl-play.log` and `dl-play.err` from `%APPDATA%\Gladiator`, copied before you restart the game.
+
+[Open an issue](../../issues) · [Controllers and co-op notes](docs/preview-2026.12.16/CONTROLLERS.md) · [Rendering notes](docs/preview-2026.12.16/RENDERING.md) · [Packaging and verification](docs/preview-2026.12.16/PACKAGING.md)
+
+<img src="docs/img/divider_dreadzone.png" width="100%" alt="">
+
+## ⚙ How the port works
+
+- **The game program.** The PAL game code (MIPS R5900) is translated ahead of time into Rust, separately for the main program and for every level overlay. Compiled blocks are checked against the overlay actually loaded before they run, with an interpreter as a fallback. The runtime grew from [rac-rs](https://github.com/AsobiCodes/rac-rs).
+- **The console around it.** The port boots from the disc image and provides the disc, memory card, controller and sound services the game expects. Small guest hooks switch the game to its 60 Hz mode and adapt the HUD to widescreen.
+- **Graphics.** VU1 geometry programs are compiled to native code as well. The GS output goes to a wgpu renderer (Direct3D 12 or Vulkan) that implements PS2 blending, palettes, render-target reads, depth and destination-alpha tests; the Direct3D 12 shadow path uses rasterizer-ordered views to keep draw order. A software GS renderer is kept as a reference for comparisons.
+- **Sound.** The disc's own 989snd and astrm drivers run in their own thread, with a small output reserve and speed control.
+- **Testing.** Every run records the player's input, so a problem can be replayed field by field and compared between builds, against the software renderer and against PCSX2.
+
+What changed in December: a single Windows installer in six languages with **Close and Play**, wider Station co-op views with separate input, compiled code for the later campaign levels (on Orxon the median game speed in a matched replay rose from **23.7 to 51.7 fields per second**). Details: [December 12–17 notes](docs/CHANGELOG-2026.12.16.md).
+
+<img src="docs/img/divider_dreadzone.png" width="100%" alt="">
+
+## 🔗 Related projects
 
 | Project | Focus |
 | --- | --- |
-| This port | Windows build for the PAL Gladiator disc, Rust runtime, wgpu, and a ready-to-run installer. |
-| [OpenRAC](https://github.com/OpenRAC/OpenRAC) and [rac4-decomp](https://github.com/OpenRAC/rac4-decomp) | The upstream tooling and matching decompilation project. We use its function and overlay research to identify PAL code. |
-| [Zach's Deadlocked playtest](https://github.com/hdglifezach/openrac-deadlocked) | The NTSC-U playtest hub. Its instructions build locally from the North American disc. The [runtime branch](https://github.com/hdglifezach/OpenRAC/tree/rac4-bootcamp-wip) contains the code changes. |
+| **This port** | Windows build for the PAL Gladiator disc: Rust runtime, wgpu renderer, ready-to-run installer. |
+| [OpenRAC](https://github.com/OpenRAC/OpenRAC) and [rac4-decomp](https://github.com/OpenRAC/rac4-decomp) | Tooling and the matching decompilation. Their function and overlay research helps us identify PAL code. |
+| [Zach's Deadlocked playtest](https://github.com/hdglifezach/openrac-deadlocked) | A North American (NTSC-U) playtest built on OpenRAC; [runtime branch](https://github.com/hdglifezach/OpenRAC/tree/rac4-bootcamp-wip). |
 
-These are separate projects. Each has its own supported disc, build workflow and issue tracker. For our side-by-side technical review see [External renderer and playtest research](docs/OPENRAC-REVIEW.md).
+These are separate projects with their own supported discs, build steps and issue trackers. Our side-by-side review: [docs/OPENRAC-REVIEW.md](docs/OPENRAC-REVIEW.md).
 
-## Controls
-
-| Action | Key or device |
-| --- | --- |
-| Move / camera | WASD / mouse |
-| Jump / fire | Space / left mouse |
-| Square / Circle | E / C |
-| Triangle | Q or right mouse |
-| L1 / L2 / R2 / L3 / R3 | Shift / Ctrl / F / R / mouse wheel |
-| D-pad / Start / Select | Arrow keys / Enter or Esc / Tab |
-| Toggle mouse capture / quit | F11 / Alt+F4 |
-| Toggle FPS and speed | F10 |
-
-## Known issues and priorities
-
-- **Rendering.** Some in-engine scenes still show colored or grey artifacts, including the arrival on Shaar. Transparent surfaces on Station can disappear with camera angle. Some world objects disappear at the edges of widescreen views.
-- **Split-screen.** The lower Station view can lose geometry or HUD between adjacent frames. The vendor prompt may show its frame without text for P2. Co-op layout and automatic routing need validation beyond Station.
-- **Performance and audio.** Busy scenes and some quiet camera angles can produce long output gaps and audio dropouts. The current preview does not guarantee steady 60 FPS. Background HD loading and frame reprojection remain experimental.
-- **Menus and subtitles.** Shop-layout stabilization still needs verification. Some overlay clipping and subtitle timing issues remain.
-
-Next up are split-screen draw ordering, smoother frame pacing, cutscene and transparency fixes, and more detailed Windows graphics settings. [Roadmap](docs/ROADMAP.md)
-
-## Contribute or report a bug
-
-Include the release, GPU and renderer, level or challenge, and the last action before the issue. For stutters, include the FPS and speed counters or a short recording. For controller issues, include how each pad was connected, player number, and whether reconnecting changed anything. The installed launcher saves `dl-play.log` and `dl-play.err` in `%APPDATA%\Gladiator`. Copy the logs before reopening the game so they capture the affected run.
-
-- [Controller routing and guest pad reports](docs/preview-2026.12.16/CONTROLLERS.md)
-- [Rendering issues and reproducible captures](docs/preview-2026.12.16/RENDERING.md)
-- [Packaging and verification](docs/preview-2026.12.16/PACKAGING.md)
-- [Build from source](docs/BUILD.md) · [Localization notes](docs/RUSSIAN.md)
-- [Issue tracker](../../issues)
-
-## Source map and credits
+## 🗂 Source map
 
 | Path | Role |
 | --- | --- |
 | `port/oracle_gl` | EE and IOP runtime, guest hooks, disc and memory card services |
-| `port/dlshot` | Windows player, input, software and GPU renderers, replay and capture |
+| `port/dlshot` | Windows player, input, GPU and software renderers, replay and capture |
 | `port/gen_gl` | Generated PAL recompilation code |
 | `port/iop989` | Sound driver test bench |
 | `port/tools` | Level compilation, mapping and analysis helpers |
+| `launcher` | Installer and launcher |
 
-Thanks to rac-rs for the runtime foundation, OpenRAC and rac4-decomp for tooling and matching work, PCSX2 for reference behavior, and the community HD texture pack contributors. The [PS4 work](https://github.com/NickPlexus/ratchet-deadlocked-gladiator-ps4) is tracked separately.
+Build it yourself: [docs/BUILD.md](docs/BUILD.md).
 
-Unofficial fan project. Ratchet & Clank and Ratchet: Gladiator belong to their respective rights holders. [GPL-3.0](LICENSE).
+## 🙏 Credits
+
+Thanks to rac-rs for the runtime foundation, OpenRAC and rac4-decomp for tooling and matching work, PCSX2 for reference behaviour, and the HD texture pack contributors. The [PS4 work](https://github.com/NickPlexus/ratchet-deadlocked-gladiator-ps4) is tracked separately.
+
+<img src="docs/img/divider_dreadzone.png" width="100%" alt="">
+
+<p align="center"><sub>Unofficial fan project, not affiliated with Sony Interactive Entertainment or Insomniac Games. Ratchet &amp; Clank and Ratchet: Gladiator belong to their respective rights holders. No game data is included: you need your own disc. Code licensed under <a href="LICENSE">GPL-3.0</a>.</sub></p>

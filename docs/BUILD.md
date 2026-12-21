@@ -4,7 +4,7 @@ You need your own disc image of **Ratchet: Gladiator (Europe, Australia) (En,Fr,
 
 ## Just play
 
-For a ready-to-play Windows installation, follow the [EXE installer instructions](../README.md#install-and-play). This guide builds the Windows player and replay tools from the public source tree. See the [release build notes](preview-2026.12.16/PACKAGING.md#source-and-build) for the source coverage of the packaged executable.
+For a ready-to-play Windows installation, follow the [EXE installer instructions](../README.md#-quick-start). This guide builds the Windows player and replay tools from the public source tree. See the [release build notes](preview-2026.12.16/PACKAGING.md#source-and-build) for the source coverage of the packaged executable.
 
 ## 1. Tools
 

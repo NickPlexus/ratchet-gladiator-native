@@ -579,7 +579,7 @@ impl Gs {
         ((bp * 256 + page * 8192 + luts().0[((y % 32) * 64 + x % 64) as usize]) & 0x3f_ffff) as usize
     }
 
-    fn a16(bp: u32, bw: u32, x: u32, y: u32) -> usize {
+    pub(crate) fn a16(bp: u32, bw: u32, x: u32, y: u32) -> usize {
         let page = (y / 64) * bw + x / 64;
         ((bp * 256 + page * 8192 + luts().1[((y % 64) * 64 + x % 64) as usize]) & 0x3f_ffff) as usize
     }
@@ -590,7 +590,7 @@ impl Gs {
     }
 
     /// Nibble address.
-    fn a4(bp: u32, bw: u32, x: u32, y: u32) -> usize {
+    pub(crate) fn a4(bp: u32, bw: u32, x: u32, y: u32) -> usize {
         let page = (y / 128) * (bw / 2).max(1) + x / 128;
         ((bp * 512 + page * 16384 + luts().3[((y % 128) * 128 + x % 128) as usize]) & 0x7f_ffff) as usize
     }

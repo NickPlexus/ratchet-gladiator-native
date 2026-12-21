@@ -121,6 +121,32 @@ pub struct Kernel {
     pub trace: HashMap<u32, u32>,
     pub stops: HashSet<u32>,
     pub rules_w32r: HashMap<u32, Vec<(usize, u32, u32)>>,
+    /// `hudmesh PC HADDR`: the level's HUD mesh draw (a0 mesh, a1 x, a2 y, f13 y scale) is tuned for the 448-line PAL screen;
+    /// HADDR holds the game's screen height (448 PAL, 416 on the NTSC path). Scale the mesh by H/448 and keep the 4096 px wrap
+    /// bias of far origins (radar bezel, full map frame: |y| >= 2048 relies on the 16-bit GS coordinate wrap) unscaled.
+    pub rules_hudmesh: HashMap<u32, u32>,
+    /// `scenetick PC LUI ADDIU`: the level's in-engine scene sequencer: +1 per game frame to its scene frame counter (+0x74),
+    /// ended by the length (+0x80, halfword) authored in 50 Hz frames; its page timer (+0x78) already follows the video mode.
+    /// Holds +0x74 on some frames so it advances 50 / field_hz per frame. The struct base is decoded from the function's
+    /// own `lui` (PC+LUI) and `addiu` (PC+ADDIU).
+    pub rules_scenetick: HashMap<u32, (u32, u32)>,
+    pub scene_acc: f64,
+    /// `horplus PC LUI ADDIU`: the level's camera FOV setup (struct from `lui`/`addiu` at PC+LUI / PC+ADDIU). The game's
+    /// widescreen option keeps the 4:3 horizontal FOV (+0xb0) and narrows the vertical one (+0xb4 /= 4/3, Vert-); widen +0xb0
+    /// by the window's aspect / (4/3) instead and keep the vertical FOV of 4:3 (Hor+, `horplus_begin`/`horplus_end`).
+    /// DL_HORPLUS=0 turns it off.
+    pub rules_horplus: HashMap<u32, (u32, u32)>,
+    /// `titledemo PC`: the front end's movie index map (PAL 0x4e3a20). The title cycle's third step (queue 0x23a900 = 3)
+    /// plays the attract demo (movie 1) only in 4:3; in the game's widescreen mode it repeats the title (movie 0).
+    /// Asks for the demo in widescreen too, without "Press START" over it (mode 0x21db58 = 0) as in 4:3. DL_TITLE_DEMO=0: off.
+    pub rules_titledemo: HashSet<u32>,
+    /// horplus is running the camera function itself (its nested entry runs plain)
+    pub horplus_busy: bool,
+    /// Wide view (DL_WIDEVIEW, on by default): +0xb0 stays wide after the camera function. Recent (game value, wide value)
+    /// pairs, so a +0xb0 that still holds a wide value we wrote (or one the game saved and put back) maps back to the game's.
+    pub horplus_pairs: [(u32, u32); 8],
+    pub horplus_next: usize,
+    pub horplus_calls: u32,
     pub pads: Vec<(u64, u64, u16)>,
     pub hooked: Vec<bool>,
     pub next_vb: u64,
@@ -208,6 +234,18 @@ pub fn read_hooks(t: &str, k: &mut Kernel, hooked: &mut [bool]) {
             }
             // w32r PC REGNO OFF VAL: store VAL at (register REGNO + OFF)
             "w32r" => k.rules_w32r.entry(pc).or_default().push((w[2].parse().unwrap(), h(w[3]), h(w[4]))),
+            "hudmesh" => {
+                k.rules_hudmesh.insert(pc, h(w[2]));
+            }
+            "titledemo" => {
+                k.rules_titledemo.insert(pc);
+            }
+            "horplus" => {
+                k.rules_horplus.insert(pc, (h(w[2]), h(w[3])));
+            }
+            "scenetick" => {
+                k.rules_scenetick.insert(pc, (h(w[2]), h(w[3])));
+            }
             "trace" => {
                 k.trace.insert(pc, w[2].parse().unwrap());
             }
@@ -322,11 +360,20 @@ pub fn syscall(c: &mut Cpu, k: &mut Kernel, pc: u32) -> bool {
         0x3c => {
             let top = if a1 == u32::MAX { 0x0200_0000 } else { a1.wrapping_add(a2) };
             if a3 != 0 {
-                c.mem.wr32(a3, 1);
-                c.mem.wr32(a3 + 4, a3 + 0x10);
-                let arg0 = format!("cdrom0:\\{};1\0", crate::ver::disc().boot_file());
-                for (i, b) in arg0.bytes().enumerate() {
-                    c.mem.wr8(a3 + 0x10 + i as u32, b);
+                // argv[0] the boot path; DL_BOOT_ARGS (separated by U+001F or |): the arguments of a LoadExecPS2 restart
+                let extra: Vec<String> = std::env::var("DL_BOOT_ARGS").ok().filter(|v| !v.is_empty()).map(|v| v.split(['\u{1f}', '|']).map(str::to_owned).collect()).unwrap_or_default();
+                let mut args = vec![format!("cdrom0:\\{};1", crate::ver::disc().boot_file())];
+                args.extend(extra);
+                let n = args.len() as u32;
+                c.mem.wr32(a3, n);
+                let mut at = a3 + 4 + 4 * n + 0xc & !0xf;
+                at = at.max(a3 + 0x10);
+                for (i, s) in args.iter().enumerate() {
+                    c.mem.wr32(a3 + 4 + 4 * i as u32, at);
+                    for b in s.bytes().chain(std::iter::once(0)) {
+                        c.mem.wr8(at, b);
+                        at += 1;
+                    }
                 }
             }
             c.s(28, a0 as u64);
@@ -442,7 +489,37 @@ pub fn syscall(c: &mut Cpu, k: &mut Kernel, pc: u32) -> bool {
             let v = k.sif_reg.get(&a0).copied().unwrap_or(0);
             (if a0 == 4 { v | 0x7_0000 } else { v }) as i64
         }
+        // kCopyBytes(dst, src, n) into kernel memory: the LoadExecPS2 wrapper puts the program and argv there (the base its
+        // GetSyscallHandler-like call returns, 0 here); only the kernel area below 0x80000 is written.
+        0x5a => {
+            if a0 < 0x8_0000 && a2 <= 0x8_0000 - a0 {
+                for i in 0..a2 {
+                    let b = c.mem.rd8(a1.wrapping_add(i));
+                    c.mem.wr8(a0 + i, b);
+                }
+            }
+            0
+        }
         0x04 | 0x06 | 0x07 => {
+            if n.unsigned_abs() == 6 {
+                // LoadExecPS2(file, argc, argv): the PAL game restarts its own program to leave a level (argv "BOPT=…", …)
+                let rd_str = |c: &mut Cpu, a: u32| -> String {
+                    let mut s = Vec::new();
+                    for i in 0..256 {
+                        match c.mem.rd8(a.wrapping_add(i)) {
+                            0 => break,
+                            b => s.push(b),
+                        }
+                    }
+                    String::from_utf8_lossy(&s).into_owned()
+                };
+                let file = rd_str(c, a0);
+                let args: Vec<String> = (0..a1.min(16)).map(|i| { let p = c.mem.rd32(a2 + 4 * i); rd_str(c, p) }).collect();
+                eprintln!("LoadExecPS2 {file:?} {args:?}");
+                if let Ok(mut g) = crate::LOAD_EXEC.lock() {
+                    *g = Some((file, args));
+                }
+            }
             c.stop = Some(format!("game called Exit/LoadExecPS2/ExecPS2 ({n:#x}) at {pc:08x} a0 {a0:08x} a1 {a1:08x} a2 {a2:08x}"));
             0
         }
@@ -544,46 +621,74 @@ pub fn boot(iso_path: &str, stubs_path: &str, extra_hooks: Option<&str>) -> Resu
 /// from the interpreter and from the dispatcher in front of compiled code). True: the pc was handled (no instruction runs).
 pub fn stub(c: &mut Cpu, pc: u32) -> bool {
     let Some(mut k) = c.cold.take() else { return false };
+    if let Some(hp) = horplus_begin(c, &mut k, pc) {
+        // Run the camera function with the widened horizontal FOV. DL_WIDEVIEW=0: give the game its own value back after it.
+        k.horplus_busy = true;
+        c.cold = Some(k);
+        let ra = c.g(31) as u32;
+        crate::hs::call(c, pc, ra);
+        if let Some(k) = c.cold.as_mut() {
+            k.horplus_busy = false;
+        }
+        horplus_end(c, hp);
+        return true;
+    }
     let r = stub_k(c, &mut k, pc);
     c.cold = Some(k);
     r
 }
 
-const CATACROM_GRID_SETUP: u32 = 0x0054_2cec;
+// PAL level, first extent store, fill entry, occupancy bitmap.
+const GRID: &[(u8, u32, u32, u32)] = &[
+    (1, 0x590bec, 0x55fe88, 0x297130),
+    (2, 0x542cec, 0x511fb8, 0x293cb0),
+    (4, 0x542f2c, 0x512220, 0x293c30),
+    (5, 0x56762c, 0x536860, 0x294070),
+    (6, 0x53a8ac, 0x509b90, 0x293af0),
+    (7, 0x52be94, 0x4fb308, 0x293a70),
+    (8, 0x543f2c, 0x513218, 0x293af0),
+    (10, 0x54ecac, 0x51df90, 0x293df0),
+    (11, 0x53b98c, 0x50ad78, 0x293b70),
+    (13, 0x5553ec, 0x524618, 0x293df0),
+    (14, 0x54e0ac, 0x51d450, 0x293cb0),
+    (15, 0x55fbcc, 0x52eef8, 0x293c70),
+];
 
-fn discard_invalid_catacrom_grid(c: &mut Cpu) {
-    if crate::ver::disc() != crate::ver::Disc::Gladiator || c.mem.rd8(0x21de98) != 2 {
-        return;
-    }
-    // The setup is shared with other overlays at different addresses.
-    // Send invalid bounds through the original empty-grid path before the
-    // renderer uses them as byte counts or nested loop limits.
-    if c.mem.fetch(CATACROM_GRID_SETUP - 4) != 0x0007_30c0
-        || c.mem.fetch(CATACROM_GRID_SETUP) != 0xafa2_0124
-        || c.mem.fetch(CATACROM_GRID_SETUP + 4) != 0xafa3_0128
-        || c.mem.fetch(CATACROM_GRID_SETUP + 8) != 0x0c14_47ee
-        || c.mem.fetch(CATACROM_GRID_SETUP + 12) != 0xafa7_0120
-    {
-        return;
-    }
-    let stack = c.g(29) as u32;
-    let dimensions = [7, 2, 3].map(|register| c.g(register) as u32);
-    let invalid_origin = [0x230, 0x234, 0x238].into_iter()
-        .any(|offset| c.mem.rd32(stack.wrapping_add(offset)) == i32::MIN as u32);
-    let invalid_extent = dimensions.into_iter().any(|extent| extent > u16::MAX as u32)
-        || dimensions.into_iter().map(u64::from).product::<u64>() > 1_000_000;
-    if !invalid_origin && !invalid_extent {
-        return;
-    }
-    for register in [2, 3, 6, 7] {
-        c.s(register, 0);
+// The stores are inside an AOT block. At the fill entry even the JAL delay
+// slot has retired, so interpreter and compiled callers share the stack layout.
+fn guard_grid(c: &mut Cpu, pc: u32) {
+    let ra = c.g(31) as u32;
+    let Some(&(level, site, _, dst)) = GRID.iter().find(|&&(_, s, f, _)| f == pc && ra == s + 16) else { return };
+    let sp = c.g(29) as u32;
+    if crate::ver::disc() != crate::ver::Disc::Gladiator || c.mem.rd8(0x21de98) != level
+        || sp < 0x10000 || sp & 15 != 0 || sp as usize > c.mem.ram.len() - 0x350
+        || c.g(4) as u32 != dst || c.g(5) as u32 != 0
+        || c.mem.fetch(site - 4) != 0x0007_30c0 || c.mem.fetch(site) != 0xafa2_0124
+        || c.mem.fetch(site + 4) != 0xafa3_0128 || c.mem.fetch(site + 8) != (0x0c00_0000 | (pc >> 2))
+        || c.mem.fetch(site + 12) != 0xafa7_0120 || c.mem.fetch(pc) != 0xac85_0000
+        || c.mem.fetch(pc + 4) != 0x20c6_fffc || c.mem.fetch(site + 0x684) != 0x2e42_0008
+    { return; }
+    // Producer bounds each coordinate to 0..7, storing one bit per cell
+    // at bitmap[x*8+y]. The consumer trusts all three signed loop limits.
+    let dims = [0x120, 0x124, 0x128].map(|off| c.mem.rd32(sp + off));
+    if dims.iter().all(|&d| d <= 8) && c.g(6) as u32 == dims[0] * 8
+        && ![0x230, 0x234, 0x238].iter().any(|&off| c.mem.rd32(sp + off) == i32::MIN as u32)
+    { return; }
+    let length = c.g(6) as u32;
+    let origins = [0x230u32, 0x234, 0x238].map(|off| c.mem.rd32(sp + off));
+    for off in [0x120, 0x124, 0x128] { c.mem.wr32(sp + off, 0); }
+    for reg in [2, 3, 6, 7] { c.s(reg, 0); }
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SEEN.fetch_or(1 << level, std::sync::atomic::Ordering::Relaxed) & (1 << level) == 0 {
+        eprintln!("grid: L{level:02} invalid bounds {dims:?} at {site:08x}, origins={origins:?}, length={length}, using empty grid");
+        // the cell coordinates before cvt.w.s (f1 f2 f5 low corner, f3 f4 f6 high, f0 1/cell, f7..f9 grid origin): finds the input
+        let fl: Vec<String> = (0..10).map(|i| format!("f{i}={:e}({:08x})", f32::from_bits(c.f[i]), c.f[i])).collect();
+        eprintln!("grid: L{level:02} inputs {}", fl.join(" "));
     }
 }
 
 fn stub_k(c: &mut Cpu, k: &mut Kernel, pc: u32) -> bool {
-    if pc == CATACROM_GRID_SETUP {
-        discard_invalid_catacrom_grid(c);
-    }
+    if (0x4f0000..0x560000).contains(&pc) { guard_grid(c, pc); }
     if pc >= 0x8000_0000 {
         if k.hooks_only {
             return false;
@@ -666,6 +771,66 @@ fn stub_k(c: &mut Cpu, k: &mut Kernel, pc: u32) -> bool {
                 return false; // other code at this address (a level overlay): the rules do not apply
             }
         }
+        if k.rules_titledemo.contains(&pc) && c.g(4) == 0 && c.mem.rd32(0x23a900) == 3 && c.mem.rd8(0x171e6b) != 0 && std::env::var_os("DL_TITLE_DEMO").is_none_or(|v| v != "0") {
+            c.s(4, 1);
+            c.mem.wr32(0x21db58, 0);
+            c.mem.wr32(0x221f10, 1);
+        }
+        if let Some(&(lui, addiu)) = k.rules_scenetick.get(&pc) {
+            let (hi, lo) = (c.mem.fetch(pc + lui), c.mem.fetch(pc + addiu));
+            if hi >> 26 == 0x0f && lo >> 26 == 0x09 {
+                let base = (hi << 16).wrapping_add(lo as u16 as i16 as i32 as u32);
+                // running scene only: not finished (+0x90), length loaded (+0x80)
+                if c.mem.rd8(base + 0x90) == 0 && c.mem.rd16(base + 0x80) != 0 {
+                    let hold = scene_tick_hold(&mut k.scene_acc, crate::ver::field_hz());
+                    if hold {
+                        let n = c.mem.rd32(base + 0x74) as i32;
+                        if n >= 2 {
+                            c.mem.wr32(base + 0x74, (n - 1) as u32);
+                        }
+                    }
+                    // Animation pages (+0x78 = frame in page): the PAL data holds 0x50 frames per page, but with the NTSC
+                    // video mode (0x171db8 == 0) the game turns the page at 0x60 and frames 0x50..0x5f index garbage
+                    // (broken camera, no 3D). Hold +0x78 like +0x74 and turn the page after frame 0x4f.
+                    // Gladiator PAL is Disc::Gladiator (tag "gl"); Disc::Pal is R&C1 and never has this code.
+                    static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let old = *OLD.get_or_init(|| std::env::var_os("DL_SCENE_PAGE_OLD").is_some_and(|v| v == "1"));
+                    if !old
+                        && crate::ver::disc() == crate::ver::Disc::Gladiator
+                        && c.mem.rd32(0x171db8) == 0
+                        && c.mem.fetch(pc + 0x2c0) == 0x2403_0060
+                        && c.mem.fetch(pc + 0x2c4) == 0x2404_0050
+                    {
+                        let p0 = c.mem.rd32(base + 0x78) as i32;
+                        let mut p = p0;
+                        if hold && p >= 1 {
+                            p -= 1;
+                        }
+                        if (0x4f..0x60).contains(&p) {
+                            p = 0x60;
+                            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                eprintln!("scenepage: {pc:08x} base {base:08x} +78 {p0:#x}->0x60 +7c {:#x} vmode {}", c.mem.rd32(base + 0x7c), c.mem.rd32(0x171db8));
+                            }
+                        }
+                        if p != p0 {
+                            c.mem.wr32(base + 0x78, p as u32);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(&ad) = k.rules_hudmesh.get(&pc) {
+            let h = c.mem.rd32(ad) as i32;
+            if h > 0 && h != 448 {
+                let s = h as f32 / 448.0;
+                c.f[13] = (f32::from_bits(c.f[13]) * s).to_bits();
+                let bias = (4096.0 * (1.0 - s)).round() as i64;
+                let y = c.g(6) as i32 as i64;
+                let y = if y >= 2048 { y + bias } else if y <= -2048 { y - bias } else { y };
+                c.s(6, y as u64);
+            }
+        }
         if let Some(ws) = k.rules_w32r.get(&pc) {
             for &(r, off, v) in ws.clone().iter() {
                 let base = c.g(r) as u32;
@@ -673,14 +838,25 @@ fn stub_k(c: &mut Cpu, k: &mut Kernel, pc: u32) -> bool {
             }
         }
         if k.rules_movie.contains(&pc) {
+            let title = title_text(c);
+            if let Ok(mut g) = crate::TITLE_TEXT.lock() {
+                *g = title;
+            }
             if let (Some(hook), Some(iso)) = (crate::MOVIE_HOOK.get(), c.iso.as_ref().and_then(|f| f.try_clone().ok())) {
                 let track = match c.mem.rd8(0x171e75) {
                     id @ (2..=5) => id,
                     // The English and Russian modes use the English audio stream.
                     _ => 0,
                 };
-                hook(iso, c.g(4) as u32, c.g(5) as u32, track);
+                // 1 = skipped with Start: the front end then drops the title screen and the attract demo.
+                let skipped = hook(iso, c.g(4) as u32, c.g(5) as u32, track);
+                if let Ok(mut g) = crate::TITLE_TEXT.lock() {
+                    *g = None;
+                }
+                ret(c, skipped as u64);
+                return true;
             }
+            // No movie sink (headless): answer "skipped" as before, so recorded pads keep their menu timing.
             ret(c, 1);
             return true;
         }
@@ -770,7 +946,7 @@ pub fn install(c: &mut Cpu, full: bool) {
         // POLL_HEAD: the interpreter's idle skip of sceGsSyncV's poll (`Cpu::poll_ff`, level loads after the 60 Hz switch).
         idx.extend([0x8000_0200u32, 0x8000_0204, TRAMP, crate::POLL_HEAD].iter().map(|&p| ((p & 0x01ff_ffff) >> 2) as usize));
         if crate::ver::disc() == crate::ver::Disc::Gladiator {
-            idx.push((CATACROM_GRID_SETUP >> 2) as usize);
+            idx.extend(GRID.iter().map(|&(_, _, fill, _)| (fill >> 2) as usize));
         }
         c.mem.rearm_tick(0);
     }
@@ -836,9 +1012,279 @@ impl Kernel {
     }
 }
 
+/// The window's aspect for the wide view: DL_WINDOW_ASPECT (as for the HUD edges), else the window's (`WINDOW_ASPECT`), else 16:9.
+fn view_aspect() -> f32 {
+    static FORCED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    let forced = *FORCED.get_or_init(|| {
+        let v = std::env::var("DL_WINDOW_ASPECT").ok()?;
+        match v.split_once(':') {
+            Some((a, b)) => Some(a.trim().parse::<f32>().ok()? / b.trim().parse::<f32>().ok()?),
+            None => v.trim().parse().ok(),
+        }
+        .filter(|a: &f32| *a > 0.0)
+    });
+    let a = forced.unwrap_or_else(|| f32::from_bits(crate::WINDOW_ASPECT.load(std::sync::atomic::Ordering::Relaxed)));
+    if a > 0.0 { a } else { 16.0 / 9.0 }
+}
+
+/// A camera function call widened by `horplus_begin`: +0xb0's address, the game's value, the factor W, wide view on.
+pub struct Horplus {
+    a: u32,
+    game: u32,
+    w: f32,
+    keep: bool,
+}
+
+/// `horplus` at `pc` (guard passed, widescreen on, not nested): widens +0xb0 by W = window aspect / (4/3) (DL_WIDEVIEW=0:
+/// by 4/3, the old Hor+ for 16:9 only). W ~ 1 (a 4:3 window) still runs: +0xb0 stays the game's, and `horplus_end` undoes the
+/// game's widescreen Vert- on the y outputs, so the game's 16:9 mode in a 4:3 window shows the 4:3 view, not a stretched one.
+fn horplus_begin(c: &mut Cpu, k: &mut Kernel, pc: u32) -> Option<Horplus> {
+    let &(lui, addiu) = k.rules_horplus.get(&pc)?;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if k.horplus_busy || !*ON.get_or_init(|| std::env::var_os("DL_HORPLUS").is_none_or(|v| v != "0")) || c.mem.rd8(0x171e6b) == 0 {
+        return None;
+    }
+    if let Some(&(ga, gl, gx)) = k.guards.get(&pc) {
+        let mut hsh = 0x811c_9dc5u32;
+        for &b in c.mem.ram.get(ga as usize..(ga + gl) as usize).unwrap_or(&[]) {
+            hsh = (hsh ^ b as u32).wrapping_mul(0x0100_0193);
+        }
+        if hsh != gx {
+            return None;
+        }
+    }
+    let (hi, lo) = (c.mem.fetch(pc + lui), c.mem.fetch(pc + addiu));
+    if hi >> 26 != 0x0f || lo >> 26 != 0x09 {
+        return None;
+    }
+    static WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *WIDE.get_or_init(|| std::env::var_os("DL_WIDEVIEW").is_none_or(|v| v != "0"));
+    let w = if keep { view_aspect() * 0.75 } else { 4.0 / 3.0 };
+    let a = (hi << 16).wrapping_add(lo as u16 as i16 as i32 as u32) + 0xb0;
+    let cur = c.mem.rd32(a);
+    // A wide value still in place (ours, or one the game saved and put back, as the zoom save/restore around the model
+    // previews does) stands for its game value; anything else the game wrote is a new game value.
+    let game = if keep { k.horplus_pairs.iter().find(|p| p.1 == cur && p.1 != 0).map_or(cur, |p| p.0) } else { cur };
+    let wide = (f32::from_bits(game) * w).to_bits();
+    if keep && !k.horplus_pairs.iter().any(|p| p.1 == wide) {
+        k.horplus_pairs[k.horplus_next] = (game, wide);
+        k.horplus_next = (k.horplus_next + 1) % k.horplus_pairs.len();
+    }
+    c.mem.wr32(a, wide);
+    k.horplus_calls = k.horplus_calls.wrapping_add(1);
+    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if k.horplus_calls % 600 == 1 && *LOG.get_or_init(|| std::env::var_os("DL_WIDEVIEW_LOG").is_some_and(|v| v != "0")) {
+        eprintln!(
+            "wideview: call {} pc {pc:#x} +0xb0 cur {:.5} game {:.5} wide {:.5} W {w:.4}",
+            k.horplus_calls,
+            f32::from_bits(cur),
+            f32::from_bits(game),
+            f32::from_bits(wide)
+        );
+    }
+    Some(Horplus { a, game, w, keep })
+}
+
+/// After the camera function (main func_004481E8, the same code in every level). It derives the vertical tangent from +0xb0
+/// (x 0.775, / 4/3 in the game's widescreen mode), so with +0xb0 = W * game it is right only for W = 4/3. For the vertical
+/// field of a 4:3 picture at any W, scale everything it derived from the vertical tangent by r = 4 / (3W): the tangent
+/// (+0xb4) and secant (+0xbc, +0x1f4), the LOD term mixing both (+0x1f8), the y scale of the projection (+0xd4) and of its
+/// copies (+0x114, +0x154; +0x1b4 holds its inverse), and the copies of these at +0x2c4/+0x2cc/+0x2e4/+0x2e8.
+/// DL_WIDEVIEW=0: +0xb0 gets the game's value back. Otherwise it stays wide for what reads it later (culls).
+fn horplus_end(c: &mut Cpu, h: Horplus) {
+    if !h.keep {
+        c.mem.wr32(h.a, h.game);
+        return;
+    }
+    let r = 4.0 / (3.0 * h.w);
+    if (r - 1.0).abs() < 1e-6 {
+        return;
+    }
+    let v = h.a - 0xb0;
+    let f = |c: &mut Cpu, o: u32| f32::from_bits(c.mem.rd32(v + o));
+    let sec = |t: f32| (1.0 + t * t).sqrt();
+    let (tx, ty0, sx, sy0, a8, ac, lod) = (f(c, 0xb0), f(c, 0xb4), f(c, 0xb8), f(c, 0xbc), f(c, 0xa8), f(c, 0xac), f(c, 0x1f8));
+    let (ty, sy) = (ty0 * r, sec(ty0 * r));
+    let x = sec(tx * a8) / sx;
+    let (y0, y) = (sec(ty0 * ac) / sy0, sec(ty * ac) / sy);
+    let lod = if x + y0 != 0.0 { lod * (x + y) / (x + y0) } else { lod };
+    static CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !CHECKED.swap(true, std::sync::atomic::Ordering::Relaxed) && ((sec(ty0) - sy0).abs() > 1e-3 * sy0 || (sec(tx) - sx).abs() > 1e-3 * sx) {
+        eprintln!("wideview: secant check failed: tan {tx} {ty0} sec {sx} {sy0}");
+    }
+    for (o, val) in [(0xb4, ty), (0x2c4, ty), (0xbc, sy), (0x1f4, sy), (0x2cc, sy), (0x2e4, sy), (0x1f8, lod), (0x2e8, lod)] {
+        c.mem.wr32(v + o, val.to_bits());
+    }
+    for o in [0xd4, 0x114, 0x154] {
+        let p = f(c, o) / r;
+        c.mem.wr32(v + o, p.to_bits());
+    }
+    let p = f(c, 0x1b4) * r;
+    c.mem.wr32(v + 0x1b4, p.to_bits());
+}
+
+/// The title's "Press START" (`crate::TitleText`): only where the game itself draws it over a movie (0x489550: the
+/// front end's movie queue 0x23a900 active, 0x449d20: mode 0x21db58 = 1). DL_TITLE_TEXT=0 turns it off.
+fn title_text(c: &mut Cpu) -> Option<crate::TitleText> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DL_TITLE_TEXT").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    let (mode, queue) = (c.mem.rd32(0x21db58), c.mem.rd32(0x23a900));
+    eprintln!("title text: mode {mode:#x} queue {queue:#x}");
+    // the PAL drawer (addiu sp,-0x30 ... jal 0x45e850 / li a0,0x244), else another build or overlay: nothing
+    if mode != 1 || queue == 0 || c.mem.rd32(0x449d20) != 0x27bd_ffd0 || c.mem.rd32(0x449e1c) != 0x2404_0244 {
+        return None;
+    }
+    // Run the drawer into a list below the stack (its own frames are a few hundred bytes), then put memory back.
+    let regs: Vec<u64> = (0..32).map(|r| c.g(r)).collect();
+    let list = ((c.g(29) as u32).wrapping_sub(0x8000)) & !0xf;
+    let saved: Vec<u32> = (0..0x800).map(|i| c.mem.rd32(list + i * 4)).collect();
+    let old = c.mem.rd32(0x221f20);
+    c.mem.wr32(0x221f20, list);
+    let ra = c.g(31) as u32;
+    let back = crate::hs::call(c, 0x449d20, ra);
+    let end = c.mem.rd32(0x221f20);
+    let words: Vec<u32> = if back && end > list && end <= list + 0x2000 { (0..(end - list) / 4).map(|i| c.mem.rd32(list + i * 4)).collect() } else { Vec::new() };
+    c.mem.wr32(0x221f20, old);
+    for (i, &w) in saved.iter().enumerate() {
+        c.mem.wr32(list + i as u32 * 4, w);
+    }
+    for (r, &v) in regs.iter().enumerate() {
+        c.s(r, v);
+    }
+    // Sprites from the list: DMA/VIF tags skipped, GIF REGLIST (TEX0, PRIM, CLAMP, RGBAQ, UV, XYZ2, UV, XYZ2) per glyph.
+    let q = |i: usize| -> [u32; 4] { [words[i * 4], words[i * 4 + 1], words[i * 4 + 2], words[i * 4 + 3]] };
+    let nq = words.len() / 4;
+    let mut sprites: Vec<(u64, u32, [(f32, f32); 2], [(f32, f32); 2])> = Vec::new();
+    let mut i = 0;
+    while i < nq {
+        let w = q(i);
+        if w[0] >> 28 == 1 && w[3] >> 24 == 0x50 {
+            i += 1;
+            continue;
+        }
+        let tag = w[0] as u64 | (w[1] as u64) << 32;
+        let (nloop, nreg, flg) = ((tag & 0x7fff) as usize, match (tag >> 60) as usize { 0 => 16, n => n }, (tag >> 58) & 3);
+        let regs = w[2] as u64 | (w[3] as u64) << 32;
+        i += 1;
+        if flg == 0 {
+            i += nloop * nreg;
+            continue;
+        }
+        if flg != 1 {
+            break;
+        }
+        let n = nloop * nreg;
+        let d64 = |k: usize| -> u64 { let x = q(i + k / 2); if k % 2 == 0 { x[0] as u64 | (x[1] as u64) << 32 } else { x[2] as u64 | (x[3] as u64) << 32 } };
+        if i + n.div_ceil(2) > nq {
+            break;
+        }
+        let (mut tex0, mut rgba, mut uv, mut xy) = (0u64, 0u32, Vec::new(), Vec::new());
+        for l in 0..nloop {
+            for r in 0..nreg {
+                let v = d64(l * nreg + r);
+                match (regs >> (4 * r)) & 15 {
+                    6 => tex0 = v,
+                    1 => rgba = v as u32,
+                    3 => uv.push(((v & 0x3fff) as f32 / 16.0, ((v >> 16) & 0x3fff) as f32 / 16.0)),
+                    5 => xy.push(((v & 0xffff) as f32 / 16.0, ((v >> 16) & 0xffff) as f32 / 16.0)),
+                    _ => {}
+                }
+            }
+            if xy.len() == 2 && uv.len() == 2 {
+                sprites.push((tex0, rgba, [uv[0], uv[1]], [xy[0], xy[1]]));
+                xy.clear();
+                uv.clear();
+            }
+        }
+        i += n.div_ceil(2);
+    }
+    let tex0 = sprites.first()?.0;
+    if (tex0 >> 20) & 63 != 0x14 {
+        return None;
+    }
+    let (tw, th) = (1u32 << ((tex0 >> 26) & 15), 1u32 << ((tex0 >> 30) & 15));
+    // The font container uploaded there (Tools/lab/font/fontdump.py): 16-entry alpha ramp CLUT at +0x110, the T4 image
+    // stored as PSMCT16 of half the width and height.
+    const RAMP: [u32; 4] = [0x0080_8080, 0x0880_8080, 0x1180_8080, 0x1980_8080];
+    let fits = |c: &mut Cpu, a: u32| -> Option<(u32, u32, u32)> {
+        if (0..4).any(|k| c.mem.rd32(a + 0x110 + 4 * k) != RAMP[k as usize]) || c.mem.rd8(a + 0x40) != 0x14 {
+            return None;
+        }
+        let hw = c.mem.rd32(a + 0x50);
+        let (wc, hc) = (1u32 << ((hw & 0xffff).saturating_sub(1)), 1u32 << ((hw >> 16).saturating_sub(1)));
+        (wc * 2 == tw && hc * 2 == th).then(|| (a + c.mem.rd32(a + 0xd0), wc, hc))
+    };
+    let (img, wc, hc) = [0x17_4480u32, 0x17_cfc0, 0x3e_5980].into_iter().find_map(|a| fits(&mut *c, a))?;
+    let mut vram = vec![0u8; 0x40_0000];
+    for y in 0..hc {
+        for x in 0..wc {
+            let a = crate::gs::Gs::a16(0, (wc / 64).max(1), x, y);
+            let v = c.mem.rd16(img + (y * wc + x) * 2);
+            vram[a..a + 2].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    let tbw = (((tex0 >> 14) & 63) as u32).max(1);
+    let texel = |u: u32, v: u32| -> u8 {
+        let n = crate::gs::Gs::a4(0, tbw, u % tw, v % th);
+        (vram[n >> 1] >> ((n & 1) * 4)) & 15
+    };
+    let (ox, oy) = (c.mem.rd32(0x1d3fd0) as f32 / 16.0, c.mem.rd32(0x1d3fd4) as f32 / 16.0);
+    let sh = c.mem.rd32(0x1d3fc4);
+    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+    for s in &sprites {
+        x0 = x0.min((s.3[0].0 - ox).ceil() as i32);
+        y0 = y0.min((s.3[0].1 - oy).ceil() as i32);
+        x1 = x1.max((s.3[1].0 - ox).ceil() as i32);
+        y1 = y1.max((s.3[1].1 - oy).ceil() as i32);
+    }
+    if x1 <= x0 || y1 <= y0 || x1 - x0 > 1024 || y1 - y0 > 256 {
+        return None;
+    }
+    let (bw, bh) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    let (mut shadow_cov, mut main_cov) = (vec![0u8; (bw * bh) as usize], vec![0u8; (bw * bh) as usize]);
+    let shadow = sprites.iter().find(|s| s.1 & 0xff_ffff == 0).map_or(0x8000_0000, |s| s.1);
+    for s in &sprites {
+        let cov = if s.1 & 0xff_ffff == 0 { &mut shadow_cov } else { &mut main_cov };
+        let ([(u0, v0), (u1, v1)], [(sx0, sy0), (sx1, sy1)]) = (s.2, s.3);
+        for py in (sy0 - oy).ceil() as i32..(sy1 - oy).ceil() as i32 {
+            for px in (sx0 - ox).ceil() as i32..(sx1 - ox).ceil() as i32 {
+                let u = u0 + (px as f32 + ox - sx0) * (u1 - u0) / (sx1 - sx0);
+                let v = v0 + (py as f32 + oy - sy0) * (v1 - v0) / (sy1 - sy0);
+                let a = (texel(u.max(0.0) as u32, v.max(0.0) as u32) as u32 * 128 + 7) / 15;
+                let k = ((py - y0) as u32 * bw + (px - x0) as u32) as usize;
+                cov[k] = cov[k].max(a as u8);
+            }
+        }
+    }
+    eprintln!("title text: {} sprites, box {x0},{y0} {bw}x{bh} on {}x{sh}", sprites.len(), 512);
+    Some(crate::TitleText { w: 512, h: sh, x0, y0, bw, bh, shadow_cov, main_cov, shadow, colors: [0x7fe0_e0e0, 0x5f66_ccff], count0: c.mem.rd32(0x237174) })
+}
+
+/// Scene time authored in 50 Hz frames at a game tick of `hz`: true = hold the scene counters this frame.
+pub fn scene_tick_hold(acc: &mut f64, hz: f64) -> bool {
+    *acc += 50.0 / hz;
+    if *acc >= 1.0 - 1e-9 {
+        *acc -= 1.0;
+        false
+    } else {
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_language;
+    use super::{parse_language, scene_tick_hold};
+
+    #[test]
+    fn scene_ticks_follow_50_per_tick() {
+        for (hz, frames, steps) in [(50.0, 500, 500), (60.0, 600, 500), (120.0, 1200, 500), (60000.0 / 1001.0, 5994, 5000)] {
+            let mut acc = 0.0;
+            let n = (0..frames).filter(|_| !scene_tick_hold(&mut acc, hz)).count();
+            assert!((n as i64 - steps).abs() <= 1, "{hz} Hz: {n} steps in {frames} frames");
+        }
+    }
 
     #[test]
     fn language_names_and_numbers() {

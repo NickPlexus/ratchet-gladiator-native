@@ -101,6 +101,8 @@ pub struct Capture {
     pub uploads: Vec<(u64, u64, u64, Vec<u128>, usize)>,
     pub states: Vec<[u64; 33]>,
     pub prims: Vec<(u8, [Vtx; 3], u32)>,
+    /// First prim of the last field's HUD (drawn after its last PATH1 segment); None: no world drawn in that field.
+    pub hud_start: Option<usize>,
     /// Textures decoded for this field. A negative state index means no decoded texture.
     /// A GPU main-target read keeps its TEX registers and uses the GPU target directly.
     pub textures: Vec<std::sync::Arc<Tex>>,
@@ -120,6 +122,7 @@ impl Capture {
         self.uploads.clear();
         self.states.clear();
         self.prims.clear();
+        self.hud_start = None;
         self.textures.clear();
         self.state_tex.clear();
         self.tex_index.clear();

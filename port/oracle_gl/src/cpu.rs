@@ -67,8 +67,10 @@ pub struct Cpu {
     pub trace_left: u32,
     trace_pend: Vec<(u32, u32, [u32; 5])>,
     pub snd: crate::snd989::driver::Snd989,
-    /// The pad report `PAD_READ` returns (lib `Machine::set_pad`); None leaves the read to the game code.
+    /// The pad report `PAD_READ` returns for guest port 0 (lib `Machine::set_pad`); None leaves the read to the game code.
     pub pad: Option<[u8; 18]>,
+    /// Guest port 1's report (second controller); None: no device on that port (PAD_READ returns 0).
+    pub pad2: Option<[u8; 18]>,
     /// IOP RAM (2 MB) from the savestate; empty when the state has none.
     pub iop: Vec<u8>,
     /// The game disc (2048-byte sectors) for sceCdRead.
@@ -225,6 +227,7 @@ impl Cpu {
             trace_pend: Vec::new(),
             snd: Default::default(),
             pad: None,
+            pad2: None,
             iop: Vec::new(),
             iso: None,
             stream_busy: 0,
@@ -360,9 +363,14 @@ impl Cpu {
         if std::env::var("ORACLE_DBG").is_ok() { eprintln!("vblank {:?} pc {:08x} icount {}", self.vsync, self.pc, self.icount); }
         // One-shot, as the BIOS VBLANK_S handler (0x80001660..0x800016a0): it writes the flag and the CSR once and
         // clears the registration.
+        // The GS flips CSR.FIELD at vblank (interlaced; PCSX2 GSVSync), and the handler stores the CSR as it reads it.
+        let old_field = crate::mem::csr_field_old();
+        if !old_field {
+            self.mem.gs_field ^= 0x2000;
+        }
         if let Some((f, c)) = self.vsync.take() {
             self.mem.wr32(f, 1);
-            self.mem.wr64(c, 0x200a);
+            self.mem.wr64(c, if old_field { 0x200a } else { 0xa | self.mem.gs_field as u64 });
         }
         // the IOP sound timer runs on the machine's time, not on EE code (989snd field clock, stage 10a)
         self.snd.field();
@@ -441,18 +449,24 @@ impl Cpu {
         }
         let mut ret = ret;
         if pc == crate::PAD_READ {
-            // Deadlocked: port 0 gets {status 0, 0x79 = DualShock2 analog + pressure, 18 report bytes}; other ports: no pad.
-            if self.g(4) as u32 == 0 {
-                if let Some(p) = self.pad {
-                    let a = self.g(6) as u32;
-                    self.mem.wr8(a, 0);
-                    self.mem.wr8(a + 1, 0x79);
-                    for (k, b) in p.iter().enumerate() {
-                        self.mem.wr8(a + 2 + k as u32, *b);
-                    }
-                    ret = 32;
+            // Deadlocked: ports 0 and 1 get {status 0, 0x79 = DualShock2 analog + pressure, 18 report bytes};
+            // a port with no device (port 1 unset/disconnected) or outside 0..=1: no pad (0).
+            let port = self.g(4) as u32;
+            let slot = self.g(5) as u32;
+            let report = match (port, slot) {
+                (0, 0) => self.pad,
+                (0, 1) | (1, 0) => self.pad2,
+                _ => None,
+            };
+            if let Some(p) = report {
+                let a = self.g(6) as u32;
+                self.mem.wr8(a, 0);
+                self.mem.wr8(a + 1, 0x79);
+                for (k, b) in p.iter().enumerate() {
+                    self.mem.wr8(a + 2 + k as u32, *b);
                 }
-            } else {
+                ret = 32;
+            } else if (port, slot) != (0, 0) {
                 ret = 0;
             }
         }
@@ -1041,5 +1055,76 @@ mod mmi_tests {
         // VDIV Q, vf20z, vf20z: 0 / 0 -> I
         c.core_mut().vu_special2(0x4b54a3bc, 0);
         assert_eq!(c.core_mut().vi[16] & 0x30, 0x10);
+    }
+}
+
+#[cfg(test)]
+mod pad_tests {
+    use super::*;
+
+    #[test]
+    fn pad_read_ports_are_independent_and_validated() {
+        let mut c = Cpu::new(Mem::new());
+        c.add_stub(crate::PAD_READ, 18, "pad_read");
+        c.pad = Some([0x11; 18]);
+        let read = |c: &mut Cpu, port: u32, slot: u32, addr: u32| {
+            c.r[4] = port as u128;
+            c.r[5] = slot as u128;
+            c.r[6] = addr as u128;
+            c.r[31] = 0x8000_0000;
+            assert!(c.stub(crate::PAD_READ));
+            (c.g(2) as u32, (0..20).map(|k| c.mem.rd8(addr + k)).collect::<Vec<u8>>())
+        };
+        let a = 0x1000;
+        let (ret, data) = read(&mut c, 0, 0, a);
+        assert_eq!(ret, 32);
+        assert_eq!(&data[..2], &[0, 0x79]);
+        assert_eq!(&data[2..20], &[0x11; 18]);
+        // port 1 without a device: returns 0 and writes nothing
+        let (ret, data) = read(&mut c, 1, 0, a + 0x20);
+        assert_eq!(ret, 0);
+        assert!(data.iter().all(|&b| b == 0));
+        // port 1 with its own report; port 0 keeps its own
+        c.pad2 = Some([0x22; 18]);
+        let (ret, data) = read(&mut c, 1, 0, a + 0x40);
+        assert_eq!(ret, 32);
+        assert_eq!(&data[..2], &[0, 0x79]);
+        assert_eq!(&data[2..20], &[0x22; 18]);
+        // (0, 1) is the same second-controller report, distinct from P1
+        let (ret, data) = read(&mut c, 0, 1, a + 0xe0);
+        assert_eq!(ret, 32);
+        assert_eq!(&data[..2], &[0, 0x79]);
+        assert_eq!(&data[2..20], &[0x22; 18]);
+        assert_ne!(&data[2..20], &[0x11; 18]);
+        let (ret, data) = read(&mut c, 0, 0, a + 0x60);
+        assert_eq!(ret, 32);
+        assert_eq!(&data[2..20], &[0x11; 18]);
+        for port in [2u32, 3, u32::MAX] {
+            let (ret, _) = read(&mut c, port, 0, a + 0x80);
+            assert_eq!(ret, 0);
+        }
+        // unsupported slot: returns 0 and leaves the output buffer untouched
+        let s = a + 0x100;
+        for k in 0..20 {
+            c.mem.wr8(s + k as u32, 0xa5);
+        }
+        let (ret, data) = read(&mut c, 0, 2, s);
+        assert_eq!(ret, 0);
+        assert!(data.iter().all(|&b| b == 0xa5));
+        // port 1 disconnected (pad2 cleared): no device again, port 0 unaffected
+        c.pad2 = None;
+        for (port, slot) in [(1u32, 0u32), (0, 1)] {
+            let (ret, data) = read(&mut c, port, slot, a + 0xa0);
+            assert_eq!(ret, 0);
+            assert!(data.iter().all(|&b| b == 0));
+        }
+        let (ret, data) = read(&mut c, 0, 0, a + 0xc0);
+        assert_eq!(ret, 32);
+        assert_eq!(&data[2..20], &[0x11; 18]);
+        // absent (0, 0) keeps the old fallback: the stub's return value, nothing written
+        c.pad = None;
+        let (ret, data) = read(&mut c, 0, 0, a + 0x120);
+        assert_eq!(ret, 18);
+        assert!(data.iter().all(|&b| b == 0));
     }
 }

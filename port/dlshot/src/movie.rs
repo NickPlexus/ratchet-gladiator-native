@@ -125,6 +125,100 @@ fn yuv_to_rgba(fb: &oxideav_mpeg12video::FrameBuffer) -> Picture {
     Picture { w: w as u32, h: h as u32, rgba }
 }
 
+/// The title's "Press START" over a picture (`ee_oracle::TitleText`, game counter `n`): the drawer's blink
+/// (0x449d20: t = (cos(pi * ((n % 100) / 50 - 1)) + 1) / 2 between its two colours), shadow then text, GS blending
+/// (Cs - Cd) * As + Cd with As = vertex alpha x texel alpha.
+pub fn title_overlay(p: &mut Picture, t: &ee_oracle::TitleText, n: u32) {
+    let f = (n % 100) as f32 / 50.0 - 1.0;
+    let k = ((std::f32::consts::PI * f).cos() + 1.0) * 0.5;
+    let ch = |c: u32, i: u32| ((c >> (8 * i)) & 0xff) as f32;
+    let main: [f32; 4] = std::array::from_fn(|i| ch(t.colors[0], i as u32) * (1.0 - k) + ch(t.colors[1], i as u32) * k);
+    let shadow: [f32; 4] = std::array::from_fn(|i| ch(t.shadow, i as u32));
+    let (pw, ph) = (p.w as i64, p.h as i64);
+    let (sw, sh) = (t.w.max(1) as i64, t.h.max(1) as i64);
+    let ya = (t.y0 as i64 * ph).div_euclid(sh).max(0);
+    let yb = (((t.y0 as i64 + t.bh as i64) * ph + sh - 1) / sh).min(ph);
+    let xa = (t.x0 as i64 * pw).div_euclid(sw).max(0);
+    let xb = (((t.x0 as i64 + t.bw as i64) * pw + sw - 1) / sw).min(pw);
+    for py in ya..yb {
+        let sy = py * sh / ph - t.y0 as i64;
+        if sy < 0 || sy >= t.bh as i64 {
+            continue;
+        }
+        for px in xa..xb {
+            let sx = px * sw / pw - t.x0 as i64;
+            if sx < 0 || sx >= t.bw as i64 {
+                continue;
+            }
+            let k = (sy * t.bw as i64 + sx) as usize;
+            let o = ((py * pw + px) * 4) as usize;
+            for (cov, col) in [(t.shadow_cov[k], shadow), (t.main_cov[k], main)] {
+                if cov == 0 {
+                    continue;
+                }
+                let a = (col[3] * cov as f32 / (128.0 * 128.0)).min(1.0);
+                for c in 0..3 {
+                    let d = p.rgba[o + c] as f32;
+                    p.rgba[o + c] = (col[c].min(255.0) * a + d * (1.0 - a)).round() as u8;
+                }
+            }
+        }
+    }
+}
+
+/// HD movie pack (port/tools/movie_pack): an MPEG-2 video stream `<pack>/<lba as 8 hex digits>.m2v` shown instead of the
+/// disc's picture, same frame count and rate; the sound still comes from the disc. The pack directory is DL_MOVIE_PACK
+/// (0: off), else `movies_hd` next to the executable.
+fn hd_stream(lba: u32) -> Option<(std::path::PathBuf, Vec<u8>)> {
+    let dir = match std::env::var_os("DL_MOVIE_PACK") {
+        Some(v) if v == "0" => return None,
+        Some(v) => std::path::PathBuf::from(v),
+        None => std::env::current_exe().ok()?.parent()?.join("movies_hd"),
+    };
+    let path = dir.join(format!("{lba:08x}.m2v"));
+    let data = std::fs::read(&path).ok()?;
+    (data.len() > 12 && data[..4] == [0, 0, 1, 0xb3]).then_some((path, data))
+}
+
+/// The pack's pictures in order, decoded several GOPs at a time on the rayon pool (one 1080p MPEG-2 decoder is ~3x
+/// too slow for 25 fps). The pack is cut at its GOP headers (closed GOPs, see movie_pack.py); each piece gets the
+/// stream's sequence header in front.
+fn hd_pictures(hd: Vec<u8>, ptx: std::sync::mpsc::SyncSender<Picture>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use rayon::prelude::*;
+    let mut cuts: Vec<usize> = hd.windows(4).enumerate().filter(|(_, w)| *w == [0, 0, 1, 0xb8]).map(|(i, _)| i).collect();
+    if cuts.is_empty() {
+        cuts.push(hd.len());
+    }
+    let head = &hd[..cuts[0]];
+    let mut pieces: Vec<&[u8]> = cuts.windows(2).map(|w| &hd[w[0]..w[1]]).collect();
+    if cuts[0] < hd.len() {
+        pieces.push(&hd[*cuts.last().unwrap()..]);
+    }
+    let par = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8);
+    for group in pieces.chunks(par) {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let pics: Vec<Vec<Picture>> = group.par_iter().map(|piece| {
+            let mut d = oxideav_mpeg12video::SequenceDecoder::new();
+            let mut buf = head.to_vec();
+            buf.extend_from_slice(piece);
+            d.push(&buf);
+            d.finish();
+            let mut v = Vec::new();
+            while let Ok(Some(f)) = d.next_frame() {
+                v.push(yuv_to_rgba(&f.frame));
+            }
+            v
+        }).collect();
+        for p in pics.into_iter().flatten() {
+            if ptx.send(p).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 const FPS: [f64; 9] = [25.0, 23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0];
 
 /// Play the PSS range specified by the game. Returns the number of pictures presented and whether it was skipped.
@@ -143,8 +237,19 @@ pub fn play(
     let (ftx, frx) = std::sync::mpsc::channel::<f64>();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
+    let hd = hd_stream(lba);
+    if let Some((path, data)) = &hd {
+        eprintln!("movie: HD pack {} ({} bytes)", path.display(), data.len());
+    }
+    let hd = hd.map(|h| h.1);
     let worker = std::thread::spawn(move || {
         let mut dec = oxideav_mpeg12video::SequenceDecoder::new();
+        // the pack's pictures come from their own decoding thread; the disc's packs give the sound only
+        let hd_thread = hd.map(|hd| {
+            let (ptx, stop) = (ptx.clone(), stop2.clone());
+            std::thread::spawn(move || hd_pictures(hd, ptx, stop))
+        });
+        let hd = hd_thread.is_some();
         let mut track = Track::new();
         let mut fps_sent = false;
         let mut block = vec![0u8; PACK];
@@ -174,7 +279,9 @@ pub fn play(
                             let _ = ftx.send(FPS[(payload[7] & 0xf).min(8) as usize]);
                             fps_sent = true;
                         }
-                        dec.push(payload);
+                        if !hd {
+                            dec.push(payload);
+                        }
                     } else if payload.len() > 4 && payload[0] == 0xff && payload[3] == track_id {
                         track.push(&payload[4..]);
                     }
@@ -192,6 +299,10 @@ pub fn play(
             }
         }
         drop(ftx);
+        if let Some(t) = hd_thread {
+            let _ = atx.send(std::mem::take(&mut track.pcm));
+            let _ = t.join();
+        }
         dec.finish();
         while let Ok(Some(f)) = dec.next_frame() {
             if ptx.send(yuv_to_rgba(&f.frame)).is_err() {
@@ -220,6 +331,7 @@ pub fn play(
     let mut cur = Some(first);
     let mut ended_video = false;
     let mut skipped = false;
+    let (mut max_late, mut dropped) = (Duration::ZERO, 0u64);
     while !ended_video {
         skipped = skip();
         if skipped {
@@ -240,12 +352,23 @@ pub fn play(
             audio_given += n as u64;
         }
         idx += 1;
-        let due = t0 + frame_dt * idx as u32;
+        let mut due = t0 + frame_dt * idx as u32;
         loop {
             match prx.recv_timeout(Duration::from_millis(30)) {
                 Ok(p) => {
                     if let Some(wait) = due.checked_duration_since(Instant::now()) {
                         std::thread::sleep(wait);
+                    } else {
+                        // the audio runs on the wall clock: a picture later than a whole frame is dropped so the
+                        // video catches up instead of drifting behind the sound for the rest of the movie
+                        let late = Instant::now() - due;
+                        max_late = max_late.max(late);
+                        if late > frame_dt {
+                            dropped += 1;
+                            idx += 1;
+                            due = t0 + frame_dt * idx as u32;
+                            continue;
+                        }
                     }
                     cur = Some(p);
                     break;
@@ -267,6 +390,8 @@ pub fn play(
         }
     }
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    eprintln!("movie: {fps:.2} fps, {idx} frames in {:.2} s (video clock {:.2} s), latest picture {} ms, dropped {dropped}",
+        t0.elapsed().as_secs_f64(), (frame_dt * idx as u32).as_secs_f64(), max_late.as_millis());
     // let the rest of the sound play out when the movie ended by itself (a skip cuts it)
     if ended_video && !skipped {
         while let Ok(a) = arx.try_recv() {

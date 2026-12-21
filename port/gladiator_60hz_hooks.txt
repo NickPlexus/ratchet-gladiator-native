@@ -6,3 +6,106 @@ w32 458e9c 171db8 0
 # Preserve the selection when the front-end timing is initialized.
 guard 465220 465220 20 5435894d
 w32 465220 171db8 0
+
+# HUD 2D meshes (radar bezel, full map frame): the level's mesh draw always stretches Y by 448/416 (PAL screen),
+# while the widget positions follow the game's screen height (0x1d3fc4: 448 PAL, 416 on the NTSC path).
+# hudmesh (cold.rs): mesh Y scale x height/448, and far origins (|y| >= 2048 px, they rely on the 16-bit GS wrap) keep their
+# 4096 px bias unscaled. No-op at 448 lines (PAL).
+# The same function in every level overlay (FNV over its first 0x70 bytes).
+guard 683ac0 683ac0 70 bab7e0a1
+hudmesh 683ac0 1d3fc4
+guard 640c78 640c78 70 bab7e0a1
+hudmesh 640c78 1d3fc4
+guard 5f06e8 5f06e8 70 bab7e0a1
+hudmesh 5f06e8 1d3fc4
+guard 5f0290 5f0290 70 bab7e0a1
+hudmesh 5f0290 1d3fc4
+guard 616c78 616c78 70 bab7e0a1
+hudmesh 616c78 1d3fc4
+guard 5e8868 5e8868 70 bab7e0a1
+hudmesh 5e8868 1d3fc4
+guard 5db818 5db818 70 bab7e0a1
+hudmesh 5db818 1d3fc4
+guard 5f3590 5f3590 70 bab7e0a1
+hudmesh 5f3590 1d3fc4
+guard 5fdec8 5fdec8 70 bab7e0a1
+hudmesh 5fdec8 1d3fc4
+guard 5eacf0 5eacf0 70 bab7e0a1
+hudmesh 5eacf0 1d3fc4
+guard 604510 604510 70 bab7e0a1
+hudmesh 604510 1d3fc4
+guard 5fe208 5fe208 70 bab7e0a1
+hudmesh 5fe208 1d3fc4
+guard 60e988 60e988 70 bab7e0a1
+hudmesh 60e988 1d3fc4
+guard 5a7ce0 5a7ce0 70 bab7e0a1
+hudmesh 5a7ce0 1d3fc4
+
+# In-engine scene sequencer (Vox broadcasts etc.): the scene length (+0x80) is authored in 50 Hz frames while voice and
+# animation run on real time, so on the NTSC path the scene ended at 83%. scenetick (cold.rs) holds the scene frame counter
+# +0x74 on 1 of 6 frames at 60 Hz (50 / tick rate in general). The page frame +0x78 is held the same way and the page
+# turns after frame 0x4f (PAL data; the NTSC threshold 0x60 read garbage frames 0x50..0x5f). DL_SCENE_PAGE_OLD=1 = off.
+# Same function in every level, guarded by its counter-update code (FNV of PC+0xe4, 0x20 bytes).
+guard 67a910 67a9f4 20 3c317830
+scenetick 67a910 4 10
+guard 636630 636714 20 3c317830
+scenetick 636630 4 10
+guard 5e60a0 5e6184 20 3c317830
+scenetick 5e60a0 4 10
+guard 5e5c48 5e5d2c 20 3c317830
+scenetick 5e5c48 4 10
+guard 60c630 60c714 20 3c317830
+scenetick 60c630 4 10
+guard 5de220 5de304 20 3c317830
+scenetick 5de220 4 10
+guard 5d11d0 5d12b4 20 3c317830
+scenetick 5d11d0 4 10
+guard 5e8f48 5e902c 20 3c317830
+scenetick 5e8f48 4 10
+guard 5f3880 5f3964 20 3c317830
+scenetick 5f3880 4 10
+guard 5e06a8 5e078c 20 3c317830
+scenetick 5e06a8 4 10
+guard 5f9ec8 5f9fac 20 3c317830
+scenetick 5f9ec8 4 10
+guard 5f3bc0 5f3ca4 20 3c317830
+scenetick 5f3bc0 4 10
+guard 604340 604424 20 3c317830
+scenetick 604340 4 10
+guard 59da58 59db3c 20 3c317830
+scenetick 59da58 4 10
+
+# Camera FOV in the game's widescreen mode: Hor+ instead of the game's Vert- (horplus in cold.rs; DL_HORPLUS=0 = off).
+# Same function in every level, guarded by its widescreen divide (FNV of PC+0xa4, 0x18 bytes).
+guard 4c2880 4c2924 18 fa384d4f
+horplus 4c2880 70 80
+guard 4e4b20 4e4bc4 18 fa384d4f
+horplus 4e4b20 70 80
+guard 4f38e0 4f3984 18 fa384d4f
+horplus 4f38e0 70 80
+guard 4f4560 4f4604 18 fa384d4f
+horplus 4f4560 70 80
+guard 4fbd10 4fbdb4 18 fa384d4f
+horplus 4fbd10 70 80
+guard 4fbf20 4fbfc4 18 fa384d4f
+horplus 4fbf20 70 80
+guard 4fcca0 4fcd44 18 fa384d4f
+horplus 4fcca0 70 80
+guard 506c68 506d0c 18 fa384d4f
+horplus 506c68 70 80
+guard 507be0 507c84 18 fa384d4f
+horplus 507be0 70 80
+guard 50e470 50e514 18 fa384d4f
+horplus 50e470 70 80
+guard 518da8 518e4c 18 fa384d4f
+horplus 518da8 70 80
+guard 520028 5200cc 18 fa384d4f
+horplus 520028 70 80
+guard 549458 5494fc 18 fa384d4f
+horplus 549458 70 80
+guard 5ad7a8 5ad84c 18 fa384d4f
+horplus 5ad7a8 70 80
+
+# Title cycle: the attract demo (movie 1) in the game's widescreen mode too (titledemo in cold.rs; DL_TITLE_DEMO=0 = off).
+guard 4e3a20 4e3a20 44 7734bd26
+titledemo 4e3a20

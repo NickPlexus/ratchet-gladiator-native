@@ -12,6 +12,7 @@ use dlhw as hw;
 mod gamepad;
 mod prof;
 mod cutscene_hold;
+mod audio_rate;
 
 use ee_oracle::cpu::Cpu;
 use gsfull::crtc::Crtc;
@@ -31,6 +32,7 @@ const MOUSE_DEADZONE: f32 = 0.18;
 
 /// Debugging, read once (as in dl-shot), counted in vblanks:
 /// DL_POKE=addr=val,... (hex bytes) written every field from DL_POKE_FROM=N (default 0) to DL_POKE_TO=N (default forever);
+/// DL_POKE_LEVEL=L: write DL_POKE only while the level byte (0x21de98) equals L;
 /// DL_RAMDUMP=a,b,... EE RAM at those fields -> dl-ramdump-<field>.ram in the working directory;
 /// DL_RAMDUMP_LEVEL=L: EE RAM once, 600 fields after the level byte (0x21de98) first becomes L -> dl-ramdump-level<L>.ram.
 fn debug_pokes_and_dumps(cpu: &mut Cpu) {
@@ -41,6 +43,7 @@ fn debug_pokes_and_dumps(cpu: &mut Cpu) {
         to: u64,
         dumps: Vec<u64>,
         level: Option<u8>,
+        poke_level: Option<u8>,
     }
     static DBG: std::sync::OnceLock<Option<Dbg>> = std::sync::OnceLock::new();
     static FIELD: AtomicU64 = AtomicU64::new(0);
@@ -52,12 +55,13 @@ fn debug_pokes_and_dumps(cpu: &mut Cpu) {
         });
         let dumps: Vec<u64> = std::env::var("DL_RAMDUMP").ok().map_or_else(Vec::new, |v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
         let level = num("DL_RAMDUMP_LEVEL").map(|l| l as u8);
-        (!poke.is_empty() || !dumps.is_empty() || level.is_some()).then(|| Dbg { poke, from: num("DL_POKE_FROM").unwrap_or(0), to: num("DL_POKE_TO").unwrap_or(u64::MAX), dumps, level })
+        let poke_level = num("DL_POKE_LEVEL").map(|l| l as u8);
+        (!poke.is_empty() || !dumps.is_empty() || level.is_some()).then(|| Dbg { poke, from: num("DL_POKE_FROM").unwrap_or(0), to: num("DL_POKE_TO").unwrap_or(u64::MAX), dumps, level, poke_level })
     }) else {
         return;
     };
     let n = FIELD.fetch_add(1, Ordering::Relaxed);
-    if (d.from..d.to).contains(&n) {
+    if (d.from..d.to).contains(&n) && d.poke_level.is_none_or(|l| cpu.mem.ram[0x21de98] == l) {
         for &(a, b) in &d.poke {
             cpu.mem.ram[a] = b;
         }
@@ -84,6 +88,25 @@ fn mouse_axis(d: f32) -> f32 {
         0.0
     } else {
         v.signum() * (MOUSE_DEADZONE + (1.0 - MOUSE_DEADZONE) * v.abs().min(1.0))
+    }
+}
+
+// Start is an input, not a reliable indication of the guest's pause state.
+fn mouse_capture_after_start(captured: bool, start_was: bool, start_sent: bool, active: bool) -> bool {
+    if active && start_sent && !start_was { !captured } else { captured }
+}
+
+#[cfg(test)]
+mod mouse_capture_tests {
+    use super::mouse_capture_after_start as next;
+
+    #[test]
+    fn start_tracks_capture_even_after_click_or_f11() {
+        assert!(!next(true, false, true, true)); // pause
+        assert!(next(false, false, true, true)); // resume
+        assert!(!next(true, false, true, true)); // click or F11 captured it again
+        assert!(next(true, true, true, true)); // held Start does not toggle again
+        assert!(next(true, false, true, false)); // focus loss does not toggle
     }
 }
 /// Instruction count at the last vblank (hang detector).
@@ -158,6 +181,8 @@ impl Osd {
 }
 
 static AUDIO_UNDERRUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AUDIO_MOVIE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static AUDIO_DIAG: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 fn start_audio() -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -170,29 +195,68 @@ fn start_audio() -> Option<cpal::Stream> {
     let config: cpal::StreamConfig = config.into();
     let (rate, channels) = (config.sample_rate as f64, config.channels as usize);
     let step = 48_000.0 / rate;
+    let adaptive = std::env::var_os("DL_AUDIO_ADAPT").is_some_and(|v| v == "1");
+    let diagnostic = std::env::var_os("DL_AUDIO_DIAG").is_some_and(|v| v == "1");
     let gain = std::env::var("DL_AUDIO_GAIN").ok()
         .and_then(|value| value.parse::<f32>().ok())
         .filter(|value| value.is_finite())
         .unwrap_or(1.0)
         .clamp(0.0, 1.0);
     let (mut phase, mut a, mut b, mut started) = (0.0f64, (0.0f32, 0.0f32), (0.0f32, 0.0f32), false);
+    let (mut last, mut fade_in) = ((0.0f32, 0.0f32), 0.0f32);
     let mut fill = TARGET_QUEUE;
+    let (mut previous_end, mut previous_callback): (Option<usize>, Option<(Instant, usize)>) = (None, None);
     let stream = device
         .build_output_stream(
             config,
             move |data: &mut [f32], _| {
                 let mut q = ee_oracle::snd_lle::SAMPLES.lock().unwrap();
+                let queue_start = q.len();
+                if diagnostic {
+                    let now = Instant::now();
+                    if let Some((then, frames)) = previous_callback {
+                        let excess = (now.duration_since(then).as_secs_f64() - frames as f64 / rate).max(0.0);
+                        AUDIO_DIAG[3].fetch_max((excess * 1_000_000.0) as u64, Relaxed);
+                        AUDIO_DIAG[4].fetch_add(1, Relaxed);
+                    }
+                    previous_callback = Some((now, data.len() / channels));
+                    if let Some(end) = previous_end {
+                        let (arrivals, shrank) = audio_rate::queue_arrivals(end, q.len());
+                        AUDIO_DIAG[0].fetch_add(arrivals, Relaxed);
+                        AUDIO_DIAG[5].fetch_add(shrank as u64, Relaxed);
+                    }
+                    AUDIO_DIAG[2].fetch_max(q.len() as u64, Relaxed);
+                    if q.len() < 800 { AUDIO_DIAG[6].fetch_add(1, Relaxed); }
+                }
                 // (Re)start only with a cushion: after a hitch the queue refills before playing resumes, instead of
                 // crackling on every late field.
                 if !started && (q.len() as f64) < TARGET_QUEUE {
-                    data.fill(0.0);
+                    // Finish the fade even when the previous callback ended immediately after an underrun.
+                    for frame in data.chunks_mut(channels) {
+                        last = (last.0 * 0.995, last.1 * 0.995);
+                        if frame.len() == 1 {
+                            frame[0] = (last.0 + last.1) * 0.5;
+                        } else {
+                            frame[0] = last.0;
+                            frame[1] = last.1;
+                            frame[2..].fill(0.0);
+                        }
+                    }
+                    if diagnostic { previous_end = Some(q.len()); }
                     return;
+                }
+                if !started {
+                    phase = 0.0;
+                    a = (0.0, 0.0);
+                    b = (0.0, 0.0);
+                    fade_in = 0.0;
                 }
                 started = true;
                 // Drift control: the game makes 48 kHz audio on the host's video pacing, the device plays on its own
                 // clock. Up to 0.5 % faster or slower playback keeps the queue near TARGET_QUEUE without audible pitch change.
                 fill += (q.len() as f64 - fill) * 0.05;
-                let rate_step = step * (1.0 + ((fill - TARGET_QUEUE) / TARGET_QUEUE * 0.005).clamp(-0.005, 0.005));
+                let rate_step = step * audio_rate::correction(fill, TARGET_QUEUE,
+                    adaptive && !AUDIO_MOVIE.load(std::sync::atomic::Ordering::Relaxed));
                 for frame in data.chunks_mut(channels) {
                     while phase >= 1.0 {
                         phase -= 1.0;
@@ -210,8 +274,10 @@ fn start_audio() -> Option<cpal::Stream> {
                         };
                     }
                     let t = phase as f32;
-                    let l = (a.0 + (b.0 - a.0) * t) * gain;
-                    let r = (a.1 + (b.1 - a.1) * t) * gain;
+                    fade_in = (fade_in + 1.0 / (rate as f32 * 0.005)).min(1.0);
+                    let l = (a.0 + (b.0 - a.0) * t) * gain * fade_in;
+                    let r = (a.1 + (b.1 - a.1) * t) * gain * fade_in;
+                    last = (l, r);
                     phase += rate_step;
                     match frame.len() {
                         1 => frame[0] = (l + r) * 0.5,
@@ -223,6 +289,12 @@ fn start_audio() -> Option<cpal::Stream> {
                             }
                         }
                     }
+                }
+                if diagnostic {
+                    let end = q.len();
+                    // The callback holds the queue lock throughout, so this is its exact consumption.
+                    AUDIO_DIAG[1].fetch_add((queue_start - end) as u64, Relaxed);
+                    previous_end = Some(end);
                 }
             },
             |e| eprintln!("audio: {e}"),
@@ -238,6 +310,27 @@ mod hero_skin;
 mod movie;
 
 /// DL_HERO_SKIN: hero poses snapshotted on the game thread, keyed by the field's EE-ready instant (FieldTiming::ee_ready), for the GPU thread.
+/// DL_REPROJECT: each field's camera (world -> clip), keyed like HERO_POSES.
+static FIELD_CAMS: std::sync::Mutex<std::collections::VecDeque<(Instant, [[f32; 4]; 4])>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+fn reproject_requested() -> bool {
+    static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REQUESTED.get_or_init(|| std::env::var_os("DL_REPROJECT").is_some_and(|v| v == "1") && std::env::var_os("DL_FPS").is_some())
+}
+
+fn reproject_game_hz() -> f64 {
+    static OVERRIDE: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    OVERRIDE.get_or_init(|| std::env::var("DL_HZ").ok().and_then(|v| v.parse::<f64>().ok())
+        .filter(|hz| (1.0..=1000.0).contains(hz))).unwrap_or_else(ee_oracle::ver::field_hz)
+}
+
+fn reproject_on() -> bool {
+    static OUTPUT: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let output = *OUTPUT.get_or_init(|| std::env::var("DL_FPS").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0));
+    let game = reproject_game_hz();
+    reproject_requested() && (30.0..=480.0).contains(&output) && (output / game - 1.0).abs() > 0.01
+}
+
 static HERO_POSES: std::sync::Mutex<std::collections::VecDeque<(Instant, hero_skin::Pose)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 
 fn prepare_hero(subs: &[hero_skin::Sub], cap: &gsfull::gs::Capture) -> Option<hw::hero_pass::HeroFrame> {
@@ -309,7 +402,7 @@ fn movie_skip(hwnd: usize, live_input: bool, armed: &mut bool) -> bool {
             return false;
         }
         let down = [VK_RETURN, VK_SPACE, VK_ESCAPE].iter().any(|&key| GetAsyncKeyState(key as i32) < 0)
-            || gamepad::poll(true).is_some_and(|pad| pad.buttons & (gamepad::START | 0x40) != 0);
+            || gamepad::poll(true).p1.is_some_and(|pad| pad.buttons & (gamepad::START | 0x40) != 0);
         // A button held when the movie opens must be released before it can skip.
         std::mem::replace(armed, !down) && down
     }
@@ -319,6 +412,20 @@ struct Input {
     buttons: u16,
     sticks: [u8; 4],
     quit: bool,
+}
+
+/// DL_COOP_INPUT: how the two controller slots are fed.
+#[derive(Clone, Copy, PartialEq)]
+enum Coop {
+    /// Default: first gamepad merged with keyboard/mouse on P1, P2 absent.
+    Solo,
+    /// Keyboard/mouse on P1, first gamepad on P2.
+    KbPad,
+    /// First gamepad (merged with keyboard/mouse) on P1, second gamepad on P2.
+    Pads,
+    /// Auto two-player routing: keyboard/mouse on P1, SDL pad on P2 by default.
+    /// If 2 pads are connected, keyboard movement is disabled for both players.
+    AutoL21,
 }
 
 fn axis(neg: bool, pos: bool) -> u8 {
@@ -395,7 +502,7 @@ fn read_input(win: &mut Window, captured: bool, wheel_frames: &mut u32, smooth: 
             b |= bit
         }
     };
-    set(win.get_mouse_down(MouseButton::Left), 0x8); // R1 fire
+    set(captured && win.get_mouse_down(MouseButton::Left), 0x8); // R1 fire
     set(win.get_mouse_down(MouseButton::Right) || k(Key::Q), 0x10); // Triangle weapon select
     set(k(Key::Space), 0x40); // Cross jump
     set(k(Key::E), 0x80); // Square
@@ -426,6 +533,49 @@ fn read_input(win: &mut Window, captured: bool, wheel_frames: &mut u32, smooth: 
     Input { buttons: b, sticks, quit: false }
 }
 
+/// Keys and mouse buttons pressed since the previous call (GetAsyncKeyState's low bit): a tap shorter than one field
+/// is gone from the window's key state by the next read. The left button counts only while the mouse is captured.
+fn taps_since_last(lmb: bool) -> u16 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    const MAP: [(i32, u16); 17] = [
+        (0x01, 0x8), (0x02, 0x10), (0x51, 0x10), (0x20, 0x40), (0x45, 0x80), (0x43, 0x20), (0xa0, 0x4), (0xa2, 0x1),
+        (0x46, 0x2), (0x52, 0x200), (0x0d, 0x800), (0x1b, 0x800), (0x09, 0x100), (0x26, 0x1000), (0x27, 0x2000),
+        (0x28, 0x4000), (0x25, 0x8000),
+    ];
+    let mut b = 0;
+    for (vk, bit) in MAP {
+        if unsafe { GetAsyncKeyState(vk) } & 1 != 0 && (vk != 1 || lmb) {
+            b |= bit;
+        }
+    }
+    b
+}
+
+/// DL_DRAW_DIST=k: the mobys' draw distance (moby+0x32, s16; the renderer culls and fades by it) times k, every field,
+/// in the PAL moby table (start 0x222c34, end 0x222c30, 0x100 a moby, state +0x20 >= 0xfe is a free slot). The update
+/// distance (+0x30, AI and animation) stays the game's. `dd`: moby address -> (the game's value, the value written).
+fn scale_draw_dist(ram: &mut [u8], k: f32, dd: &mut std::collections::HashMap<u32, (i16, i16)>) {
+    let rd = |ram: &[u8], a: usize| u32::from_le_bytes(ram[a..a + 4].try_into().unwrap());
+    let (start, end) = (rd(ram, 0x222c34), rd(ram, 0x222c30));
+    if start < 0x100000 || end as usize > ram.len() || end <= start || (end - start) % 0x100 != 0 || end - start > 0x100 * 4096 {
+        return;
+    }
+    for m in (start..end).step_by(0x100) {
+        let a = m as usize;
+        if ram[a + 0x20] >= 0xfe {
+            continue;
+        }
+        let cur = i16::from_le_bytes([ram[a + 0x32], ram[a + 0x33]]);
+        let game = match dd.get(&m) {
+            Some(&(game, written)) if written == cur => game,
+            _ => cur,
+        };
+        let new = if game > 0 { (game as f32 * k).round().clamp(1.0, i16::MAX as f32) as i16 } else { game };
+        ram[a + 0x32..a + 0x34].copy_from_slice(&new.to_le_bytes());
+        dd.insert(m, (game, new));
+    }
+}
+
 fn pad_report(buttons: u16, sticks: [u8; 4]) -> [u8; 18] {
     let nb = !buttons;
     let mut r = [0u8; 18];
@@ -437,6 +587,24 @@ fn pad_report(buttons: u16, sticks: [u8; 4]) -> [u8; 18] {
         r[6 + i] = if buttons & m != 0 { 0xff } else { 0 };
     }
     r
+}
+
+/// DL_COOP_TEST_KEYS: synthetic neutral P2 driven by the physical minifb keyboard (P/L/Semicolon/Apostrophe);
+/// stays connected but neutral while the window is unfocused, opposing keys cancel.
+fn coop_test_pad(win: &mut Window) -> gamepad::State {
+    let (x, y) = if win.is_active() {
+        let (up, down) = (win.is_key_down(Key::P), win.is_key_down(Key::Semicolon));
+        let (left, right) = (win.is_key_down(Key::L), win.is_key_down(Key::Apostrophe));
+        ((right as i8 - left as i8), (down as i8 - up as i8))
+    } else {
+        (0, 0)
+    };
+    let axis = |v: i8| match v {
+        -1 => 0x00,
+        1 => 0xff,
+        _ => 0x80,
+    };
+    gamepad::State { buttons: 0, sticks: [0x80, 0x80, axis(x), axis(y)] }
 }
 
 /// The window is created and used on the game thread only (the vblank callback runs there): `Send` is never exercised.
@@ -580,6 +748,11 @@ fn run() -> std::process::ExitCode {
         WindowOptions { none: fullscreen, borderless: fullscreen, title: !fullscreen, resize: !fullscreen, scale: minifb::Scale::FitScreen, scale_mode: minifb::ScaleMode::AspectRatioStretch, ..WindowOptions::default() },
     )
     .expect("window"));
+    if let Some(icon) = std::env::current_exe().ok().map(|p| p.with_file_name("gladiator.ico")).filter(|p| p.is_file()) {
+        use std::os::windows::ffi::OsStrExt;
+        let path: Vec<u16> = icon.as_os_str().encode_wide().chain(Some(0)).collect();
+        gw.0.set_icon(minifb::Icon::Path(path.as_ptr()));
+    }
     if fullscreen {
         use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
         use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOZORDER, SWP_SHOWWINDOW};
@@ -637,19 +810,51 @@ fn run() -> std::process::ExitCode {
             .and_then(|v| v.parse::<usize>().ok())
             .and_then(|index| [0, 2, 3, 4, 5].get(index).copied());
         let live_input = std::env::var_os("DL_PADLOG").is_none();
+        // Every movie answers "skipped" (replays were recorded so); DL_MOVIE_RESULT=real gives the real answer. Off by
+        // default: with it the front end loops the attract movie and never reaches the title screen yet (see TASK.md).
+        // Live play (no DL_PADLOG) answers the real result since 15.12 (title screen + demo); replays keep "skipped".
+        // DL_MOVIE_RESULT=real / =legacy forces either.
+        let legacy_skip = match std::env::var("DL_MOVIE_RESULT").as_deref() {
+            Ok("real") => false,
+            Ok("legacy") => true,
+            _ => !live_input,
+        };
         let _ = ee_oracle::MOVIE_HOOK.set(Box::new(move |iso, lba, length, track| {
+            AUDIO_MOVIE.store(true, Relaxed);
             let track = override_track.unwrap_or(track);
             eprintln!("movie: LBA {lba:#x}, {length} bytes, audio stream {track}");
             ee_oracle::snd_lle::SAMPLES.lock().unwrap().clear();
             let wav = std::sync::Mutex::new(Vec::<(i16, i16)>::new());
             let dump = std::env::var_os("DL_MOVIE_WAV");
             let mut skip_armed = false;
+            let title = ee_oracle::TITLE_TEXT.lock().ok().and_then(|g| g.clone());
+            let title_t0 = std::cell::Cell::new(None::<std::time::Instant>);
             let (pictures, skipped) = movie::play(
                 iso,
                 lba,
                 length,
                 track,
-                &|p| movie_full.push_movie(p.w, p.h, p.rgba),
+                &|mut p| {
+                    if let Some(t) = title.as_ref() {
+                        let t0 = *title_t0.get().get_or_insert_with(std::time::Instant::now);
+                        title_t0.set(Some(t0));
+                        // the game's counter steps once per PAL field while its player runs
+                        movie::title_overlay(&mut p, t, t.count0.wrapping_add((t0.elapsed().as_secs_f64() * 50.0) as u32));
+                    }
+                    // DL_MOVIE_SHOT=dir:i,j,..: pictures i, j (counted over all movies) as PPM files, for checks
+                    if let Ok(v) = std::env::var("DL_MOVIE_SHOT") {
+                        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = N.fetch_add(1, Relaxed);
+                        if let Some((dir, list)) = v.rsplit_once(':') {
+                            if list.split(',').any(|s| s.parse() == Ok(n)) {
+                                let mut f = format!("P6\n{} {}\n255\n", p.w, p.h).into_bytes();
+                                f.extend(p.rgba.chunks(4).flat_map(|c| [c[0], c[1], c[2]]));
+                                let _ = std::fs::write(format!("{dir}/movie_{n:06}.ppm"), f);
+                            }
+                        }
+                    }
+                    movie_full.push_movie(p.w, p.h, p.rgba)
+                },
                 &|s| {
                     if let Ok(mut q) = ee_oracle::snd_lle::SAMPLES.lock() {
                         q.extend(s.iter().copied());
@@ -660,6 +865,7 @@ fn run() -> std::process::ExitCode {
                 },
                 &mut || movie_gpu_failed.as_ref().is_some_and(|failed| failed.load(Relaxed)) || movie_skip(hwnd, live_input, &mut skip_armed),
             );
+            AUDIO_MOVIE.store(false, Relaxed);
             if skipped {
                 ee_oracle::snd_lle::SAMPLES.lock().unwrap().clear();
             }
@@ -686,6 +892,7 @@ fn run() -> std::process::ExitCode {
                 }
                 let _ = std::fs::write(path, f);
             }
+            legacy_skip || skipped
         }));
     }
     // Drops before Cpu (which owns GameWin in its vblank callback): surface dies before HWND.
@@ -775,6 +982,18 @@ fn run() -> std::process::ExitCode {
                 let mut trace = trace_slow_present.then(|| std::fs::File::create("dl-present-trace.tsv").ok())
                     .flatten()
                     .map(std::io::BufWriter::new);
+                // DL_FPS=hz (e.g. 120, 144): the window is presented at that rate, the last frame again until the next field
+                // is ready (the game still runs at its field rate); unset or 0: one present per field as before
+                let out_dt = std::env::var("DL_FPS").ok().and_then(|v| v.parse::<f64>().ok())
+                    .filter(|hz| (30.0..=480.0).contains(hz)).map(|hz| Duration::from_secs_f64(1.0 / hz));
+                // a presenter thread of its own: the render thread is busy for several ms per field
+                let presenter = out_dt.map(|dt| {
+                    let hz = 1.0 / dt.as_secs_f64();
+                    eprintln!("output: {hz:.1} Hz (DL_FPS), last frame repeated between fields by a presenter thread");
+                    let r = h.start_repeat();
+                    let r2 = r.clone();
+                    (r, std::thread::Builder::new().name("presenter".into()).spawn(move || r2.run(hz)).ok())
+                });
                 loop {
                     if h.failure_flag().load(Relaxed) { break; }
                     let waiting = trace.as_ref().map(|_| Instant::now());
@@ -874,6 +1093,10 @@ fn run() -> std::process::ExitCode {
                     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd as _, &mut rc) };
                     let tp = Instant::now();
                     let (cw, ch) = ((rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32);
+                    if cw > 0 && ch > 0 {
+                        hw::WINDOW_ASPECT.store((cw as f32 / ch as f32).to_bits(), Relaxed);
+                        ee_oracle::WINDOW_ASPECT.store((cw as f32 / ch as f32).to_bits(), Relaxed);
+                    }
                     h.osd_show = OSD_ON.load(Relaxed);
                     if h.osd_show {
                         if let Some(pic) = osd.frame((ch / 360).clamp(1, 4)) {
@@ -882,6 +1105,11 @@ fn run() -> std::process::ExitCode {
                     }
                     if suppress_present {
                         continue;
+                    }
+                    if presenter.is_some() && reproject_on() {
+                        h.rp_field = GUEST_FIELDS.load(Relaxed);
+                        h.rp_hz = reproject_game_hz() as f32;
+                        h.field_camera = field_timing.and_then(|f| FIELD_CAMS.lock().ok()?.iter().find(|(at, _)| *at == f.ee_ready).map(|c| c.1));
                     }
                     if !h.present_window(cw, ch) {
                         cutscene_hold.reset();
@@ -948,6 +1176,12 @@ fn run() -> std::process::ExitCode {
                         o.2 += ms;
                     }
                 }
+                if let Some((r, j)) = presenter {
+                    r.stop.store(true, Relaxed);
+                    if let Some(j) = j {
+                        let _ = j.join();
+                    }
+                }
             })
             .expect("gpu thread"));
     }
@@ -955,14 +1189,24 @@ fn run() -> std::process::ExitCode {
     let mut hw_frames = 0u64;
     let mut hw_ms = 0f64;
     let mut start_was = false;
+    // draw distance multiplier: off unless DL_DRAW_DIST is set (it changes how the game plays out)
+    let draw_dist: f32 = std::env::var("DL_DRAW_DIST").ok().and_then(|v| v.parse().ok())
+        .unwrap_or(1.0); // x1 by default since 15.12 evening: with x2 a replay plays out differently (see TASK.md п.k2)
+    let mut draw_dist_seen = std::collections::HashMap::<u32, (i16, i16)>::new();
+    if draw_dist != 1.0 {
+        eprintln!("draw distance x{draw_dist}");
+    }
+    // short presses: every new press reaches the game for at least DL_MIN_PRESS_FIELDS fields (default 3 = 50 ms; the game
+    // itself reads the pad at its frame rate, 30 Hz in places); 0 turns it off
+    let min_press: u64 = std::env::var("DL_MIN_PRESS_FIELDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+    let (mut press_prev, mut hold_until) = (0u16, [0u64; 16]);
     let (mut captured, mut f11_was, mut wheel, mut smooth) = (true, false, 0u32, (0f32, 0f32));
     let mut f10_was = false;
     if std::env::var("DL_OSD").is_ok_and(|v| v == "0") {
         OSD_ON.store(false, std::sync::atomic::Ordering::Relaxed);
     }
-    // The mouse is released while the game is (probably) paused: Start toggles that guess; a click into the window takes
-    // the mouse back (that click is not passed to the game).
-    let (mut paused_guess, mut lmb_was, mut swallow_lmb) = (false, false, false);
+    // Click-to-capture and F11 change capture independently of the guest's unknown pause state.
+    let (mut lmb_was, mut swallow_lmb) = (false, false);
     let mut next = Instant::now();
     let log_path = std::env::var_os("DL_PLAY_LOG").unwrap_or_else(|| "dl-play.log".into());
     let mut log = std::fs::File::create(&log_path).expect("log");
@@ -972,7 +1216,20 @@ fn run() -> std::process::ExitCode {
         data
     });
     let mut padlog = pad_replay.is_none().then(|| std::io::BufWriter::new(std::fs::File::create("dl-play.pad").expect("pad log")));
+    // Co-op input stays out of the 18-byte P1 replay (a replay has no P2 track, so P2 is absent there).
+    let coop = match std::env::var("DL_COOP_INPUT").as_deref() {
+        Ok("kbpad") => Coop::KbPad,
+        Ok("pads") => Coop::Pads,
+        Ok("l21") => Coop::AutoL21,
+        Ok("solo") => Coop::Solo,
+        _ => Coop::AutoL21,
+    };
+    // DL_COOP_TEST_KEYS=1: KbPad live only, P2 is a synthetic neutral pad on the physical keyboard
+    // (P up, L left, Semicolon down, Apostrophe right), so co-op can be checked with a single controller.
+    let coop_test_keys = coop == Coop::KbPad && std::env::var_os("DL_COOP_TEST_KEYS").is_some_and(|v| v == "1");
+    eprintln!("coop mode: {} (DL_COOP_TEST_KEYS={})", match coop { Coop::Solo => "solo", Coop::KbPad => "kbpad", Coop::Pads => "pads", Coop::AutoL21 => "auto-l21" }, coop_test_keys as u8);
     let (mut field, t_start, mut t_last) = (0u64, Instant::now(), 0f64);
+    let mut p2_left_prev: Option<[u8; 2]> = None;
     // per-window timing (the log line every 60 fields): game code between vblanks, blocked on the send into the
     // VU1 stage, the pacing sleep; and the VU1 / GS stages' work over the same window (deltas of their counters)
     let (mut cb_end, mut w_ee, mut w_send, mut w_sleep) = (Instant::now(), 0f64, 0f64, 0f64);
@@ -1003,6 +1260,7 @@ fn run() -> std::process::ExitCode {
     let mut frame_time = Duration::from_secs_f64(1.0 / hz);
     let trace_fields = use_gpu && std::env::var_os("DL_TRACE_SLOW_PRESENT").is_some_and(|v| v != "0");
     let hero_skin_on = use_gpu && std::env::var_os("DL_HERO_SKIN").is_some();
+    let reproject_cams = use_gpu && reproject_requested();
     let mut ee_cycles = if trace_fields { game_thread_cycles() } else { 0 };
     let mut ee_icount = cpu.icount;
     struct Quit;
@@ -1012,8 +1270,26 @@ fn run() -> std::process::ExitCode {
         if gpu_failed.as_ref().is_some_and(|failed| failed.load(Relaxed)) {
             std::panic::resume_unwind(Box::new(Quit));
         }
+        // the game's own widescreen option (PAL 0x171E6B), locked on as in dl-shot (DL_FORCE_WIDESCREEN=0: the game's own setting);
+        // the HUD edge rule only runs in that mode
+        static FORCE_WIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *FORCE_WIDE.get_or_init(|| std::env::var_os("DL_FORCE_WIDESCREEN").is_none_or(|v| v != "0")) {
+            cpu.mem.ram[0x171e6b] = 1;
+        }
+        let wide = cpu.mem.ram[0x171e6b] != 0;
+        hw::GAME_WIDESCREEN.store(wide, Relaxed);
+        {
+            static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+            let probe = u32::from(cpu.mem.ram[0x171e6b]) | u32::from(cpu.mem.ram[0x171deb]) << 8;
+            if SEEN.swap(probe, Relaxed) != probe {
+                eprintln!("hud: widescreen bytes 0x171e6b={} 0x171deb={}", probe & 0xff, probe >> 8);
+            }
+        }
         w_ee += cb_end.elapsed().as_secs_f64();
         debug_pokes_and_dumps(cpu);
+        if draw_dist != 1.0 && draw_dist > 0.0 && ee_oracle::ver::disc() == ee_oracle::ver::Disc::Gladiator {
+            scale_draw_dist(&mut cpu.mem.ram, draw_dist, &mut draw_dist_seen);
+        }
         GUEST_FIELDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let level_now = cpu.mem.ram[0x21de98] as u32;
         if CUR_LEVEL.swap(level_now, std::sync::atomic::Ordering::Relaxed) != level_now {
@@ -1047,6 +1323,16 @@ fn run() -> std::process::ExitCode {
                 std::panic::resume_unwind(Box::new(Quit));
             }
         }
+        if reproject_cams {
+            if let Some(vp) = hero_skin::camera_snapshot(&cpu.mem.ram) {
+                if let Ok(mut q) = FIELD_CAMS.lock() {
+                    q.push_back((ts, vp));
+                    while q.len() > 8 {
+                        q.pop_front();
+                    }
+                }
+            }
+        }
         if hero_skin_on {
             if let Some(pose) = hero_skin::snapshot(&cpu.mem.ram) {
                 if let Ok(mut q) = HERO_POSES.lock() {
@@ -1060,7 +1346,7 @@ fn run() -> std::process::ExitCode {
         let _ = ftx.send(FieldIn {
             suppress_present: ee_oracle::presentation::pal_vox_loader_wait(cpu),
             jobs, crtc: Crtc::from_regs(&cpu.mem.gs), main_fbp: gsfull::video_main_fbp(),
-            ee_timing: (trace_fields || hero_skin_on).then_some((cb_end, ts)),
+            ee_timing: (trace_fields || hero_skin_on || reproject_cams).then_some((cb_end, ts)),
         });
         w_send += ts.elapsed().as_secs_f64();
         if ee_slow {
@@ -1105,21 +1391,18 @@ fn run() -> std::process::ExitCode {
             unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ClipCursor(std::ptr::null()) };
             std::panic::resume_unwind(Box::new(Quit));
         }
-        let pad = if pad_replay.is_none() { gamepad::poll(win.is_active()) } else { None };
-        let start = win.is_key_down(Key::Escape) || win.is_key_down(Key::Enter)
-            || pad.as_ref().is_some_and(|pad| pad.buttons & gamepad::START != 0);
-        if start && !start_was && win.is_active() && pad_replay.is_none() {
-            // the press that pauses releases the mouse, the press that resumes takes it back
-            paused_guess = !paused_guess;
-            captured = !paused_guess;
+        let pads = if pad_replay.is_none() { gamepad::poll(win.is_active()) } else { gamepad::Pads::default() };
+        if !win.is_active() && captured {
+            captured = false;
             smooth = (0.0, 0.0);
-            win.set_cursor_visibility(!captured);
+            win.set_cursor_visibility(true);
         }
-        start_was = start;
         let lmb = win.get_mouse_down(MouseButton::Left);
         if lmb && !lmb_was && !captured && win.is_active() && pad_replay.is_none() && win.get_mouse_pos(minifb::MouseMode::Discard).is_some() {
             captured = true;
             swallow_lmb = true;
+            press_prev &= !0x8;
+            hold_until[3] = 0;
             smooth = (0.0, 0.0);
             win.set_cursor_visibility(false);
         }
@@ -1130,8 +1413,10 @@ fn run() -> std::process::ExitCode {
         }
         f10_was = f10;
         let f11 = win.is_key_down(Key::F11);
-        if f11 && !f11_was {
+        if f11 && !f11_was && win.is_active() && pad_replay.is_none() {
             captured = !captured;
+            smooth = (0.0, 0.0);
+            if captured && lmb { swallow_lmb = true; }
             win.set_cursor_visibility(!captured);
         }
         f11_was = f11;
@@ -1143,14 +1428,64 @@ fn run() -> std::process::ExitCode {
                 swallow_lmb = false;
             }
         }
-        if let Some(pad) = pad {
-            inp.buttons |= pad.buttons;
-            // A deflected physical stick takes precedence over its mouse or keyboard counterpart.
-            for offset in [0, 2] {
-                let pair = &pad.sticks[offset..offset + 2];
-                if pair != [0x80; 2] {
-                    inp.sticks[offset..offset + 2].copy_from_slice(pair);
+        // P1 and P2 are separate guest ports; P2 never takes part in host capture or pause logic below.
+        let active_coop = if coop == Coop::AutoL21 && cpu.mem.ram[0x21de98] != 21 { Coop::Solo } else { coop };
+        let two_pads = active_coop == Coop::AutoL21 && pads.p2.is_some();
+        let (p1_pad, p2_pad) = match active_coop {
+            Coop::Solo => (pads.p1, None),
+            Coop::KbPad => (None, pads.p1),
+            Coop::Pads => (pads.p1, pads.p2),
+            Coop::AutoL21 => {
+                // Auto two-player routing: keyboard/mouse on P1, SDL pad on P2 by default.
+                // If 2 pads are connected, keyboard movement is disabled for both players.
+                if pads.p2.is_some() {
+                    // 2 pads present: use both pads, disable keyboard movement
+                    (pads.p1, pads.p2)
+                } else {
+                    // Default: keyboard/mouse on P1, no pad on P2 yet
+                    (None, pads.p1)
                 }
+            }
+        };
+        if let Some(pad) = p1_pad {
+                inp.buttons = if two_pads { pad.buttons } else { inp.buttons | pad.buttons };
+                // A deflected physical stick takes precedence over its mouse or keyboard counterpart.
+                // Copy pad sticks: when deflected they override keyboard; when neutral (0x80)
+                // the original behavior preserves keyboard input. For AutoL21 two-pad mode,
+                // keyboard movement is disabled separately after this block.
+                for offset in [0, 2] {
+                    let pair = &pad.sticks[offset..offset + 2];
+                    if two_pads || pair != [0x80; 2] {
+                        inp.sticks[offset..offset + 2].copy_from_slice(pair);
+                    }
+                }
+            }
+        if !two_pads && pad_replay.is_none() && min_press > 0 {
+            let tapped = if win.is_active() { taps_since_last(captured && !swallow_lmb) } else { 0 };
+            let now = inp.buttons | tapped;
+            let rising = now & !press_prev;
+            press_prev = now;
+            let mut held = 0u16;
+            for bit in 0..16 {
+                if rising >> bit & 1 != 0 {
+                    hold_until[bit] = field + min_press;
+                }
+                if field < hold_until[bit] {
+                    held |= 1 << bit;
+                }
+            }
+            inp.buttons = now | held;
+        }
+        if pad_replay.is_none() {
+            let start_sent = inp.buttons & 0x800 != 0;
+            let next_capture = mouse_capture_after_start(captured, start_was, start_sent, win.is_active());
+            start_was = start_sent;
+            if next_capture != captured {
+                captured = next_capture;
+                smooth = (0.0, 0.0);
+                inp.sticks[0..2].copy_from_slice(&[0x80; 2]);
+                win.set_cursor_visibility(!captured);
+                if !captured { cursor_delta(win, false); }
             }
         }
         if inp.quit {
@@ -1162,6 +1497,22 @@ fn run() -> std::process::ExitCode {
         });
         let rep = recorded.unwrap_or_else(|| pad_report(inp.buttons, inp.sticks));
         cpu.pad = Some(rep);
+        // Port 1: P2's own report while a controller is in that slot; None (no device) otherwise or in a replay.
+        let p2_pad = if coop_test_keys && pad_replay.is_none() {
+            Some(coop_test_pad(win))
+        } else {
+            p2_pad
+        };
+        if coop_test_keys && pad_replay.is_none() {
+            if let Some(p) = p2_pad.as_ref() {
+                let left = [p.sticks[2], p.sticks[3]];
+                if p2_left_prev != Some(left) {
+                    p2_left_prev = Some(left);
+                    eprintln!("P2 synthetic left stick {left:02x?} at field {field}");
+                }
+            }
+        }
+        cpu.pad2 = p2_pad.map(|p| pad_report(p.buttons, p.sticks));
         // input record (replayable headless: dl-shot DL_PADLOG=dl-play.pad) + a status line every 60 fields
         {
             use std::io::Write;
@@ -1235,6 +1586,10 @@ fn run() -> std::process::ExitCode {
                     let (ri, ist, rns) = (ee_oracle::REC_INSNS.load(R), ee_oracle::INTERP_STEPS.load(R), ee_oracle::REC_NS.load(R));
                     let mut p = PREV.lock().unwrap();
                     let _ = writeln!(log, "snd-ee: {:.2} ms/field in the sound calls, audio underruns {}", ee_oracle::snd_lle::EE_NS.swap(0, R) as f64 / 60e6, AUDIO_UNDERRUNS.load(R));
+                    if std::env::var_os("DL_AUDIO_DIAG").is_some_and(|v| v == "1") {
+                        let d = AUDIO_DIAG.each_ref().map(|v| v.swap(0, R));
+                        let _ = writeln!(log, "audio-diag: interval {:.3}s arrivals_est {} consumed {} queue_max {} callback_late_max {:.3}ms callbacks {} queue_shrinks {} queue_below_800 {}", window_s, d[0], d[1], d[2], d[3] as f64 / 1000.0, d[4], d[5], d[6]);
+                    }
                     let _ = writeln!(log, "ee-split: compiled {:.2}M insns {:.1} ms/field | interpreter {:.2}M steps per field", (ri - p.0) as f64 / 60e6, (rns - p.2) as f64 / 60e6, (ist - p.1) as f64 / 60e6);
                     *p = (ri, ist, rns);
                 }
@@ -1245,7 +1600,9 @@ fn run() -> std::process::ExitCode {
                     let pm = hw::PRESENT_MAX_NS.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
                     let gap = MAX_PRESENT_GAP_NS.swap(0, Relaxed) as f64 / 1e6;
                     let long = LONG_PRESENT_GAPS.swap(0, Relaxed);
-                    let _ = writeln!(log, "  diag: {d} | output {:.1} FPS | present avg {pa:.1} max {pm:.1} ms | gap max {gap:.1} ms, {long} over 20 ms", hw_frames as f64 / window_s);
+                    let repeats = hw::REPEAT_FRAMES.swap(0, std::sync::atomic::Ordering::Relaxed);
+                    let synth = hw::SYNTH_FRAMES.swap(0, std::sync::atomic::Ordering::Relaxed);
+                    let _ = writeln!(log, "  diag: {d} | output {:.1} FPS ({repeats} repeats, {synth} reprojected) | present avg {pa:.1} max {pm:.1} ms | gap max {gap:.1} ms, {long} over 20 ms", (hw_frames + repeats + synth) as f64 / window_s);
                 }
                 {
                     use std::sync::atomic::Ordering::Relaxed;
@@ -1381,6 +1738,42 @@ fn run() -> std::process::ExitCode {
     let _ = r;
     // Join and destroy the surface before Cpu drops its callback-owned Win32 window.
     drop(render_thread);
+    // The game left a level with LoadExecPS2 of its own boot program (STOP 0x06): live play starts dl-play again with the
+    // program's arguments (DL_BOOT_ARGS) and waits for it, so the launcher's console stays. Replays (DL_PADLOG) and
+    // DL_NO_RELAUNCH=1 stop as before; at most 64 restarts in a row (DL_RELAUNCH_DEPTH).
+    let load_exec = ee_oracle::LOAD_EXEC.lock().ok().and_then(|mut g| g.take());
+    if let Some((file, args)) = load_exec {
+        let depth: u32 = std::env::var("DL_RELAUNCH_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let own = file.trim().eq_ignore_ascii_case(&format!("cdrom0:\\{};1", ee_oracle::ver::disc().boot_file()));
+        use std::io::Write;
+        // DL_RELAUNCH=1 restarts a replay too (tests): the new run plays live, without the replay and the warp.
+        let forced = std::env::var("DL_RELAUNCH").is_ok_and(|v| v == "1");
+        if own && (forced || std::env::var_os("DL_PADLOG").is_none()) && !std::env::var_os("DL_NO_RELAUNCH").is_some_and(|v| v != "0") && depth < 64 {
+            let _ = writeln!(hlog, "LoadExecPS2 {file} {args:?}: starting the game again (restart {})", depth + 1);
+            let _ = hlog.flush();
+            // close this run's window and audio before the new one opens its own
+            drop(cpu);
+            let exe = std::env::current_exe();
+            let status = exe.and_then(|exe| {
+                std::process::Command::new(exe)
+                    .args(std::env::args_os().skip(1))
+                    .env("DL_BOOT_ARGS", args.join("\u{1f}"))
+                    .env("DL_RELAUNCH_DEPTH", (depth + 1).to_string())
+                    .env_remove("DL_PADLOG")
+                    .env_remove("DL_POKE")
+                    .env_remove("DL_RELAUNCH")
+                    .status()
+            });
+            match status {
+                Ok(s) => return std::process::ExitCode::from(s.code().unwrap_or(1).clamp(0, 255) as u8),
+                Err(e) => {
+                    let _ = writeln!(hlog, "restart failed: {e}");
+                }
+            }
+        } else {
+            let _ = writeln!(hlog, "LoadExecPS2 {file} {args:?}: not restarted (replay, DL_NO_RELAUNCH, other program or too many restarts)");
+        }
+    }
     if run_gpu_failed.as_ref().is_some_and(|failed| failed.load(Relaxed)) {
         use std::io::Write;
         let _ = writeln!(hlog, "GPU FATAL: clean software restart requested (exit 76); see stderr for cause and last presented field");

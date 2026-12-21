@@ -6605,7 +6605,7 @@ pub(crate) unsafe fn run(vu: &mut Vu1, entry: usize, top: u32, itop: u32, sink: 
             i1 = (i3.wrapping_add(0x5)) & 0xffff;
             // 2470
             let u = _mm_sub_ps(cl!(f1), cl!(f18));
-            jt = ((hzo as usize) * 8) & 0x3ff8;
+            jt = ((i1 as usize) * 8) & 0x3ff8;
             i15 = (1168);
             f14 = u;
             m_2470_0 = u;
@@ -7963,7 +7963,7 @@ pub(crate) unsafe fn run(vu: &mut Vu1, entry: usize, top: u32, itop: u32, sink: 
         526 => {
             pairs += 1; cyc += 1;
             // 3a60
-            jt = ((hzo as usize) * 8) & 0x3ff8;
+            jt = ((i15 as usize) * 8) & 0x3ff8;
             n = 24;
         }
         527 => {
@@ -10096,7 +10096,7 @@ pub(crate) unsafe fn run(vu: &mut Vu1, entry: usize, top: u32, itop: u32, sink: 
         659 => {
             pairs += 2; cyc += 2;
             // 3a60
-            jt = ((hzo as usize) * 8) & 0x3ff8;
+            jt = ((i15 as usize) * 8) & 0x3ff8;
             // 3a68
             { let a = (i9.wrapping_add(0x6) & 0x3ff) as usize; let v = i2 & 0xffff; (*d.add(a))[0] = v; }
             n = match jt { 0x2a0 => 679, 0x2d8 => 678, 0x12b8 => 677, 0x1f78 => 676, 0x1fb0 => 675, 0x2300 => 674, 0x2480 => 673, 0x3510 => 672, 0x3658 => 671, 0x3668 => 670, 0x3678 => 669, 0x36e8 => 668, 0x3738 => 667, 0x3798 => 666, 0x37e0 => 665, 0x3930 => 664, 0x3980 => 663, 0x39b8 => 662, 0x39d8 => 661, 0x3a10 => 660, _ => { bail = 71; break 'run; } };
@@ -10556,7 +10556,7 @@ pub(crate) unsafe fn run(vu: &mut Vu1, entry: usize, top: u32, itop: u32, sink: 
         711 => {
             pairs += 2; cyc += 2;
             // 3a60
-            jt = ((hzo as usize) * 8) & 0x3ff8;
+            jt = ((i15 as usize) * 8) & 0x3ff8;
             // 3a68
             { let a = (i9.wrapping_add(0x6) & 0x3ff) as usize; let v = i2 & 0xffff; (*d.add(a))[0] = v; }
             n = match jt { 0x2a0 => 736, 0x2d8 => 733, 0x12b8 => 732, 0x1f78 => 731, 0x1fb0 => 730, 0x2300 => 729, 0x2480 => 728, 0x3510 => 725, 0x3658 => 724, 0x3668 => 722, 0x3678 => 721, 0x36e8 => 720, 0x3738 => 719, 0x3798 => 718, 0x37e0 => 717, 0x3930 => 716, 0x3980 => 715, 0x39b8 => 714, 0x39d8 => 713, 0x3a10 => 712, _ => { bail = 73; break 'run; } };

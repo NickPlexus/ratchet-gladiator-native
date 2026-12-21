@@ -399,6 +399,153 @@ fn fs_blit(i: BOut) -> @location(0) vec4<f32> {
     return vec4<f32>(rgb * display_gain / (1.0 + (display_gain - 1.0) * rgb), 1.0);
 }
 
+// DL_REPROJECT: the field's depth copied out (R32Float), then the last field drawn again for a camera moved on
+@group(0) @binding(0) var rpz: texture_depth_2d;
+@group(0) @binding(0) var rpz_ms: texture_depth_multisampled_2d;
+@fragment
+fn fs_rp_depth(i: BOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureLoad(rpz, vec2<i32>(i.pos.xy), 0), 0.0, 0.0, 1.0);
+}
+@fragment
+fn fs_rp_depth_ms(i: BOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(textureLoad(rpz_ms, vec2<i32>(i.pos.xy), 0), 0.0, 0.0, 1.0);
+}
+struct RpU {
+    // rows of F = inverse(field camera) . shown camera (row vectors: clip = (x, y, z, 1) F)
+    f0: vec4<f32>,
+    f1: vec4<f32>,
+    f2: vec4<f32>,
+    f3: vec4<f32>,
+    // target width, height; target pixels per GS pixel x, y
+    size: vec4<f32>,
+    mask0: vec4<u32>,
+    mask1: vec4<u32>,
+};
+@group(0) @binding(2) var rp_depth: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> rp: RpU;
+fn rp_ndc(p: vec2<f32>, d: f32) -> vec4<f32> {
+    let gs = p / rp.size.zw + vec2<f32>(1792.0, 1824.0);
+    return vec4<f32>((gs.x - 2048.0) / 1024.0, (gs.y - 2048.0) / 832.0, (8388112.5 - d * 16777216.0) / 8388079.5, 1.0);
+}
+fn rp_px(h: vec4<f32>) -> vec2<f32> {
+    let n = h.xy / h.w;
+    return (vec2<f32>(2048.0 + 1024.0 * n.x, 2048.0 + 832.0 * n.y) - vec2<f32>(1792.0, 1824.0)) * rp.size.zw;
+}
+fn rp_protected(p: vec2<f32>) -> bool {
+    let tile = vec2<u32>(clamp(floor(p / rp.size.xy * 16.0), vec2<f32>(0.0), vec2<f32>(15.0)));
+    let bit = tile.y * 16u + tile.x;
+    let word = bit / 32u;
+    var bits = rp.mask0[word % 4u];
+    if (word >= 4u) { bits = rp.mask1[word % 4u]; }
+    return (bits & (1u << (bit % 32u))) != 0u;
+}
+fn rp_fade(p: vec2<f32>) -> f32 {
+    let tile_size = rp.size.xy / 16.0;
+    let cell = vec2<i32>(floor(p / tile_size));
+    var distance = 1e9;
+    for (var y = -1; y <= 1; y = y + 1) {
+        for (var x = -1; x <= 1; x = x + 1) {
+            let neighbor = cell + vec2<i32>(x, y);
+            if (all(neighbor >= vec2<i32>(0)) && all(neighbor < vec2<i32>(16))) {
+                let lo = vec2<f32>(neighbor) * tile_size;
+                if (rp_protected(lo + tile_size * 0.5)) {
+                    let delta = max(max(lo - p, p - (lo + tile_size)), vec2<f32>(0.0));
+                    distance = min(distance, length(delta));
+                }
+            }
+        }
+    }
+    return smoothstep(0.0, min(tile_size.x, tile_size.y) * 0.5, distance);
+}
+@fragment
+fn fs_reproject(i: BOut) -> @location(0) vec4<f32> {
+    let size = rp.size.xy;
+    let pout = i.uv * size;
+    let dims = vec2<i32>(textureDimensions(rp_depth));
+    if (rp_protected(pout)) {
+        let c = textureSampleLevel(src, smp, i.uv, 0.0);
+        let rgb = clamp(floor(c.rgb) / 255.0, vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(rgb * display_gain / (1.0 + (display_gain - 1.0) * rgb), 1.0);
+    }
+    // backward warp: find the source pixel whose world point lands on this one (fixed-point steps)
+    var ps = pout;
+    for (var k: i32 = 0; k < 4; k = k + 1) {
+        let d = textureLoad(rp_depth, clamp(vec2<i32>(ps), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
+        let v = rp_ndc(ps, d);
+        let h = v.x * rp.f0 + v.y * rp.f1 + v.z * rp.f2 + v.w * rp.f3;
+        if (h.w <= 1e-6) { break; }
+        ps = ps + (pout - rp_px(h));
+    }
+    if (any(ps != ps)) { ps = pout; }
+    let shift = ps - pout;
+    let magnitude = length(shift);
+    ps = pout + shift * (1.0 - smoothstep(24.0, 64.0, magnitude)) * rp_fade(pout);
+    if (any(ps < vec2<f32>(0.0)) || any(ps >= size) || rp_protected(ps)) { ps = pout; }
+    let d0 = textureLoad(rp_depth, clamp(vec2<i32>(pout), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
+    let d1 = textureLoad(rp_depth, clamp(vec2<i32>(ps), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
+    if (abs(d0 - d1) > 0.02) { ps = pout; }
+    let c = textureSampleLevel(src, smp, ps / size, 0.0);
+    let rgb = clamp(floor(c.rgb) / 255.0, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(rgb * display_gain / (1.0 + (display_gain - 1.0) * rgb), 1.0);
+}
+
+// movies: bilinear (0), Lanczos2 with the ringing clamped to the nearest 2x2 (1), that + contrast-adaptive sharpening (2)
+override movie_mode: u32 = 0u;
+override movie_sharp: f32 = 0.25;
+fn lz2(x: f32) -> f32 {
+    let ax = abs(x);
+    if (ax < 1e-4) { return 1.0; }
+    if (ax >= 2.0) { return 0.0; }
+    let px = 3.14159265 * ax;
+    return 2.0 * sin(px) * sin(px * 0.5) / (px * px);
+}
+fn mload(p: vec2<i32>, d: vec2<i32>) -> vec3<f32> {
+    return textureLoad(src, clamp(p, vec2<i32>(0), d - vec2<i32>(1)), 0).rgb / 255.0;
+}
+@fragment
+fn fs_movie(i: BOut) -> @location(0) vec4<f32> {
+    var c: vec3<f32>;
+    if (movie_mode == 0u) {
+        c = textureSample(src, smp, i.uv).rgb / 255.0;
+    } else {
+        let d = vec2<i32>(textureDimensions(src));
+        let t = i.uv * vec2<f32>(d) - 0.5;
+        let b = floor(t);
+        let f = t - b;
+        let bi = vec2<i32>(b);
+        var acc = vec3<f32>(0.0);
+        var ws = 0.0;
+        var lo = vec3<f32>(1.0);
+        var hi = vec3<f32>(0.0);
+        for (var y: i32 = -1; y <= 2; y = y + 1) {
+            let wy = lz2(f32(y) - f.y);
+            for (var x: i32 = -1; x <= 2; x = x + 1) {
+                let w = lz2(f32(x) - f.x) * wy;
+                let s = mload(bi + vec2<i32>(x, y), d);
+                acc = acc + s * w;
+                ws = ws + w;
+                if (x >= 0 && x <= 1 && y >= 0 && y <= 1) { lo = min(lo, s); hi = max(hi, s); }
+            }
+        }
+        c = clamp(acc / ws, lo, hi);
+        if (movie_mode == 2u) {
+            // AMD CAS / RCAS-style: the neighbours one source pixel away, sharpening limited by the local contrast
+            let o = 1.0 / vec2<f32>(d);
+            let n = textureSample(src, smp, i.uv + vec2<f32>(0.0, -o.y)).rgb / 255.0;
+            let s2 = textureSample(src, smp, i.uv + vec2<f32>(0.0, o.y)).rgb / 255.0;
+            let e = textureSample(src, smp, i.uv + vec2<f32>(o.x, 0.0)).rgb / 255.0;
+            let w2 = textureSample(src, smp, i.uv + vec2<f32>(-o.x, 0.0)).rgb / 255.0;
+            let mn = min(c, min(min(n, s2), min(e, w2)));
+            let mx = max(c, max(max(n, s2), max(e, w2)));
+            let amp = sqrt(clamp(min(mn, vec3<f32>(1.0) - mx) / max(mx, vec3<f32>(1e-4)), vec3<f32>(0.0), vec3<f32>(1.0)));
+            let wv = amp * (-1.0 / mix(8.0, 5.0, movie_sharp));
+            c = (c + (n + s2 + e + w2) * wv) / (vec3<f32>(1.0) + 4.0 * wv);
+        }
+    }
+    let rgb = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(rgb * display_gain / (1.0 + (display_gain - 1.0) * rgb), 1.0);
+}
+
 // DATE set-up: stencil 1 (pipeline Replace) where the target snapshot's alpha bit (a >= 0x80) equals DATM
 @group(0) @binding(0) var dsnap: texture_2d<f32>;
 

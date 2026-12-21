@@ -15,7 +15,13 @@ use shadow_rov::ShadowRov;
 /// Diagnostics line for dl-play.log (written by the GPU thread, read by the log).
 pub static DIAG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 pub static PRESENT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// DL_FPS: presents that showed the last frame again (no new field yet)
+pub static REPEAT_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SYNTH_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PRESENT_MAX_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Window client width / height (f32 bits, 0 = not known yet) and the game's widescreen option: inputs of `hud_edges`.
+pub static WINDOW_ASPECT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static GAME_WIDESCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Save the window renderer's resolved GPU image and the GIF input of that same field.
 pub fn write_window_capture(cap: &Capture, target: Target, scale: u32, rgba: &[[u8; 4]]) -> io::Result<()> {
@@ -220,14 +226,17 @@ pub struct Target {
 // in the upper half of the 416-line buffer. Its map and markers are already
 // positioned correctly. Match the first triangle of the fixed HUD mesh so
 // unrelated HUD draws, 50 Hz and alternative radar layouts are left alone.
-fn misplaced_radar_bezel(cap: &Capture, target: Target) -> [Option<u32>; 2] {
-    let mut states = [None; 2];
+fn misplaced_radar_bezel(cap: &Capture, target: Target) -> [Option<u32>; 4] {
+    let mut states = [None; 4];
     if target.w != 512 || target.h != 416 {
         return states;
     }
+    // the radar bezel (two layers) and the full map's frame (L5 Kronos, field 3600 with SELECT: same 202-line lift)
     let first_triangles = [
         [(36240, 31406), (36240, 31440), (35728, 31440)],
         [(35352, 32328), (35352, 31794), (35288, 31863)],
+        [(36240, 27029), (36240, 27064), (31248, 27064)],
+        [(30872, 32328), (30872, 27434), (30808, 27503)],
     ];
     for (ty, vertices, state) in cap.prims.iter().rev() {
         if !matches!(ty, 3..=5) || vertices[0].z != u32::MAX {
@@ -249,6 +258,400 @@ fn misplaced_radar_bezel(cap: &Capture, target: Target) -> [Option<u32>; 2] {
         }
     }
     states
+}
+
+/// Widescreen HUD: the game draws its 2D layer for 4:3 and the window stretches it. Per HUD prim, the x (GS pixels)
+/// its element is squeezed toward by `k` = (4/3) / window aspect; NaN leaves the prim alone.
+struct HudEdges {
+    start: usize,
+    k: f32,
+    anchor: Vec<f32>,
+}
+
+impl HudEdges {
+    fn anchor(&self, pi: usize) -> Option<f32> {
+        pi.checked_sub(self.start).and_then(|i| self.anchor.get(i)).copied().filter(|a| !a.is_nan())
+    }
+}
+
+/// Bounded menu mode: `true` while a full-screen menu outline was seen in the last `limit` fields. The shop's
+/// outline comes and goes from frame to frame, so one field under the threshold must not flip the whole layout.
+fn menu_hold(hold: &std::sync::atomic::AtomicU32, limit: u32, evidence: bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let held = hold.load(Relaxed);
+    if evidence {
+        hold.store(limit, Relaxed);
+        true
+    } else if held > 0 {
+        hold.store(held - 1, Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+/// DL_HUD_EDGES=0 turns the rule off.
+fn hud_edges(cap: &Capture, t: Target, radar_bezel: &[Option<u32>; 4]) -> Option<HudEdges> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // A field without a 3D pass (the full map over a frozen picture, menus) is all 2D: from its first prim. Full-width
+    // layers, frame copies and the like are left alone below anyway. DL_HUD_EDGES=world: only fields with a 3D pass.
+    // Menus without a map window narrow around the centre (below).
+    static WORLD_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SINCE_WORLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+    let start = match cap.hud_start {
+        Some(s) => {
+            SINCE_WORLD.store(0, std::sync::atomic::Ordering::Relaxed);
+            s
+        }
+        None if !*WORLD_ONLY.get_or_init(|| std::env::var_os("DL_HUD_EDGES").is_some_and(|v| v == "world")) => {
+            SINCE_WORLD.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| Some(n.saturating_add(1))).ok();
+            0
+        }
+        None => return None,
+    };
+    if !*ON.get_or_init(|| std::env::var_os("DL_HUD_EDGES").is_none_or(|v| v != "0"))
+        || !GAME_WIDESCREEN.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
+    // DL_WINDOW_ASPECT=16:9 (or 1.78): the aspect to fit, for hidden test runs whose window is not 16:9
+    static FORCED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    let forced = *FORCED.get_or_init(|| {
+        let v = std::env::var("DL_WINDOW_ASPECT").ok()?;
+        match v.split_once(':') {
+            Some((a, b)) => Some(a.trim().parse::<f32>().ok()? / b.trim().parse::<f32>().ok()?),
+            None => v.trim().parse().ok(),
+        }
+        .filter(|a: &f32| *a > 0.0)
+    });
+    let aspect = forced.unwrap_or_else(|| f32::from_bits(WINDOW_ASPECT.load(std::sync::atomic::Ordering::Relaxed)));
+    let aspect = if aspect > 0.0 { aspect } else { 16.0 / 9.0 };
+    let k = (4.0 / 3.0) / aspect;
+    static LOGGED_K: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if LOGGED_K.swap(k.to_bits(), std::sync::atomic::Ordering::Relaxed) != k.to_bits() {
+        eprintln!("hud: edges k={k:.3} (aspect {aspect:.3}{})", if forced.is_some() { ", DL_WINDOW_ASPECT" } else { "" });
+    }
+    if k > 0.99 {
+        return None;
+    }
+    let w = t.w as f32;
+    let mut boxes = Vec::with_capacity(cap.prims.len().saturating_sub(start));
+    let mut draws = Vec::with_capacity(boxes.capacity());
+    for &(ty, vs, si) in cap.prims.iter().skip(start) {
+        let st = &cap.states[si as usize];
+        let at = st[0];
+        let c = ((at >> 9) & 1) as usize;
+        let frame = reg(st, 0x4c + c);
+        let fbp = (frame & 0x1ff) as u32;
+        let tex0 = reg(st, 0x06 + c);
+        // one draw = the same texture in a row: text alternates its shadow and glyph states letter by letter
+        draws.push(if at & 0x10 != 0 { (tex0 & 0x3fff) as u32 } else { u32::MAX });
+        let alpha = reg(st, 0x42 + c);
+        // other targets, frame copies and destination-alpha layers stay as they are
+        if fbp != t.fbp || (frame >> 24) & 0x3f > 1 || ty < 3
+            || (at & 0x10 != 0 && tex0 & 0x3fff == u64::from(fbp * 32))
+            || (at & 0x40 != 0 && (alpha >> 4) & 3 == 1)
+        {
+            boxes.push(None);
+            continue;
+        }
+        let xyo = reg(st, 0x18 + c);
+        let (ofx, mut ofy) = ((xyo & 0xffff) as f32, ((xyo >> 32) & 0xffff) as f32);
+        if radar_bezel.contains(&Some(si)) {
+            ofy -= 202.0 * 16.0;
+        }
+        let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for v in &vs[..if ty == 6 { 2 } else { 3 }] {
+            let (x, y) = ((v.x as f32 - ofx) / 16.0, (v.y as f32 - ofy) / 16.0);
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+        }
+        boxes.push(Some(b));
+    }
+    // DL_HUD_DEBUG=a,b: dump the grouping of the a-th, b-th call (about one per field) to stderr
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // (or p:N: the first five calls with at least N prims)
+    static BIG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dbg = std::env::var("DL_HUD_DEBUG").is_ok_and(|v| match v.strip_prefix("p:") {
+        Some(n) => n.parse().is_ok_and(|n: usize| boxes.len() >= n && BIG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5),
+        None if v == "n" => true,
+        None => v.split(',').any(|s| s.parse() == Ok(call)),
+    });
+    let (anchor, windows) = hud_anchors_windows(&boxes, &draws, w);
+    let window = !windows.is_empty();
+    // a field without a 3D pass: only the full map (a window over the frozen picture); pause and other menus as before
+    if dbg {
+        let moved = anchor.iter().filter(|a| !a.is_nan()).count();
+        eprintln!("hud debug call {call}: {} prims from {start} world {} moved {moved} windows {windows:?}", boxes.len(), cap.hud_start.is_some());
+        if !std::env::var("DL_HUD_DEBUG").is_ok_and(|v| v == "n") {
+            for (i, (b, a)) in boxes.iter().zip(&anchor).enumerate() {
+                if let Some(b) = b {
+                    eprintln!("  {i} draw {:x} box {:.0},{:.0}-{:.0},{:.0} anchor {a}", draws[i], b[0], b[1], b[2], b[3]);
+                }
+            }
+        }
+    }
+    let mut anchor = anchor;
+    // (front-end menus have no 3D pass for long; their outlines are no map window)
+    let front_end = SINCE_WORLD.load(std::sync::atomic::Ordering::Relaxed) >= 600;
+    // a full-screen menu over a 3D preview (station vendor, bot shop: a rotating model makes a 3D pass): its outline
+    // covers nearly the whole 4:3 screen, unlike the full map (Kronos map window 0.72 w x 0.66 w). Treated as a menu.
+    // The outline meets that size on some fields only (its pieces regroup from frame to frame), so the mode is held
+    // for a bounded number of fields after the last one instead of flipping the whole layout per frame;
+    // DL_MENU_HOLD sets the bound. The mode is entered only after the evidence held for a few
+    // consecutive fields (enter margin); the exit margin is the hold bound after the last evidence.
+    static MENU_HOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static MENU_HOLD_LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let limit = *MENU_HOLD_LIMIT.get_or_init(|| std::env::var("DL_MENU_HOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(20));
+    // The full-screen menu evidence is a window candidate meeting the size rule; near the dimensions
+    // threshold its pieces regroup from frame to frame, so count consecutive fields with evidence.
+    static FULL_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let full = windows.iter().any(|v| v[2] - v[0] >= w * 0.85 && v[3] - v[1] >= w * 0.7);
+    let streak = if full {
+        FULL_STREAK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    } else {
+        FULL_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        0
+    };
+    // a map frame resets the hysteresis
+    if window && !full {
+        FULL_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        MENU_HOLD.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    let full_menu = menu_hold(&MENU_HOLD, limit, streak >= 3);
+    if (cap.hud_start.is_none() && (!window || front_end)) || full_menu {
+        // menus (no 3D pass, no map window): the whole 4:3 layout narrows around the screen centre, as if drawn in a
+        // centred 4:3 box; per-element edges would tear their panels apart. DL_MENU_EDGES=0: menus as drawn.
+        static MENU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*MENU.get_or_init(|| std::env::var_os("DL_MENU_EDGES").is_none_or(|v| v != "0")) {
+            return None;
+        }
+        // every piece short of the full width: panels wider than half the screen too, only the full-screen
+        // background stays; so do pieces as tall as the screen (the pause menu's black fill and dimmer are 32-px
+        // strips 416 high: squeezed, they left a 4:3 box with the game showing at the sides)
+        for (a, b) in anchor.iter_mut().zip(&boxes) {
+            if b.is_some_and(|b| b[2] - b[0] < w * 0.98 && b[3] - b[1] < w * 0.78) {
+                *a = w * 0.5;
+            }
+        }
+    }
+    Some(HudEdges { start, k, anchor })
+}
+
+/// Groups HUD prims into elements and picks each element's anchor: the left edge, the centre or the right edge,
+/// by the third of the screen its middle is in. Layers wider than half the screen are left alone (NaN).
+/// grouping thresholds as in hdglifezach/OpenRAC place_hud
+fn hud_anchors(boxes: &[Option<[f32; 4]>], draws: &[u32], w: f32) -> Vec<f32> {
+    hud_anchors_windows(boxes, draws, w).0
+}
+
+/// `hud_anchors` and whether the field has a window (the full map's outline).
+fn hud_anchors_windows(boxes: &[Option<[f32; 4]>], draws: &[u32], w: f32) -> (Vec<f32>, Vec<[f32; 4]>) {
+    fn find(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let n = boxes.len();
+    let mut p: Vec<usize> = (0..n).collect();
+    // a prim wider than half the screen is a layer piece; one nearly screen-tall too (the weapon menu dims the screen in
+    // 32-pixel strips drawn with the frames), but tall lines still outline a window (the full map's sides)
+    let narrow = |b: &Option<[f32; 4]>| b.filter(|b| b[2] - b[0] <= w * 0.5);
+    // and nothing reaching below the screen (416 = 0.8125 w): with the full map open the hidden radar frame lies at
+    // x 96-182, y 354-448, touches the bot command cross's bracket and chained the cross and the weapon menu to the
+    // map's frame (a group wider than half the screen: left stretched)
+    let usable = |b: &Option<[f32; 4]>| narrow(b).filter(|b| b[3] - b[1] <= w * 0.6 && b[3] <= w * 0.83);
+    // pairs of boxes sorted by x0 whose x ranges come within `reach` of each other
+    fn sweep(list: &mut [(usize, [f32; 4])], reach: f32, mut pair: impl FnMut(usize, &[f32; 4], usize, &[f32; 4])) {
+        list.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]));
+        for x in 0..list.len() {
+            let (a, ba) = list[x];
+            for &(b, bb) in list[x + 1..].iter().take_while(|e| e.1[0] <= ba[2] + reach) {
+                pair(a, &ba, b, &bb);
+            }
+        }
+    }
+    // one draw (the same texture in a row): glyphs of a line of text join with a word gap; untextured pieces
+    // (frames, bars: one draw even when they belong to neighbouring panels) only where they touch
+    fn join_runs(p: &mut [usize], boxes: &[Option<[f32; 4]>], draws: &[u32], w: f32, keep: &dyn Fn(&Option<[f32; 4]>) -> Option<[f32; 4]>) {
+        let n = boxes.len();
+        let mut i = 0;
+        while i < n {
+            let mut j = i + 1;
+            while j < n && draws[j] == draws[i] {
+                j += 1;
+            }
+            let mut run: Vec<(usize, [f32; 4])> = (i..j).filter_map(|k| keep(&boxes[k]).map(|b| (k, b))).collect();
+            let (mx, my) = if draws[i] == u32::MAX { (1.0, 1.0) } else { (w * 0.04, w * 0.01) };
+            sweep(&mut run, mx, |a, ba, b, bb| {
+                if ba[0] <= bb[2] + mx && bb[0] <= ba[2] + mx && ba[1] <= bb[3] + my && bb[1] <= ba[3] + my {
+                    let (ra, rb) = (find(p, a), find(p, b));
+                    p[rb] = ra;
+                }
+            });
+            i = j;
+        }
+    }
+    // windows (wide layers short of the full width) from all pieces short of the full width, tall ones and the
+    // window's own long edges included (the full map's top and bottom lines join its sides and corners into one outline)
+    let framed = |b: &Option<[f32; 4]>| b.filter(|b| b[2] - b[0] < w * 0.98);
+    join_runs(&mut p, boxes, draws, w, &framed);
+    let mut outline: HashMap<usize, [f32; 4]> = HashMap::new();
+    for k in 0..n {
+        if let Some(b) = framed(&boxes[k]) {
+            let r = find(&mut p, k);
+            let e = outline.entry(r).or_insert(b);
+            *e = [e[0].min(b[0]), e[1].min(b[1]), e[2].max(b[2]), e[3].max(b[3])];
+        }
+    }
+    // (and tall: a long bar along the bottom with its end pieces is no window)
+    let windows: Vec<[f32; 4]> = outline.values().filter(|b| b[2] - b[0] > w * 0.5 && b[3] - b[1] > w * 0.3 && (b[0] > w * 0.02 || b[2] < w * 0.98)).copied().collect();
+    // elements from the usable pieces only
+    p = (0..n).collect();
+    join_runs(&mut p, boxes, draws, w, &usable);
+    // different draws join only when they really overlap (a panel and its icons), not when they touch
+    let mut parts: HashMap<usize, [f32; 4]> = HashMap::new();
+    for k in 0..n {
+        if let Some(b) = usable(&boxes[k]) {
+            let r = find(&mut p, k);
+            let e = parts.entry(r).or_insert(b);
+            *e = [e[0].min(b[0]), e[1].min(b[1]), e[2].max(b[2]), e[3].max(b[3])];
+        }
+    }
+    // a part wider than half the screen is a layer (a dimmer drawn in strips), not a panel: it joins nothing.
+    // Elements inside a window (the full map's markers) stay with it.
+    let inside = |a: &[f32; 4], b: &[f32; 4]| a[0] >= b[0] - 1.0 && a[2] <= b[2] + 1.0 && a[1] >= b[1] - 1.0 && a[3] <= b[3] + 1.0;
+    // a window's own decoration: parts in a ring just around it that reach into it (the full map's corner pieces, a
+    // ring 96..536 x 26..448 around the map at 134..502 x 70..408) belong to no element; they chained the weapon menu
+    // and the EXP bar into one group wider than half the screen, left stretched
+    let decoration = |b: &[f32; 4]| {
+        windows.iter().any(|v| {
+            let m = w * 0.09;
+            let aura = [v[0] - m, v[1] - m, v[2] + m, v[3] + m];
+            inside(b, &aura) && !inside(b, v) && b[0] < v[2] && b[2] > v[0] && b[1] < v[3] && b[3] > v[1]
+        })
+    };
+    let in_window = |b: &[f32; 4]| windows.iter().any(|v| inside(b, v));
+    let mut parts: Vec<(usize, [f32; 4])> = parts.into_iter().filter(|&(r, b)| b[2] - b[0] <= w * 0.5 && !(draws[r] == u32::MAX && decoration(&b))).collect();
+    let min_overlap = w * 0.015;
+    sweep(&mut parts, 0.0, |a, ba, b, bb| {
+        // the window's contents and outline stay apart from the elements around it
+        if in_window(ba) != in_window(bb) {
+            return;
+        }
+        let overlap = ba[2].min(bb[2]) - ba[0].max(bb[0]) > min_overlap && ba[3].min(bb[3]) - ba[1].max(bb[1]) > min_overlap;
+        // or one lies inside the other (a small ornament on a frame drawn after the panel's text)
+        if overlap || inside(ba, bb) || inside(bb, ba) {
+            let (ra, rb) = (find(&mut p, a), find(&mut p, b));
+            p[rb] = ra;
+        }
+    });
+    let mut groups: HashMap<usize, [f32; 4]> = HashMap::new();
+    for &(a, b) in &parts {
+        let r = find(&mut p, a);
+        let e = groups.entry(r).or_insert(b);
+        *e = [e[0].min(b[0]), e[1].min(b[1]), e[2].max(b[2]), e[3].max(b[3])];
+    }
+    let anchors = (0..n)
+        .map(|k| {
+            let Some(own) = usable(&boxes[k]) else {
+                return f32::NAN;
+            };
+            // (a wide layer has no group)
+            let Some(&g) = groups.get(&find(&mut p, k)) else { return f32::NAN };
+            // a piece inside a window stays too, even when its group reaches out of it (the full map's corner joins
+            // the hidden radar's frame below the screen)
+            if g[2] - g[0] > w * 0.5 || windows.iter().any(|v| inside(&g, v) || inside(&own, v)) {
+                return f32::NAN;
+            }
+            let mid = ((g[0] + g[2]) * 0.5 - w * 0.5) / (w * 0.5);
+            if mid < -1.0 / 3.0 { 0.0 } else if mid > 1.0 / 3.0 { w } else { w * 0.5 }
+        })
+        .collect::<Vec<f32>>();
+    (anchors, windows)
+}
+
+#[cfg(test)]
+mod hud_edges_tests {
+    use super::{hud_anchors, menu_hold};
+
+    #[test]
+    fn menu_hold_survives_a_missing_field_but_is_bounded() {
+        let hold = std::sync::atomic::AtomicU32::new(0);
+        // a full-screen outline (or none yet) ...
+        assert!(menu_hold(&hold, 2, true));
+        // ... keeps the menu layout through fields that miss it ...
+        assert!(menu_hold(&hold, 2, false));
+        assert!(menu_hold(&hold, 2, false));
+        // ... but only for the bounded number of fields, then the game layout is back
+        assert!(!menu_hold(&hold, 2, false));
+        // and it re-arms at once
+        assert!(menu_hold(&hold, 2, true));
+    }
+
+    #[test]
+    fn elements_keep_together_and_go_to_their_edges() {
+        let b = |x0: f32, x1: f32| Some([x0, 10.0, x1, 30.0]);
+        // a line of text across the middle (one draw), a left icon, a right panel with an icon over it, a dimmer
+        let boxes = [b(200.0, 230.0), b(240.0, 270.0), b(280.0, 310.0), b(20.0, 50.0), b(52.0, 80.0), b(430.0, 500.0), b(440.0, 470.0), b(0.0, 512.0)];
+        let draws = [1, 1, 1, 2, 3, 4, 5, 6];
+        let a = hud_anchors(&boxes, &draws, 512.0);
+        assert_eq!(&a[..3], &[256.0; 3]);
+        // touching draws stay separate elements, both on the left third
+        assert_eq!(&a[3..5], &[0.0, 0.0]);
+        assert_eq!(&a[5..7], &[512.0, 512.0]);
+        assert!(a[7].is_nan());
+        // a text line straddling the left third boundary moves as one element
+        let boxes = [b(150.0, 170.0), b(175.0, 195.0)];
+        let a = hud_anchors(&boxes, &[7, 7], 512.0);
+        assert_eq!(a[0], a[1]);
+    }
+
+    #[test]
+    fn weapon_menu_dimmer_strips() {
+        // the weapon menu dims the screen in 32x416 strips inside the same untextured draw as the frames
+        let x = u32::MAX;
+        let mut boxes: Vec<Option<[f32; 4]>> = vec![Some([146.0, 12.0, 356.0, 51.0]), Some([8.0, 13.0, 128.0, 71.0])];
+        boxes.extend((0..16).map(|i| Some([i as f32 * 32.0, 0.0, i as f32 * 32.0 + 32.0, 416.0])));
+        let a = hud_anchors(&boxes, &vec![x; boxes.len()], 512.0);
+        assert_eq!(a[0], 256.0);
+        assert_eq!(a[1], 0.0);
+        assert!(a[2..].iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn map_markers_stay_on_the_map() {
+        // the full map: a frame 96..496 in one untextured draw, a marker inside it (left third), a panel outside it
+        let x = u32::MAX;
+        let boxes = [Some([96.0, 26.0, 300.0, 30.0]), Some([300.0, 26.0, 496.0, 30.0]), Some([96.0, 30.0, 100.0, 400.0]), Some([150.0, 330.0, 162.0, 342.0]), Some([8.0, 13.0, 128.0, 71.0])];
+        let a = hud_anchors(&boxes, &[x, x, x, 3, 4], 512.0);
+        assert!(a[..4].iter().all(|v| v.is_nan()));
+        assert_eq!(a[4], 0.0);
+    }
+
+    #[test]
+    fn station_top_bar() {
+        // field 2450 of the station: a dimmer in 32-pixel strips, the centre EXP frame (146..356, crossing the right
+        // third) and the right bolts frame 4 px away in the same untextured draw, a small ornament drawn later
+        let x = u32::MAX;
+        let mut boxes: Vec<Option<[f32; 4]>> = (0..16).map(|i| Some([i as f32 * 32.0, 0.0, i as f32 * 32.0 + 32.0, 416.0])).collect();
+        let mut draws = vec![9; 16];
+        for b in [[146.0, 23.0, 160.0, 39.0], [160.0, 23.0, 342.0, 27.0], [342.0, 23.0, 356.0, 39.0], [360.0, 18.0, 456.0, 22.0], [456.0, 12.0, 502.0, 17.0]] {
+            boxes.push(Some(b));
+            draws.push(x);
+        }
+        // text "10/10", then the ornament (its own untextured draw, inside the EXP frame, middle in the left third)
+        boxes.extend([Some([292.0, 32.0, 342.0, 45.0]), Some([162.0, 24.0, 174.0, 30.0])]);
+        draws.extend([5, x]);
+        let a = hud_anchors(&boxes, &draws, 512.0);
+        assert!(a[..16].iter().all(|v| v.is_nan()));
+        assert_eq!(&a[16..19], &[256.0; 3]);
+        assert_eq!(&a[19..21], &[512.0; 2]);
+        assert_eq!(a[21], 256.0);
+        assert_eq!(a[22], 256.0);
+    }
 }
 
 #[derive(Default, Debug)]
@@ -300,6 +703,212 @@ fn encoder_worker() -> Option<&'static std::sync::mpsc::SyncSender<EncoderJob>> 
 }
 
 /// A GPU render target: colour (GS units), depth, a snapshot for draws sampling their own target, bind groups of both.
+type SharedSurface = Arc<std::sync::Mutex<Option<(wgpu::Surface<'static>, Option<(wgpu::SurfaceConfiguration, wgpu::RenderPipeline)>)>>>;
+
+fn lock_surface(s: &SharedSurface) -> std::sync::MutexGuard<'_, Option<(wgpu::Surface<'static>, Option<(wgpu::SurfaceConfiguration, wgpu::RenderPipeline)>)>> {
+    s.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the window shows: drawn again by the presenter thread between fields.
+#[derive(Clone)]
+struct Shown {
+    pipe: wgpu::RenderPipeline,
+    bg: wgpu::BindGroup,
+    w: u32,
+    h: u32,
+    viewport: Option<[f32; 4]>,
+    /// the OSD picture and the plain window pipeline it is drawn with
+    osd: Option<(wgpu::BindGroup, u32, u32, wgpu::RenderPipeline)>,
+    /// DL_REPROJECT: drawn for the camera extrapolated to the moment of the repeat
+    rp: Option<RpShown>,
+}
+
+#[derive(Clone)]
+struct RpShown {
+    ubuf: wgpu::Buffer,
+    inv: [[f64; 4]; 4],
+    vp: [[f32; 4]; 4],
+    /// camera change per field (zero after a cut or a gap)
+    vel: [[f32; 4]; 4],
+    at: std::time::Instant,
+    size: [f32; 4],
+    mask: [u32; 8],
+    hz: f32,
+}
+
+fn mat_inv(m: &[[f32; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+    let mut a: [[f64; 8]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| if c < 4 { m[r][c] as f64 } else if c - 4 == r { 1.0 } else { 0.0 }));
+    for col in 0..4 {
+        let piv = (col..4).max_by(|&x, &y| a[x][col].abs().total_cmp(&a[y][col].abs()))?;
+        if a[piv][col].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(col, piv);
+        let d = a[col][col];
+        for c in 0..8 {
+            a[col][c] /= d;
+        }
+        for r in 0..4 {
+            if r != col {
+                let f = a[r][col];
+                for c in 0..8 {
+                    a[r][c] -= f * a[col][c];
+                }
+            }
+        }
+    }
+    Some(std::array::from_fn(|r| std::array::from_fn(|c| a[r][c + 4])))
+}
+
+/// The uniform of fs_reproject: rows of inv . vp (row vectors) and the target size / scale.
+fn rp_uniform(inv: &[[f64; 4]; 4], vp: &[[f32; 4]; 4], size: [f32; 4], mask: [u32; 8]) -> [f32; 28] {
+    let mut u = [0f32; 28];
+    for r in 0..4 {
+        for c in 0..4 {
+            u[r * 4 + c] = (0..4).map(|k| inv[r][k] * vp[k][c] as f64).sum::<f64>() as f32;
+        }
+    }
+    u[16..20].copy_from_slice(&size);
+    for (dst, bits) in u[20..].iter_mut().zip(mask) { *dst = f32::from_bits(bits); }
+    u
+}
+
+/// Debug (DL_REPROJECT_SHOT): `pipe` with `bg` drawn at `w` x `h` into a PPM file.
+fn offscreen_ppm(dev: &wgpu::Device, q: &wgpu::Queue, fmt: wgpu::TextureFormat, pipe: &wgpu::RenderPipeline, bg: &wgpu::BindGroup, w: u32, h: u32, path: &str) {
+    let out = dev.create_texture(&wgpu::TextureDescriptor {
+        label: Some("rp shot"), size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+        dimension: wgpu::TextureDimension::D2, format: fmt, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+    });
+    let oview = out.create_view(&Default::default());
+    let mut enc = dev.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("rp shot"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &oview, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+            depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+        });
+        pass.set_pipeline(pipe);
+        pass.set_bind_group(0, bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    let bpr = (w * 4).div_ceil(256) * 256;
+    let rb = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("rp shot readback"), size: (bpr * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture: &out, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo { buffer: &rb, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(h) } },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    q.submit([enc.finish()]);
+    rb.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    if dev.poll(wgpu::PollType::wait_indefinitely()).is_err() {
+        return;
+    }
+    let Ok(data) = rb.slice(..).get_mapped_range() else { return };
+    let bgra = matches!(fmt, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+    let mut f = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for y in 0..h {
+        for x in 0..w {
+            let o = (y * bpr + x * 4) as usize;
+            if bgra { f.extend_from_slice(&[data[o + 2], data[o + 1], data[o]]); } else { f.extend_from_slice(&data[o..o + 3]); }
+        }
+    }
+    let _ = std::fs::write(path, f);
+}
+
+/// DL_REPROJECT state on the render thread.
+struct Rp {
+    bgl: wgpu::BindGroupLayout,
+    ubuf: wgpu::Buffer,
+    depth: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
+    depth_pipe: Option<(u32, wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
+    pipe: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    bg: Option<wgpu::BindGroup>,
+    last: Option<([[f32; 4]; 4], std::time::Instant)>,
+    presents: u32,
+    shots: Vec<u32>,
+}
+
+/// DL_FPS presenter: shares the window's swapchain with the render thread (under the surface lock).
+pub struct Repeat {
+    dev: wgpu::Device,
+    q: wgpu::Queue,
+    surface: SharedSurface,
+    failed: Arc<std::sync::atomic::AtomicBool>,
+    shown: std::sync::Mutex<Option<Shown>>,
+    /// a field was presented since the last output slot (that slot needs no repeat)
+    fresh: std::sync::atomic::AtomicBool,
+    pub stop: std::sync::atomic::AtomicBool,
+}
+
+impl Repeat {
+    fn present_again(&self) -> Option<bool> {
+        let Some(s) = self.shown.lock().ok().and_then(|g| g.clone()) else { return None };
+        let mut guard = lock_surface(&self.surface);
+        let Some((surface, Some((c, _)))) = guard.as_mut() else { return None };
+        if c.width != s.w || c.height != s.h {
+            return None;
+        }
+        let frame = match surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            _ => return None,
+        };
+        if let Some(r) = &s.rp {
+            let a = (r.at.elapsed().as_secs_f32() * r.hz).clamp(0.0, 1.0);
+            let vp: [[f32; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|c| r.vp[i][c] + r.vel[i][c] * a));
+            self.q.write_buffer(&r.ubuf, 0, bytemuck::cast_slice(&rp_uniform(&r.inv, &vp, r.size, r.mask)));
+        }
+        let oview = frame.texture.create_view(&Default::default());
+        let mut enc = self.dev.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hw window repeat"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &oview, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+            });
+            pass.set_pipeline(&s.pipe);
+            pass.set_bind_group(0, &s.bg, &[]);
+            if let Some([x, y, vw, vh]) = s.viewport {
+                pass.set_viewport(x, y, vw, vh, 0.0, 1.0);
+            }
+            pass.draw(0..3, 0..1);
+            if let Some((bg, ow, oh, pipe)) = &s.osd {
+                pass.set_pipeline(pipe);
+                pass.set_bind_group(0, bg, &[]);
+                pass.set_viewport((s.w - ow - 8) as f32, 8.0, *ow as f32, *oh as f32, 0.0, 1.0);
+                pass.draw(0..3, 0..1);
+            }
+        }
+        self.q.submit([enc.finish()]);
+        self.q.present(frame);
+        Some(s.rp.as_ref().is_some_and(|r| r.mask.iter().any(|v| *v != u32::MAX) && r.vel.iter().flatten().any(|v| *v != 0.0)))
+    }
+
+    /// Presents the last picture again on a `hz` grid, skipping slots that already got a new field, until `stop`.
+    pub fn run(&self, hz: f64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dt = std::time::Duration::from_secs_f64(1.0 / hz);
+        let mut next = std::time::Instant::now() + dt;
+        while !self.stop.load(Relaxed) && !self.failed.load(Relaxed) {
+            let now = std::time::Instant::now();
+            if now < next {
+                std::thread::sleep(next - now);
+                continue;
+            }
+            next += dt;
+            if now > next + std::time::Duration::from_millis(100) {
+                next = now + dt;
+            }
+            if self.fresh.swap(false, Relaxed) {
+                continue;
+            }
+            if let Some(synth) = self.present_again() {
+                if synth { SYNTH_FRAMES.fetch_add(1, Relaxed); }
+                else { REPEAT_FRAMES.fetch_add(1, Relaxed); }
+            }
+        }
+    }
+}
+
 struct Tg {
     w: u32,
     h: u32,
@@ -402,6 +1011,7 @@ pub struct PreparedFrame {
     states: Vec<St>,
     palettes: Vec<u32>,
     vertices: Vec<V>,
+    rp_mask: [u32; 8],
     draws: Vec<Draw>,
     dimensions: HashMap<u32, (u32, u32)>,
     depth_remaps: HashMap<u32, u32>,
@@ -429,6 +1039,8 @@ pub struct Hw {
     /// a movie picture shown instead of the game's target (`present_movie`): texture, its bind group, size
     pub movie: Option<(wgpu::Texture, wgpu::BindGroup, u32, u32)>,
     pub movie_active: bool,
+    /// the movie's own window pipeline (DL_MOVIE_UPSCALE) and the swapchain format it was built for
+    movie_pipe: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     /// On-screen counters (osd.rs): the picture to draw in the window's top-right corner on the next present
     /// (width, height, 0..255 half floats as the blit shader reads them), and its texture.
     pub osd: Option<(u32, u32, Vec<u16>)>,
@@ -452,7 +1064,17 @@ pub struct Hw {
     ms_date_layout: wgpu::BindGroupLayout,
     pipes: HashMap<Key, wgpu::RenderPipeline>,
     /// The window's surface and its configuration + blit pipeline for that format (made at the first present).
-    surface: Option<(wgpu::Surface<'static>, Option<(wgpu::SurfaceConfiguration, wgpu::RenderPipeline)>)>,
+    surface: SharedSurface,
+    /// DL_FPS: the presenter thread's shared state (`start_repeat`) and the copy of the last presented field it shows
+    repeat: Option<Arc<Repeat>>,
+    /// DL_REPROJECT: the camera (world -> clip) the field about to be presented was drawn with
+    pub field_camera: Option<[[f32; 4]; 4]>,
+    /// the game's field number at this present (DL_REPROJECT_SHOT)
+    pub rp_field: u64,
+    rp_mask: [u32; 8],
+    pub rp_hz: f32,
+    rp: Option<Rp>,
+    retained: Option<(wgpu::Texture, wgpu::BindGroup, u32, u32)>,
     instance: wgpu::Instance,
     window_handle: Option<wgpu::rwh::Win32WindowHandle>,
     surface_recovery_attempted: bool,
@@ -463,6 +1085,8 @@ pub struct Hw {
     hd_texs: HashMap<String, Weak<wgpu::BindGroup>>,
     hd_pack: Option<hd_textures::Pack>,
     hd_pngs: hd_textures::PngCache,
+    hd_async: Option<hd_textures::AsyncLoader>,
+    hd_pending: HashSet<u64>,
     frame: u64,
     /// Render targets by FBP (kept across fields, as the GS keeps its buffers) and the one shown.
     targets: HashMap<u32, Tg>,
@@ -875,7 +1499,7 @@ impl Hw {
             }],
         });
         let anisotropy = std::env::var("DL_ANISO").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if windowed && !adapter_is_integrated() { 4 } else { 1 }).clamp(1, 16) as f64;
-        let mut hw = Hw { failed, failure_wake, movie: None, movie_active: false, osd: None, osd_tex: None, osd_show: false, hero: None, hero_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, readback_pack_failed: false, ms_date_layout, instance: inst, window_handle, surface_recovery_attempted: false, surface: surface.map(|s| (s, None)), adapter: ad, pipes: HashMap::new(), texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() };
+        let mut hw = Hw { failed, failure_wake, movie: None, movie_active: false, movie_pipe: None, osd: None, osd_tex: None, osd_show: false, hero: None, hero_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, readback_pack_failed: false, ms_date_layout, instance: inst, window_handle, surface_recovery_attempted: false, surface: Arc::new(std::sync::Mutex::new(surface.map(|s| (s, None)))), repeat: None, field_camera: None, rp_field: 0, rp_mask: [0; 8], rp_hz: 59.94, rp: None, retained: None, adapter: ad, pipes: HashMap::new(), texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), hd_async: std::env::var_os("DL_HD_ASYNC").is_some_and(|v| v == "1").then(hd_textures::AsyncLoader::new), hd_pending: HashSet::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() };
         hw.ensure_pipeline(Key { blend: None, shadow_count: false, ztst: 1, zw: true, mask: 15, date: 0, samples });
         hw.ensure_blit();
         let surface_result = hw.configure_window(640, 448);
@@ -1058,6 +1682,13 @@ impl Hw {
         // PSMT8H palettes of states that read a target's alpha byte as an index (RGBA8 words, 256 per palette)
         let mut cluts: Vec<u32> = Vec::new();
         let mut verts: Vec<V> = Vec::with_capacity(cap.prims.len() * 3);
+        static RP_MASK_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let rp_mask_on = *RP_MASK_ON.get_or_init(|| std::env::var_os("DL_REPROJECT").is_some_and(|v| v == "1"));
+        let mut rp_mask = if cap.hud_start.is_none() { [u32::MAX; 8] } else { [0u32; 8] };
+        // The player usually occupies the centre foreground; retain it conservatively until a per-pixel hero mask exists.
+        if rp_mask_on && cap.hud_start.is_some() {
+            for y in 6..16 { for x in 5..11 { let bit = y * 16 + x; rp_mask[bit / 32] |= 1 << (bit % 32); } }
+        }
         let lim: Option<usize> = std::env::var("DL_HW_LIMIT").ok().and_then(|v| v.parse().ok());
         let show = std::env::var("DL_HW_SHOW").ok();
         let run_under = std::env::var_os("DL_HW_SNAPEACH").is_none();
@@ -1146,9 +1777,11 @@ impl Hw {
         // debug: DL_HW_PRIMLOG=a,b prints the state of prims a..b
         let prim_log = std::env::var("DL_HW_PRIMLOG").ok().and_then(|v| v.split_once(',').map(|(a, b)| (a.parse::<usize>().unwrap_or(0), b.parse::<usize>().unwrap_or(0))));
         let enable_t8h = std::env::var("DL_HW_NO_T8H").is_err();
+        let sc_stat = std::env::var("DL_SC_STAT").ok().and_then(|v| v.parse::<u64>().ok());
         let radar_bezel = misplaced_radar_bezel(cap, t);
+        let hud = hud_edges(cap, t, &radar_bezel);
         let mut last_target_layout = [None; 512];
-        let mut draw_state: Option<(u32, DrawState)> = None;
+        let mut draw_state: Option<(u32, u64, DrawState)> = None;
         for (pi, &(ty, vs, si)) in cap.prims.iter().enumerate() {
             if pi >= prim_limit {
                 break;
@@ -1189,6 +1822,35 @@ impl Hw {
                 // The bezel's 50 Hz vertices differ by 230 GS pixels after XYOFFSET.
                 // Scale that layout to the 416-line radar viewport.
                 ofy -= 202.0 * 16.0;
+            }
+            let mut vs = vs;
+            let mut scissor = reg(st, 0x40 + c);
+            if let Some(ax) = hud.as_ref().and_then(|h| h.anchor(pi).map(|a| (a, h.k))).map(|(a, k)| move |x: f32| a + (x - a) * k) {
+                for v in vs.iter_mut() {
+                    v.x = (ofx + ax((v.x as f32 - ofx) / 16.0) * 16.0).round().clamp(0.0, 65535.0) as u16;
+                }
+                // a panel's scissor (the radar) moves with it
+                let (x0, x1) = ((scissor & 0x7ff) as f32, ((scissor >> 16) & 0x7ff) as f32);
+                if x0 > 0.0 || x1 + 1.0 < tfbw as f32 * 64.0 {
+                    let nx0 = ax(x0).round().max(0.0) as u64 & 0x7ff;
+                    let nx1 = (ax(x1 + 1.0).round() - 1.0).max(0.0) as u64 & 0x7ff;
+                    scissor = (scissor & !0x07ff_07ff) | nx0 | nx1 << 16;
+                }
+            }
+            // debug: DL_SC_STAT=1 prints each scissor narrower than the target (x0..x1 of 512) with its prim count, every
+            // 300 fields
+            static SC_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let sc_n = if pi == 0 { SC_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) } else { SC_N.load(std::sync::atomic::Ordering::Relaxed) };
+            if sc_stat.is_some_and(|m| sc_n >= m) && fbp == t.fbp {
+                let (x0, x1) = ((scissor & 0x7ff) as u32, ((scissor >> 16) & 0x7ff) as u32);
+                if x0 > 0 || x1 + 1 < t.w {
+                    eprintln!("sc field {} prim {pi} ty {ty} x {x0}..{x1} y {}..{} tme {}", sc_n, (scissor >> 32) & 0x7ff, (scissor >> 48) & 0x7ff, at & 0x10 != 0);
+                }
+                let n = if ty == 6 { 2 } else { 3 };
+                let xy: Vec<(f32, f32)> = vs[..n].iter().map(|v| ((v.x as f32 - ofx) / 16.0, (v.y as f32 - ofy) / 16.0)).collect();
+                if ty >= 3 && xy.iter().any(|p| (p.0 - 64.0).abs() < 0.6) && xy.iter().any(|p| p.0 > 80.0) {
+                    eprintln!("x64 field {sc_n} prim {pi} ty {ty} state {si} tme {} tex0 {:#x} xy {xy:?}", at & 0x10 != 0, reg(st, 0x06 + c) & 0x3fff);
+                }
             }
             // The depth divisors are powers of two, so these reciprocals are exact.
             let (zmax, inv_z) = match (zbuf >> 24) & 0xf {
@@ -1337,10 +1999,25 @@ impl Hw {
                 }
             }
             let n = verts.len() as u32 - first;
-            if draw_state.as_ref().is_none_or(|(previous, _)| *previous != si) {
-                draw_state = Some((si, DrawState::new(at, frame, test, zbuf, alpha, reg(st, 0x40 + c))));
+            if rp_mask_on && cap.hud_start.is_some_and(|start| pi >= start) && fbp == t.fbp
+                && !(at & 0x10 != 0 && tex0 & 0x3fff == u64::from(fbp * 32))
+                && !(at & 0x40 != 0 && (alpha >> 4) & 3 == 1) {
+                let mut bounds = [16i32, 16i32, -1i32, -1i32];
+                for v in &verts[first as usize..] {
+                    let x = (((v.pos[0] + 1.0) * 8.0).floor() as i32).clamp(0, 15);
+                    let y = (((v.pos[1] + 1.0) * 8.0).floor() as i32).clamp(0, 15);
+                    bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
+                }
+                if bounds[2] - bounds[0] < 12 && bounds[3] - bounds[1] < 12 {
+                    for y in bounds[1]..=bounds[3] { for x in bounds[0]..=bounds[2] {
+                        let bit = (y * 16 + x) as usize; rp_mask[bit / 32] |= 1 << (bit % 32);
+                    } }
+                }
             }
-            let state = &draw_state.as_ref().unwrap().1;
+            if draw_state.as_ref().is_none_or(|(previous, sc, _)| *previous != si || *sc != scissor) {
+                draw_state = Some((si, scissor, DrawState::new(at, frame, test, zbuf, alpha, scissor)));
+            }
+            let state = &draw_state.as_ref().unwrap().2;
             let blend = state.blend;
             let reads_blend_dst = shader_blend(blend);
             let date = state.date;
@@ -1465,8 +2142,11 @@ impl Hw {
         }
         stats.draws = draws.len() as u32;
         stats.ms_build = t0.elapsed().as_secs_f32() * 1e3;
+        if rp_mask_on && cap.seq % 120 == 0 {
+            eprintln!("reproject mask: field {} hud_start {:?}, {} / 256 tiles", cap.seq, cap.hud_start, rp_mask.iter().map(|n| n.count_ones()).sum::<u32>());
+        }
         PreparedFrame {
-            target: t, scale, stats, states: sts, palettes: cluts, vertices: verts, draws,
+            target: t, scale, stats, states: sts, palettes: cluts, vertices: verts, rp_mask, draws,
             dimensions: tdim, depth_remaps: zfix, barriers, limit: lim, show,
             share_snapshots: run_under, exact_snapshots: exact_under, reorder_feedback: reorder_under, native,
         }
@@ -1483,24 +2163,35 @@ impl Hw {
 
     pub fn render_prepared(&mut self, cap: &Capture, frame: PreparedFrame, init: Option<&[u32]>, readback: bool) -> Option<Vec<[u8; 4]>> {
         let PreparedFrame {
-            target: t, scale, stats, states: mut sts, palettes: mut cluts, vertices: verts,
+            target: t, scale, stats, states: mut sts, palettes: mut cluts, vertices: verts, rp_mask,
             mut draws, dimensions: tdim, depth_remaps: zfix, barriers, limit: lim, show,
             share_snapshots: run_under, exact_snapshots: exact_under, reorder_feedback: reorder_under, native,
         } = frame;
         let ts = |f: u32| if native.contains(&f) { 1 } else { scale };
         let (w, h) = (t.w * scale, t.h * scale);
         self.stats = stats;
+        self.rp_mask = rp_mask;
         // Draws reference the capture's dense texture indices.
         let mut gtex = vec![None; cap.textures.len()];
         let mut hd = vec![0; cap.textures.len()];
         let mut has_hd = false;
         let t1 = std::time::Instant::now();
         self.frame += 1;
+        if let Some(loader) = &mut self.hd_async { loader.begin_frame(self.frame); }
         for d in &draws {
             let index = d.tex as usize;
             if d.tex >= 0 && gtex[index].is_none() {
                 let t = &cap.textures[index];
-                if !self.texs.contains_key(&t.key) {
+                if !self.hd_pending.contains(&t.key) {
+                    if let Some(e) = self.texs.get_mut(&t.key) {
+                        e.1 = self.frame;
+                        hd[index] = e.2;
+                        has_hd |= e.2 != 0;
+                        gtex[index] = Some(e.0.as_ref().clone());
+                        continue;
+                    }
+                }
+                if !self.texs.contains_key(&t.key) || self.hd_pending.contains(&t.key) {
                     let custom = self.hd_pack.as_ref().and_then(|pack| pack.find(t));
                     let pcsx2 = t.pcsx2_replacement.filter(|_| custom.is_none());
                     let extended = t.pcsx2_extended.as_ref().filter(|_| pcsx2.is_some());
@@ -1520,6 +2211,7 @@ impl Hw {
                         .and_then(|(key, _, _)| self.hd_texs.get(key))
                         .and_then(Weak::upgrade)
                     {
+                        self.hd_pending.remove(&t.key);
                         gtex[index] = Some(bg.as_ref().clone());
                         self.texs.insert(t.key, (bg, self.frame, hd_flags));
                         hd[index] = hd_flags;
@@ -1527,8 +2219,18 @@ impl Hw {
                         continue;
                     }
                     let replacement = matched.and_then(|(_, path, rect)| {
-                        self.hd_pngs.load(path, source, self.dev.limits().max_texture_dimension_2d.min(4096), rect)
+                        let max_dimension = self.dev.limits().max_texture_dimension_2d.min(4096);
+                        if let Some(loader) = &mut self.hd_async {
+                            match loader.load(t.key, path, source, max_dimension, rect) {
+                                hd_textures::AsyncResult::Pending => { self.hd_pending.insert(t.key); None }
+                                hd_textures::AsyncResult::Failed => { self.hd_pending.remove(&t.key); None }
+                                hd_textures::AsyncResult::Ready(levels) => { self.hd_pending.remove(&t.key); Some(levels) }
+                            }
+                        } else {
+                            self.hd_pngs.load(path, source, max_dimension, rect)
+                        }
                     });
+                    if replacement.is_some() || !self.texs.contains_key(&t.key) {
                     let levels = replacement.as_ref().unwrap_or(&t.levels);
                     let (tw, th, _) = levels[0];
                     // the GS allows MXL 6 on any size; the GPU only as many levels as halvings of the larger side (+1)
@@ -1558,6 +2260,7 @@ impl Hw {
                     }
                     self.texs.insert(t.key, (bg, 0, if replacement.is_some() { hd_flags } else { 0 }));
                     self.stats.tex_uploads += 1;
+                    }
                 }
                 let e = self.texs.get_mut(&t.key).unwrap();
                 e.1 = self.frame;
@@ -1576,9 +2279,15 @@ impl Hw {
                 }
             }
         }
-        // forget textures unused for 120 fields
+        // forget textures unused for DL_TEX_KEEP_FIELDS fields (1800 = 30 s; was 120): a pause menu kept open for more
+        // than 2 s dropped the whole level's textures and their HD replacements, and closing it re-uploaded and
+        // re-decoded them all (~1 s at 12 FPS). Over 4096 textures the old 120-field rule applies.
+        static KEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let keep = *KEEP.get_or_init(|| std::env::var("DL_TEX_KEEP_FIELDS").ok().and_then(|v| v.parse().ok()).unwrap_or(1800).max(1));
+        let keep = if self.texs.len() > 4096 { keep.min(120) } else { keep };
         let f = self.frame;
-        self.texs.retain(|_, e| f - e.1 < 120);
+        self.texs.retain(|key, e| f - e.1 < keep && (!self.hd_pending.contains(key) || f - e.1 < 120));
+        self.hd_pending.retain(|key| self.texs.contains_key(key));
         if f % 120 == 0 {
             self.hd_texs.retain(|_, texture| texture.strong_count() > 0);
         }
@@ -2353,7 +3062,7 @@ impl Hw {
         let scopes = gpu_scopes(&self.dev);
         // Vulkan HAL can panic on native creation failure; never retry a partial recovery.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
-            drop(self.surface.take());
+            drop(lock_surface(&self.surface).take());
             // SAFETY: this is the original handle, captured on the window's owner thread.
             // Windows HALs use its HWND directly; RenderThread joins before GameWin drops.
             // No window messages or owner-thread-only window operations are performed here.
@@ -2361,7 +3070,7 @@ impl Hw {
                 raw_display_handle: Some(wgpu::rwh::RawDisplayHandle::Windows(wgpu::rwh::WindowsDisplayHandle::new())),
                 raw_window_handle: wgpu::rwh::RawWindowHandle::Win32(handle),
             }) }.map_err(|e| format!("recreate surface: {e}"))?;
-            self.surface = Some((surface, None));
+            *lock_surface(&self.surface) = Some((surface, None));
             self.configure_window(w, h)
         }));
         let error = finish_gpu_scopes(scopes);
@@ -2376,12 +3085,27 @@ impl Hw {
 
     fn configure_window(&mut self, w: u32, h: u32) -> Result<(), String> {
         self.ensure_blit();
-        let Some((surface, cfg)) = self.surface.as_mut() else { return Ok(()) };
+        let surf = self.surface.clone();
+        let mut guard = lock_surface(&surf);
+        let Some((surface, cfg)) = guard.as_mut() else { return Ok(()) };
         if cfg.as_ref().is_none_or(|(c, _)| c.width != w || c.height != h) {
             let caps = surface.get_capabilities(&self.adapter);
             let fmt = caps.formats.iter().copied().find(|f| !f.is_srgb()).or_else(|| caps.formats.first().copied()).ok_or("surface has no formats")?;
             let alpha_mode = *caps.alpha_modes.first().ok_or("surface has no alpha modes")?;
-            let mode = [wgpu::PresentMode::Immediate, wgpu::PresentMode::Mailbox].into_iter().find(|m| caps.present_modes.contains(m)).unwrap_or(wgpu::PresentMode::Fifo);
+            // DL_PRESENT=fifo|mailbox|immediate: that mode when the surface has it
+            let want = std::env::var("DL_PRESENT").ok().and_then(|v| match v.to_ascii_lowercase().as_str() {
+                "fifo" => Some(wgpu::PresentMode::Fifo),
+                "mailbox" => Some(wgpu::PresentMode::Mailbox),
+                "immediate" => Some(wgpu::PresentMode::Immediate),
+                _ => None,
+            });
+            let mode = want.filter(|m| caps.present_modes.contains(m)).unwrap_or_else(||
+                [wgpu::PresentMode::Immediate, wgpu::PresentMode::Mailbox].into_iter().find(|m| caps.present_modes.contains(m)).unwrap_or(wgpu::PresentMode::Fifo));
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+            if LOGGED.swap(mode as u32, std::sync::atomic::Ordering::Relaxed) != mode as u32 {
+                eprintln!("hw: present mode {mode:?} (surface has {:?}{}), window {w}x{h}, format {fmt:?}", caps.present_modes,
+                    if want.is_some() && want != Some(mode) { "; DL_PRESENT not available" } else { "" });
+            }
             let c = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format: fmt,
@@ -2422,18 +3146,30 @@ impl Hw {
             return false;
         }
         let movie_on = self.movie_active && self.movie.is_some();
-        if self.surface.is_none() || (!movie_on && !self.targets.contains_key(&self.main_fbp)) {
+        if lock_surface(&self.surface).is_none() || (!movie_on && !self.targets.contains_key(&self.main_fbp)) {
             return false;
         }
         if self.failed.load(std::sync::atomic::Ordering::Relaxed) { return false; }
-        if self.surface.as_ref().is_some_and(|(_, cfg)| cfg.as_ref().is_none_or(|(c, _)| c.width != w || c.height != h)) {
+        let resize = lock_surface(&self.surface).as_ref().is_some_and(|(_, cfg)| cfg.as_ref().is_none_or(|(c, _)| c.width != w || c.height != h));
+        if resize {
             let scopes = gpu_scopes(&self.dev);
             let result = self.configure_window(w, h);
             let error = finish_gpu_scopes(scopes);
             if let Err(e) = result { self.fail(&e); return false; }
             if let Some(e) = error { self.fail(&e); return false; }
         }
-        let Some((surface, cfg)) = self.surface.as_mut() else { return false };
+        if movie_on {
+            let fmt = lock_surface(&self.surface).as_ref().and_then(|(_, cfg)| cfg.as_ref().map(|(c, _)| c.format));
+            if let Some(fmt) = fmt {
+                if self.movie_pipe.as_ref().is_none_or(|m| m.0 != fmt) {
+                    let pipe = self.movie_pipeline(fmt);
+                    self.movie_pipe = Some((fmt, pipe));
+                }
+            }
+        }
+        let surf = self.surface.clone();
+        let mut guard = lock_surface(&surf);
+        let Some((surface, cfg)) = guard.as_mut() else { return false };
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return false,
@@ -2444,6 +3180,7 @@ impl Hw {
                 return false;
             }
             wgpu::CurrentSurfaceTexture::Lost => {
+                drop(guard);
                 if let Err(e) = self.recover_window(w, h) { self.fail(&e); }
                 return false;
             }
@@ -2474,12 +3211,12 @@ impl Hw {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&cfg.as_ref().unwrap().1);
+            pass.set_pipeline(if movie_on { self.movie_pipe.as_ref().map_or(&cfg.as_ref().unwrap().1, |m| &m.1) } else { &cfg.as_ref().unwrap().1 });
             pass.set_bind_group(0, bg, &[]);
             if movie_on {
-                // the picture at 4:3 (as the TV showed it), centered, black bars around it
+                // Fit the movie into the window at 16:9.
                 let (fw, fh) = (w as f32, h as f32);
-                let (vw, vh) = if fw / fh > 4.0 / 3.0 { (fh * 4.0 / 3.0, fh) } else { (fw, fw * 3.0 / 4.0) };
+                let (vw, vh) = if fw / fh > 16.0 / 9.0 { (fh * 16.0 / 9.0, fh) } else { (fw, fw * 9.0 / 16.0) };
                 pass.set_viewport((fw - vw) * 0.5, (fh - vh) * 0.5, vw, vh, 0.0, 1.0);
             }
             pass.draw(0..3, 0..1);
@@ -2520,9 +3257,274 @@ impl Hw {
                 }
             }
         }
+        if let Some(rp) = self.repeat.clone() {
+            // the presenter thread shows this picture again until the next one: the field's target is copied (the
+            // game draws the next field into it meanwhile), a movie picture stays in its own texture
+            let (bgl, _, sampler) = self.blit.as_ref().unwrap();
+            let shown = if movie_on {
+                let (fw, fh) = (w as f32, h as f32);
+                let (vw, vh) = if fw / fh > 16.0 / 9.0 { (fh * 16.0 / 9.0, fh) } else { (fw, fw * 9.0 / 16.0) };
+                Shown {
+                    pipe: self.movie_pipe.as_ref().map_or_else(|| cfg.as_ref().unwrap().1.clone(), |m| m.1.clone()),
+                    bg: self.movie.as_ref().unwrap().1.clone(), w, h, viewport: Some([(fw - vw) * 0.5, (fh - vh) * 0.5, vw, vh]), osd: None, rp: None,
+                }
+            } else {
+                let g = &self.targets[&self.main_fbp];
+                if self.retained.as_ref().is_none_or(|r| r.2 != g.w || r.3 != g.h) {
+                    let tex = self.dev.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("hw retained"), size: wgpu::Extent3d { width: g.w, height: g.h, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+                    });
+                    let view = tex.create_view(&Default::default());
+                    let bg = self.dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: None, layout: bgl,
+                        entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) }],
+                    });
+                    self.retained = Some((tex, bg, g.w, g.h));
+                    if let Some(rp) = self.rp.as_mut() {
+                        rp.bg = None;
+                    }
+                }
+                let r = self.retained.as_ref().unwrap();
+                enc.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo { texture: &g.color, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::TexelCopyTextureInfo { texture: &r.0, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                    wgpu::Extent3d { width: g.w, height: g.h, depth_or_array_layers: 1 },
+                );
+                let osd = self.osd_tex.as_ref().filter(|t| self.osd_show && t.2 + 8 <= w && t.3 + 8 <= h).map(|t| (t.1.clone(), t.2, t.3, cfg.as_ref().unwrap().1.clone()));
+                let fmt = cfg.as_ref().unwrap().0.format;
+                let cam = self.field_camera.take().filter(|_| g.w * 416 == g.h * 512);
+                let rp_shown = match (self.rp.as_mut(), cam) {
+                    (Some(rp), Some(vp)) => {
+                        let (dev, module) = (&self.dev, &self.module);
+                        if rp.depth.as_ref().is_none_or(|d| d.2 != g.w || d.3 != g.h) {
+                            let tex = dev.create_texture(&wgpu::TextureDescriptor {
+                                label: Some("hw rp depth"), size: wgpu::Extent3d { width: g.w, height: g.h, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+                                dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R32Float,
+                                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+                            });
+                            let view = tex.create_view(&Default::default());
+                            rp.depth = Some((tex, view, g.w, g.h));
+                            rp.bg = None;
+                        }
+                        let samples = g.depth.sample_count();
+                        if rp.depth_pipe.as_ref().is_none_or(|p| p.0 != samples) {
+                            let dbgl = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                                label: Some("hw rp depth"),
+                                entries: &[wgpu::BindGroupLayoutEntry { binding: 0, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: samples > 1 }, count: None }],
+                            });
+                            let layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("hw rp depth"), bind_group_layouts: &[Some(&dbgl)], immediate_size: 0 });
+                            let pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                                label: Some("hw rp depth"), layout: Some(&layout),
+                                vertex: wgpu::VertexState { module, entry_point: Some("vs_blit"), compilation_options: Default::default(), buffers: &[] },
+                                fragment: Some(wgpu::FragmentState { module, entry_point: Some(if samples > 1 { "fs_rp_depth_ms" } else { "fs_rp_depth" }), compilation_options: Default::default(),
+                                    targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R32Float, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+                                primitive: wgpu::PrimitiveState::default(), depth_stencil: None, multisample: wgpu::MultisampleState::default(), multiview_mask: None, cache: None,
+                            });
+                            rp.depth_pipe = Some((samples, dbgl, pipe));
+                        }
+                        if rp.pipe.as_ref().is_none_or(|p| p.0 != fmt) {
+                            let layout = dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("hw reproject"), bind_group_layouts: &[Some(&rp.bgl)], immediate_size: 0 });
+                            let gain = std::env::var("DL_DISPLAY_GAIN").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.5, 2.0);
+                            let pipe = dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                                label: Some("hw reproject"), layout: Some(&layout),
+                                vertex: wgpu::VertexState { module, entry_point: Some("vs_blit"), compilation_options: Default::default(), buffers: &[] },
+                                fragment: Some(wgpu::FragmentState { module, entry_point: Some("fs_reproject"), compilation_options: wgpu::PipelineCompilationOptions { constants: &[("display_gain", gain)], ..Default::default() },
+                                    targets: &[Some(wgpu::ColorTargetState { format: fmt, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+                                primitive: wgpu::PrimitiveState::default(), depth_stencil: None, multisample: wgpu::MultisampleState::default(), multiview_mask: None, cache: None,
+                            });
+                            rp.pipe = Some((fmt, pipe));
+                        }
+                        let size = [g.w as f32, g.h as f32, g.w as f32 / 512.0, g.h as f32 / 416.0];
+                        let now = std::time::Instant::now();
+                        // the previous field's camera, when it was the one just before (no gap, no cut)
+                        let prev = rp.last.filter(|(p, at)| {
+                            let (mut dn, mut nn) = (0f32, 0f32);
+                            for i in 0..4 {
+                                for c in 0..4 {
+                                    dn += (vp[i][c] - p[i][c]).powi(2);
+                                    nn += vp[i][c].powi(2);
+                                }
+                            }
+                            now.duration_since(*at) < std::time::Duration::from_millis(40) && dn < 0.04 * nn
+                        }).map(|(p, _)| p);
+                        rp.presents += 1;
+                        if rp.presents % 600 == 0 {
+                            eprintln!("reproject: {} fields with a camera, this one {}", rp.presents, if prev.is_some() { "moves on from the last" } else { "starts anew (gap or cut)" });
+                        }
+                        // DL_REPROJECT_SHOT: the last field, it moved to this field's camera, and this field (dl-rp-<n>-*.ppm)
+                        if let Some(k) = rp.shots.iter().position(|&s| self.rp_field >= s as u64) {
+                            rp.shots.remove(k);
+                            if let (Some(p), Some(bg), Some(inv)) = (prev, rp.bg.as_ref(), rp.last.and_then(|(p, _)| mat_inv(&p))) {
+                                let n = self.rp_field;
+                                self.q.write_buffer(&rp.ubuf, 0, bytemuck::cast_slice(&rp_uniform(&inv, &vp, size, self.rp_mask)));
+                                let _ = p;
+                                let win = &cfg.as_ref().unwrap().1;
+                                offscreen_ppm(dev, &self.q, fmt, win, &r.1, w, h, &format!("dl-rp-{n}-prev.ppm"));
+                                offscreen_ppm(dev, &self.q, fmt, &rp.pipe.as_ref().unwrap().1, bg, w, h, &format!("dl-rp-{n}-warp.ppm"));
+                                if let Some(wbg) = g.window_bg.as_ref() {
+                                    offscreen_ppm(dev, &self.q, fmt, win, wbg, w, h, &format!("dl-rp-{n}-cur.ppm"));
+                                }
+                                eprintln!("reproject: shot {n} written");
+                            }
+                        }
+                        // this field's depth for the repeats
+                        {
+                            let dview = g.depth.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
+                            let (_, dbgl, dpipe) = rp.depth_pipe.as_ref().unwrap();
+                            let dbg = dev.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: dbgl, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&dview) }] });
+                            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("hw rp depth"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &rp.depth.as_ref().unwrap().1, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                                depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+                            });
+                            pass.set_pipeline(dpipe);
+                            pass.set_bind_group(0, &dbg, &[]);
+                            pass.draw(0..3, 0..1);
+                        }
+                        if rp.bg.is_none() {
+                            let cview = r.0.create_view(&Default::default());
+                            rp.bg = Some(dev.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("hw reproject"), layout: &rp.bgl,
+                                entries: &[
+                                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&cview) },
+                                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+                                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&rp.depth.as_ref().unwrap().1) },
+                                    wgpu::BindGroupEntry { binding: 3, resource: rp.ubuf.as_entire_binding() },
+                                ],
+                            }));
+                        }
+                        rp.last = Some((vp, now));
+                        mat_inv(&vp).map(|inv| (rp.pipe.as_ref().unwrap().1.clone(), rp.bg.clone().unwrap(), RpShown {
+                            ubuf: rp.ubuf.clone(), inv, vp,
+                            vel: prev.map_or([[0.0; 4]; 4], |p| std::array::from_fn(|i| std::array::from_fn(|c| vp[i][c] - p[i][c]))),
+                            at: now, size, mask: self.rp_mask, hz: self.rp_hz,
+                        }))
+                    }
+                    (Some(rp), None) => {
+                        static NOCAM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                        let n = NOCAM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n % 600 == 0 {
+                            eprintln!("reproject: field without a camera ({} so far; target {}x{})", n + 1, g.w, g.h);
+                        }
+                        rp.last = None;
+                        None
+                    }
+                    _ => None,
+                };
+                match rp_shown {
+                    Some((pipe, bg, s)) => Shown { pipe, bg, w, h, viewport: None, osd, rp: Some(s) },
+                    None => Shown { pipe: cfg.as_ref().unwrap().1.clone(), bg: r.1.clone(), w, h, viewport: None, osd, rp: None },
+                }
+            };
+            self.q.submit([enc.finish()]);
+            self.q.present(frame);
+            if let Ok(mut s) = rp.shown.lock() {
+                *s = Some(shown);
+            }
+            rp.fresh.store(true, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
         self.q.submit([enc.finish()]);
         self.q.present(frame);
         true
+    }
+
+    /// DL_FPS: shared state for a presenter thread that shows the last presented picture again between fields
+    /// (`Repeat::run`). From now on every present also leaves a copy for it.
+    pub fn start_repeat(&mut self) -> Arc<Repeat> {
+        let r = Arc::new(Repeat {
+            dev: self.dev.clone(), q: self.q.clone(), surface: self.surface.clone(), failed: self.failed.clone(),
+            shown: std::sync::Mutex::new(None), fresh: std::sync::atomic::AtomicBool::new(false), stop: std::sync::atomic::AtomicBool::new(false),
+        });
+        self.repeat = Some(r.clone());
+        if std::env::var_os("DL_REPROJECT").is_some_and(|v| v == "1") {
+            let tex = |binding, filterable| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
+            let bgl = self.dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("hw reproject"),
+                entries: &[
+                    tex(0, true),
+                    wgpu::BindGroupLayoutEntry { binding: 1, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None },
+                    tex(2, false),
+                    wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }, count: None },
+                ],
+            });
+            let ubuf = self.dev.create_buffer(&wgpu::BufferDescriptor { label: Some("hw reproject"), size: 112, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let shots = std::env::var("DL_REPROJECT_SHOT").unwrap_or_default().split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            eprintln!("reproject: on (repeats drawn for the camera moved on, from the field's depth)");
+            self.rp = Some(Rp { bgl, ubuf, depth: None, depth_pipe: None, pipe: None, bg: None, last: None, presents: 0, shots });
+        }
+        r
+    }
+
+    /// The movie's window pipeline for `fmt` (DL_MOVIE_UPSCALE / DL_MOVIE_SHARP).
+    fn movie_pipeline(&self, fmt: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+        // DL_MOVIE_UPSCALE: off (bilinear, as before), lanczos (Lanczos2, ringing clamped), fsr (that + contrast-adaptive
+        // sharpening, an FSR1 EASU+RCAS look in one pass; default); DL_MOVIE_SHARP 0..1 the sharpening (0.25)
+        let mode = match std::env::var("DL_MOVIE_UPSCALE").as_deref() { Ok("off") | Ok("bilinear") => 0.0, Ok("lanczos") => 1.0, _ => 2.0 };
+        let sharp = std::env::var("DL_MOVIE_SHARP").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.25).clamp(0.0, 1.0);
+        let gain = std::env::var("DL_DISPLAY_GAIN").ok().and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.5, 2.0);
+        let (bgl, _, _) = self.blit.as_ref().unwrap();
+        let layout = self.dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("hw movie"), bind_group_layouts: &[Some(bgl)], immediate_size: 0 });
+        let pipe = self.dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hw movie blit"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs_blit"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &self.module, entry_point: Some("fs_movie"), compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[("display_gain", gain), ("movie_mode", mode), ("movie_sharp", sharp)],
+                ..Default::default()
+            }, targets: &[Some(wgpu::ColorTargetState { format: fmt, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        eprintln!("hw: movie upscale {} for {fmt:?}", ["off (bilinear)", "lanczos", "fsr (lanczos + cas)"][mode as usize]);
+        pipe
+        }
+
+    /// Debug (DL_MOVIE_OUT): the movie picture drawn by its window pipeline at `ow` x `oh`, as RGB bytes.
+    fn movie_snapshot(&mut self, ow: u32, oh: u32) -> Option<Vec<u8>> {
+        let bg = &self.movie.as_ref()?.1;
+        let fmt = wgpu::TextureFormat::Bgra8Unorm;
+        let pipe = self.movie_pipeline(fmt);
+        let out = self.dev.create_texture(&wgpu::TextureDescriptor {
+            label: Some("movie out"), size: wgpu::Extent3d { width: ow, height: oh, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1,
+            dimension: wgpu::TextureDimension::D2, format: fmt, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC, view_formats: &[],
+        });
+        let oview = out.create_view(&Default::default());
+        let mut enc = self.dev.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("movie out"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &oview, resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+            });
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let bpr = (ow * 4).div_ceil(256) * 256;
+        let rb = self.dev.create_buffer(&wgpu::BufferDescriptor { label: Some("movie out readback"), size: (bpr * oh) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &out, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &rb, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(oh) } },
+            wgpu::Extent3d { width: ow, height: oh, depth_or_array_layers: 1 },
+        );
+        self.q.submit([enc.finish()]);
+        rb.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        self.dev.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        let data = rb.slice(..).get_mapped_range().ok()?;
+        let mut px = Vec::with_capacity((ow * oh * 3) as usize);
+        for y in 0..oh {
+            for x in 0..ow {
+                let o = (y * bpr + x * 4) as usize;
+                px.extend_from_slice(&[data[o + 2], data[o + 1], data[o]]);
+            }
+        }
+        Some(px)
     }
 
     /// Shows a movie picture (RGBA8, `mw` x `mh`) in the window until the next game field is presented.
@@ -2561,6 +3563,21 @@ impl Hw {
             wgpu::Extent3d { width: mw, height: mh, depth_or_array_layers: 1 },
         );
         self.movie_active = true;
+        // DL_MOVIE_OUT=dir:WxH:i,j: the i-th, j-th movie pictures as drawn at W x H (debug, dl-movie-out-<n>.ppm)
+        if let Ok(spec) = std::env::var("DL_MOVIE_OUT") {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut it = spec.rsplitn(3, ':');
+            let (list, size, dir) = (it.next().unwrap_or(""), it.next().unwrap_or("1920x1080"), it.next().unwrap_or("."));
+            if list.split(',').any(|s| s.trim().parse() == Ok(n)) {
+                let (ow, oh) = size.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))).unwrap_or((1920, 1080));
+                if let Some(px) = self.movie_snapshot(ow, oh) {
+                    let mut f = format!("P6\n{ow} {oh}\n255\n").into_bytes();
+                    f.extend_from_slice(&px);
+                    let _ = std::fs::write(format!("{dir}/dl-movie-out-{n}.ppm"), f);
+                }
+            }
+        }
         let ok = self.present_window(w, h);
         if std::env::var_os("DL_MOVIE_LOG").is_some() {
             eprintln!("movie present {mw}x{mh} in {w}x{h}: {ok}, first px {:?}", &rgba[..8]);

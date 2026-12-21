@@ -664,7 +664,8 @@ class Gen:
             if n == 'bal':
                 out += self.setvi(L.it, '%d' % ((P.pc + 16) // 8), mask=False)
         elif n in ('jr', 'jalr'):
-            out.append('jt = ((%s as usize) * 8) & 0x3ff8;' % bvi(L.is_, hz))
+            # JR/JALR read VI directly; the branch-backup delay applies only to IBxx (PCSX2 _vuJR/_vuJALR).
+            out.append('jt = ((%s as usize) * 8) & 0x3ff8;' % vi(L.is_))
             if n == 'jalr':
                 out += self.setvi(L.it, '%d' % ((P.pc + 16) // 8), mask=False)
         elif L.branch == 'c':

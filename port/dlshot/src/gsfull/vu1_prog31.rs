@@ -4458,7 +4458,7 @@ pub(crate) unsafe fn run(vu: &mut Vu1, entry: usize, top: u32, itop: u32, sink: 
         210 => {
             pairs += 1; cyc += 1;
             // 3a60
-            jt = ((hzo as usize) * 8) & 0x3ff8;
+            jt = ((i15 as usize) * 8) & 0x3ff8;
             n = 28;
         }
         211 => {

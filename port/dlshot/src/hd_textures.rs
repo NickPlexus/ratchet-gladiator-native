@@ -1,7 +1,7 @@
 use dlcore::gsfull::gs::Tex;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::File,
     io::BufReader,
     path::{Path, PathBuf},
@@ -9,6 +9,161 @@ use std::{
 };
 
 pub(crate) type Levels = Vec<(u32, u32, Vec<u8>)>;
+
+struct Job {
+    key: u64,
+    path: PathBuf,
+    original: Levels,
+    max_dimension: u32,
+    rect: Option<[u32; 4]>,
+}
+
+pub(crate) enum AsyncResult {
+    Pending,
+    Failed,
+    Ready(Levels),
+}
+
+/// A bounded worker keeps file I/O, PNG decoding and composition off the render thread.
+pub(crate) struct AsyncLoader {
+    jobs: std::sync::mpsc::SyncSender<Job>,
+    results: std::sync::mpsc::Receiver<(u64, Option<Levels>)>,
+    pending: HashMap<u64, u64>,
+    ready: HashMap<u64, Levels>,
+    failed: HashSet<u64>,
+    frame: u64,
+    uploaded: usize,
+}
+
+impl AsyncLoader {
+    pub(crate) fn new() -> Self {
+        let (jobs, rx) = std::sync::mpsc::sync_channel::<Job>(4);
+        let (tx, results) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("hd-textures".into()).spawn(move || {
+            let mut cache = PngCache::new();
+            while let Ok(job) = rx.recv() {
+                let result = cache.load(&job.path, &job.original, job.max_dimension, job.rect);
+                if tx.send((job.key, result)).is_err() { break; }
+            }
+        }).expect("start HD texture worker");
+        Self { jobs, results, pending: HashMap::new(), ready: HashMap::new(), failed: HashSet::new(), frame: 0, uploaded: 0 }
+    }
+
+    pub(crate) fn begin_frame(&mut self, frame: u64) {
+        self.frame = frame;
+        self.uploaded = 0;
+        while let Ok((key, result)) = self.results.try_recv() {
+            if !self.pending.contains_key(&key) { continue; }
+            if let Some(levels) = result { self.ready.insert(key, levels); }
+            else { self.pending.remove(&key); self.failed.insert(key); }
+        }
+        self.ready.retain(|key, _| {
+            let keep = self.pending.get(key).is_some_and(|last| frame.saturating_sub(*last) <= 1);
+            if !keep { self.pending.remove(key); }
+            keep
+        });
+    }
+
+    pub(crate) fn load(&mut self, key: u64, path: &Path, original: &Levels,
+        max_dimension: u32, rect: Option<[u32; 4]>) -> AsyncResult {
+        if self.failed.contains(&key) { return AsyncResult::Failed; }
+        if let Some(levels) = self.ready.get(&key) {
+            let size: usize = levels.iter().map(|(_, _, bytes)| bytes.len()).sum();
+            if self.uploaded != 0 && self.uploaded.saturating_add(size) > 16 * 1024 * 1024 {
+                if let Some(last) = self.pending.get_mut(&key) { *last = self.frame; }
+                return AsyncResult::Pending;
+            }
+            self.uploaded = self.uploaded.saturating_add(size);
+            self.pending.remove(&key);
+            return AsyncResult::Ready(self.ready.remove(&key).unwrap());
+        }
+        if let Some(last) = self.pending.get_mut(&key) {
+            *last = self.frame;
+        } else if self.pending.len() < 4 {
+            let job = Job { key, path: path.to_owned(), original: original.clone(), max_dimension, rect };
+            if self.jobs.try_send(job).is_ok() { self.pending.insert(key, self.frame); }
+        }
+        AsyncResult::Pending
+    }
+}
+
+#[cfg(test)]
+mod async_tests {
+    use super::*;
+
+    fn loader() -> (AsyncLoader, std::sync::mpsc::Receiver<Job>, std::sync::mpsc::Sender<(u64, Option<Levels>)>) {
+        let (jobs, rx) = std::sync::mpsc::sync_channel(4);
+        let (tx, results) = std::sync::mpsc::channel();
+        (AsyncLoader { jobs, results, pending: HashMap::new(), ready: HashMap::new(), failed: HashSet::new(), frame: 0, uploaded: 0 }, rx, tx)
+    }
+
+    #[test]
+    fn invisible_result_frees_slot_and_can_be_requested_again() {
+        let (mut loader, jobs, tx) = loader();
+        loader.frame = 1;
+        let original = vec![(1, 1, vec![0; 4])];
+        assert!(matches!(loader.load(1, Path::new("x"), &original, 4096, None), AsyncResult::Pending));
+        assert_eq!(jobs.try_recv().unwrap().key, 1);
+        tx.send((1, Some(original.clone()))).unwrap();
+        loader.begin_frame(3);
+        assert!(loader.pending.is_empty() && loader.ready.is_empty());
+        assert!(matches!(loader.load(1, Path::new("x"), &original, 4096, None), AsyncResult::Pending));
+        assert_eq!(jobs.try_recv().unwrap().key, 1);
+    }
+
+    #[test]
+    fn upload_budget_defers_visible_result_without_losing_it() {
+        let (mut loader, _, _) = loader();
+        let levels = vec![(1, 1, vec![1; 4])];
+        loader.frame = 3;
+        loader.pending.insert(1, 3);
+        loader.ready.insert(1, levels.clone());
+        loader.uploaded = 16 * 1024 * 1024 - 1;
+        assert!(matches!(loader.load(1, Path::new("x"), &levels, 4096, None), AsyncResult::Pending));
+        loader.begin_frame(4);
+        assert!(matches!(loader.load(1, Path::new("x"), &levels, 4096, None), AsyncResult::Ready(_)));
+    }
+
+    #[test]
+    fn failed_job_is_not_requeued() {
+        let (mut loader, jobs, tx) = loader();
+        let levels = vec![(1, 1, vec![0; 4])];
+        loader.frame = 1;
+        loader.load(1, Path::new("x"), &levels, 4096, None);
+        jobs.try_recv().unwrap();
+        tx.send((1, None)).unwrap();
+        loader.begin_frame(2);
+        assert!(matches!(loader.load(1, Path::new("x"), &levels, 4096, None), AsyncResult::Failed));
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn worker_decodes_and_composes_replacement() {
+        let path = std::env::temp_dir().join(format!("dl-hd-test-{}.png", std::process::id()));
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut encoder = png::Encoder::new(file, 2, 2);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.write_header().unwrap().write_image_data(&[200, 30, 40].repeat(4)).unwrap();
+        }
+        let original = vec![(2, 2, vec![0; 16])];
+        let mut loader = AsyncLoader::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut frame = 0;
+        loop {
+            frame += 1;
+            loader.begin_frame(frame);
+            match loader.load(42, &path, &original, 4096, Some([0, 0, 2, 2])) {
+                AsyncResult::Ready(levels) => { assert_eq!(&levels[0].2[..3], &[200, 30, 40]); break; }
+                AsyncResult::Failed => panic!("replacement failed"),
+                AsyncResult::Pending => assert!(std::time::Instant::now() < deadline),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+}
 
 pub(crate) struct Pack(HashMap<String, PathBuf>);
 

@@ -111,6 +111,19 @@ impl V {
     #[inline(always)]
     pub fn clipw(self, t: V, prev: u32) -> u32 {
         const SPREAD: [u32; 8] = [0, 1, 4, 5, 16, 17, 20, 21];
+        static OLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*OLD.get_or_init(|| std::env::var_os("DL_CLIP_OLD").is_some_and(|v| v == "1")) {
+            // As the VU (PCSX2 _vuCLIP): integer compare of the sign-magnitude bits, denormal w = 0x007fffff, no clamping.
+            unsafe {
+                let si = self.0;
+                let wa = _mm_and_si128(t.bcw().0, _mm_set1_epi32(0x7fff_ffff));
+                let den = _mm_cmpeq_epi32(_mm_and_si128(wa, _mm_set1_epi32(0x7f80_0000)), _mm_setzero_si128());
+                let w = _mm_or_si128(_mm_andnot_si128(den, wa), _mm_and_si128(den, _mm_set1_epi32(0x007f_ffff)));
+                let gt = (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(si, w))) & 7) as usize;
+                let lt = (_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(_mm_xor_si128(si, _mm_set1_epi32(i32::MIN)), w))) & 7) as usize;
+                return ((prev << 6) & 0xff_ffff) | SPREAD[gt] | (SPREAD[lt] << 1);
+            }
+        }
         unsafe {
             let ps = _mm_castsi128_ps(self.prep().0);
             let w = _mm_and_ps(_mm_castsi128_ps(t.prep().bcw().0), _mm_castsi128_ps(_mm_set1_epi32(0x7fff_ffff)));
