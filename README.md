@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/download/v2026.12.21/GladiatorPC-Setup-2026.12.21.exe"><b>⬇ Download the installer (v2026.12.21)</b></a>
+  <a href="../../releases/download/v2026.12.22/GladiatorPC-Setup-2026.12.22.exe"><b>⬇ Download the installer (v2026.12.22)</b></a>
   &nbsp;·&nbsp; <a href="#-system-requirements">Requirements</a>
   &nbsp;·&nbsp; <a href="#-gallery">Gallery</a>
   &nbsp;·&nbsp; <a href="#-known-issues">Known issues</a>
@@ -21,18 +21,18 @@
 
 > You only need this section to play.
 
-1. **Download** [GladiatorPC-Setup-2026.12.21.exe](../../releases/download/v2026.12.21/GladiatorPC-Setup-2026.12.21.exe) and run it.
+1. **Download** [GladiatorPC-Setup-2026.12.22.exe](../../releases/download/v2026.12.22/GladiatorPC-Setup-2026.12.22.exe) and run it.
 2. **Pick your ISO**: *Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)*, disc ID **SCES-53285**. Other regions are not supported yet.
 3. **Pick an empty folder** and press **Install**. Setup checks the image and copies it into the game folder.
 4. Press **Close and Play**, or start **Ratchet꞉ Gladiator** from the desktop shortcut later.
 
-**New in v2026.12.21:**
+**New in v2026.12.22:**
 
-- **True widescreen at any window shape** (Hor+): 4:3, 16:9, 21:9, 32:9 and wider. You see more at the sides, and objects no longer vanish at the screen edges. Details and screenshots: [docs/WIDESCREEN.md](docs/WIDESCREEN.md).
-- **In-engine cutscenes at 60 Hz** no longer flash empty frames (fixed on the Shaar arrival and the Vox scene).
-- **Glass is back**: the Station hub glass floor, Kronos platforms and other glass surfaces no longer disappear with the camera angle.
+- **The game picks a working graphics mode by itself.** It tests the GPU at start, falls back to another mode if a check fails, and restarts itself in the next mode if the world stays black during play. A report is saved on your PC.
+- **Faster multiplayer and co-op:** four-player split screen on Ghost Station went from 14–16 to a steady 30 FPS on the recommended PC, and a recorded co-op stretch from about 45 to 58 FPS.
+- **Cleaner picture:** fixed cutscene edges on wide screens, menus and the map, and the prerecorded movie on Shaar.
 
-The game no longer needs the Microsoft Visual C++ Redistributable.
+True widescreen, 60 Hz cutscenes and see-through glass arrived in v2026.12.21: see [docs/WIDESCREEN.md](docs/WIDESCREEN.md).
 
 <p align="center">
   <img src="docs/img/windows-installer.png" alt="Installer: ISO and installation folder selection" width="70%">
@@ -151,6 +151,7 @@ To try another build, install it into a fresh folder. Saves stay where they are.
 | `VCRUNTIME140.dll` was not found (versions before v2026.12.21) | Update to the current release, or install the [Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe). |
 | Setup rejects the ISO | Only the European PAL disc **SCES-53285** is supported. Make a clean 1:1 image of your disc; patched or other-region images will not pass verification. |
 | Short freezes the first time a scene or effect appears | The GPU is preparing shaders on the fly. A shader cache is being worked on. |
+| The world is black, only the HUD is visible | The game should restart itself in another graphics mode. If it does not help, [open an issue](../../issues) and attach the newest folder from `%APPDATA%\Gladiator\report`. |
 | Low FPS or stutter | Press **F10**. If *speed* is below 100 %, the CPU cannot keep up; if only *FPS* is low, lower `DL_RENDER_SCALE` or `DL_MSAA`. |
 | Sound crackles or drops out | Happens during long slow stretches; it recovers once the game is back to full speed. |
 | The mouse is stuck in the window | Press **F11**. |
@@ -161,7 +162,8 @@ To try another build, install it into a fresh folder. Saves stay where they are.
 ## 🐞 Known issues
 
 - **Split-screen:** the lower Station view can lose geometry or HUD between frames; the P2 vendor prompt may show without text. Co-op beyond Station needs more testing.
-- **Performance:** busy scenes can drop below 60 FPS even on the recommended PC, and the first appearance of a new effect can stutter. Profiling and a shader cache are next.
+- **Performance:** busy scenes can drop below 60 FPS even on the recommended PC. Shaar can freeze for 1–2 seconds at some points; the cause is being investigated.
+- **Sound:** short dropouts or crackle can be heard now and then.
 - **Menus and subtitles:** some overlay clipping and subtitle timing issues remain.
 
 The plan is in the [roadmap](docs/ROADMAP.md); reproducible captures are listed in [rendering notes](docs/preview-2026.12.16/RENDERING.md).
@@ -172,7 +174,7 @@ The plan is in the [roadmap](docs/ROADMAP.md); reproducible captures are listed 
 
 Please include:
 
-1. The release (for example `v2026.12.21`), your CPU, GPU and Windows version.
+1. The release (for example `v2026.12.22`), your CPU, GPU and Windows version.
 2. The planet or challenge, and what you did right before the problem.
 3. For stutter: the F10 counters or a short recording.
 4. For controllers: how each pad is connected and which player it is.
