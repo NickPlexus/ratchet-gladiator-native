@@ -57,22 +57,26 @@ Microsoft Visual C++ Redistributable игре больше не нужен.
 
 ## 📸 Галерея
 
-Текущая сборка, с широкоэкранным HUD:
+Снимки из игры, декабрь 2026.
+
+Широкий экран, 21:9:
+
+![Хаб «Зоны страха», 21:9](docs/img/wide_station_219.webp)
+
+![Пояс Валикса, 21:9](docs/img/wide_valix_219.webp)
+
+16:9:
 
 | | |
 | --- | --- |
-| ![Хаб «Зоны страха», стеклянный пол](docs/img/station_hub_glass.webp) | ![Хаб «Зоны страха» и купол](docs/img/station_hub_dome.webp) |
-| ![Десантный корабль у храма Шаар](docs/img/shaar_dropship.webp) | ![Храм Шаар с высоты](docs/img/shaar_temple_overview.webp) |
-| ![Солдаты с реактивными ранцами на Шааре](docs/img/shaar_troopers.webp) | ![Ворота храма на Шааре](docs/img/shaar_temple_gate.webp) |
-
-Ранние сборки (старый HUD):
-
-| | |
-| --- | --- |
-| ![Кооператив на разделённом экране](docs/img/coop_splitscreen.webp) | ![Локальный мультиплеер](docs/img/multiplayer.webp) |
-| ![Бой с боссом на Сарафосе](docs/img/sarathos_boss.webp) | ![Ratchet и Clank в катсцене на движке](docs/img/cutscene_ratchet_clank.webp) |
-| ![Тренировка на арене](docs/img/arena_training.webp) | ![Магма-пушка на арене](docs/img/arena_magma_cannon.webp) |
-| ![Солдаты с джетпаками на Сарафосе](docs/img/sarathos_jetpacks.webp) | ![Бой с B6-Облитератором на Сарафосе](docs/img/sarathos_combat.webp) |
+| ![Хаб «Зоны страха», стеклянный пол](docs/img/station_hub_glass.webp) | ![Рэтчет и Кланк в катсцене на станции](docs/img/station_ambulance.webp) |
+| ![Боевые боты на Катакроме](docs/img/catacrom_jetpacks.webp) | ![Б6-Уничтожитель в бою на Катакроме](docs/img/catacrom_combat.webp) |
+| ![Двойные гадюки на Сарафосе](docs/img/sarathos_boss.webp) | ![Десантный корабль в прицеле на Кроносе](docs/img/kronos_dropship.webp) |
+| ![Бич скорпиона на Шааре](docs/img/shaar_flail.webp) | ![Магма-пушка на Орксоне](docs/img/orxon_magma_cannon.webp) |
+| ![Мини-турель и замороженный робот в Поясе Валикса](docs/img/valix_mini_turret.webp) | ![Катсцена с боссом арены](docs/img/arena_boss_cutscene.webp) |
+| ![Торвал](docs/img/torval_overview.webp) | ![Лэндсталкер на станции Темпус](docs/img/tempus_landstalker.webp) |
+| ![Мараксус, облёт планеты](docs/img/maraxus_intro.webp) | ![Кооператив на разделённом экране](docs/img/coop_splitscreen.webp) |
+| ![Локальный мультиплеер, выбор скина и команды](docs/img/mp_staging.webp) | ![Четыре игрока на одном экране, Станция-призрак](docs/img/mp_four_players.webp) |
 
 <img src="docs/img/divider_dreadzone.png" width="100%" alt="">
 

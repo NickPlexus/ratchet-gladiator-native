@@ -57,22 +57,26 @@ The game is a PS2 title translated to native code, so a fast CPU core matters mo
 
 ## 📸 Gallery
 
-Current build, with the widescreen HUD:
+In-game screenshots, December 2026.
+
+Ultrawide, 21:9:
+
+![DreadZone Station hub, 21:9](docs/img/wide_station_219.webp)
+
+![The Valix Belt, 21:9](docs/img/wide_valix_219.webp)
+
+16:9:
 
 | | |
 | --- | --- |
-| ![DreadZone Station hub, glass walkway](docs/img/station_hub_glass.webp) | ![DreadZone Station hub and the dome](docs/img/station_hub_dome.webp) |
-| ![Dropship arriving at the Temple of Shaar](docs/img/shaar_dropship.webp) | ![Temple of Shaar overview](docs/img/shaar_temple_overview.webp) |
-| ![Jetpack troopers on Shaar](docs/img/shaar_troopers.webp) | ![The temple gate on Shaar](docs/img/shaar_temple_gate.webp) |
-
-Earlier development builds (older HUD):
-
-| | |
-| --- | --- |
-| ![Local split-screen co-op](docs/img/coop_splitscreen.webp) | ![Local multiplayer match](docs/img/multiplayer.webp) |
-| ![Boss fight on Sarathos](docs/img/sarathos_boss.webp) | ![Ratchet and Clank in an in-engine cutscene](docs/img/cutscene_ratchet_clank.webp) |
-| ![Arena training](docs/img/arena_training.webp) | ![Magma Cannon in the arena](docs/img/arena_magma_cannon.webp) |
-| ![Sarathos jetpack troopers](docs/img/sarathos_jetpacks.webp) | ![B6-Obliterator combat on Sarathos](docs/img/sarathos_combat.webp) |
+| ![DreadZone Station hub, glass walkway](docs/img/station_hub_glass.webp) | ![Ratchet and Clank in a station cutscene](docs/img/station_ambulance.webp) |
+| ![Combat bots on Catacrom](docs/img/catacrom_jetpacks.webp) | ![B6-Obliterator combat on Catacrom](docs/img/catacrom_combat.webp) |
+| ![Dual Vipers on Sarathos](docs/img/sarathos_boss.webp) | ![Fusion Rifle against a dropship on Kronos](docs/img/kronos_dropship.webp) |
+| ![Scorpion Flail on Shaar](docs/img/shaar_flail.webp) | ![Magma Cannon on Orxon](docs/img/orxon_magma_cannon.webp) |
+| ![Mini turret against a frozen robot on Valix](docs/img/valix_mini_turret.webp) | ![Arena boss cutscene](docs/img/arena_boss_cutscene.webp) |
+| ![Torval](docs/img/torval_overview.webp) | ![Landstalker on Tempus](docs/img/tempus_landstalker.webp) |
+| ![Maraxus, planet intro](docs/img/maraxus_intro.webp) | ![Local split-screen co-op](docs/img/coop_splitscreen.webp) |
+| ![Local multiplayer, skin and team selection](docs/img/mp_staging.webp) | ![Four-player split screen on Ghost Station](docs/img/mp_four_players.webp) |
 
 <img src="docs/img/divider_dreadzone.png" width="100%" alt="">
 

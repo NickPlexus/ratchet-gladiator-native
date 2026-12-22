@@ -11,9 +11,11 @@ The PC port now renders a true wide view at **any window shape**:
 - **The HUD follows the screen edges** at every shape.
 - **It adapts live.** Resize the window or switch to full screen and the view changes on the next frame. No restart, no setting to pick.
 
-| About 21:9 | About 32:9 |
+| 21:9 | About 32:9 |
 |---|---|
-| ![DreadZone Station, about 21:9](img/wide_station_219.webp) | ![Arena, about 32:9](img/wide_arena_329.webp) |
+| ![DreadZone Station, 21:9](img/wide_station_219.webp) | ![Arena, about 32:9](img/wide_arena_329.webp) |
+
+![The Valix Belt, 21:9](img/wide_valix_219.webp)
 
 ![Kronos, ultra-wide window](img/wide_kronos_ultrawide.webp)
 
