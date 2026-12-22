@@ -140,6 +140,11 @@ pub struct Kernel {
     /// plays the attract demo (movie 1) only in 4:3; in the game's widescreen mode it repeats the title (movie 0).
     /// Asks for the demo in widescreen too, without "Press START" over it (mode 0x21db58 = 0) as in 4:3. DL_TITLE_DEMO=0: off.
     pub rules_titledemo: HashSet<u32>,
+    /// `tiesplit PC`: the level's static object (tie) draw. The game stops at 1023 objects per view (12-bit offsets in its
+    /// scratchpad list); a wide view of a big scene has more, and whole object kinds vanished. `tie_draw` hides the
+    /// smallest ones instead. DL_TIE_SPLIT=0: off.
+    pub rules_tiesplit: HashSet<u32>,
+    pub tie_busy: bool,
     /// horplus is running the camera function itself (its nested entry runs plain)
     pub horplus_busy: bool,
     /// Wide view (DL_WIDEVIEW, on by default): +0xb0 stays wide after the camera function. Recent (game value, wide value)
@@ -240,8 +245,13 @@ pub fn read_hooks(t: &str, k: &mut Kernel, hooked: &mut [bool]) {
             "titledemo" => {
                 k.rules_titledemo.insert(pc);
             }
+            "tiesplit" => {
+                k.rules_tiesplit.insert(pc);
+            }
             "horplus" => {
                 k.rules_horplus.insert(pc, (h(w[2]), h(w[3])));
+                // UpdateOcclusion, for `horplus_resync` (which checks this rule's guard)
+                hooked[((pc - 0x270) >> 2) as usize & 0x7f_ffff] = true;
             }
             "scenetick" => {
                 k.rules_scenetick.insert(pc, (h(w[2]), h(w[3])));
@@ -344,6 +354,7 @@ fn next_handler(c: &mut Cpu, k: &mut Kernel) {
     c.facc = s.facc;
     c.fcr31 = s.fcr31;
     c.cp0[12] &= !2;
+    crate::irq_off(4, s.epc, k.stack.len() as u32, c.icount);
     c.pc = s.epc;
     c.npc = s.epc.wrapping_add(4);
     c.mem.mark_dirty();
@@ -633,9 +644,112 @@ pub fn stub(c: &mut Cpu, pc: u32) -> bool {
         horplus_end(c, hp);
         return true;
     }
+    if k.rules_tiesplit.contains(&pc) && !k.tie_busy && tie_split_on() && guard_ok(c, &k, pc) {
+        k.tie_busy = true;
+        c.cold = Some(k);
+        tie_draw(c, pc);
+        if let Some(k) = c.cold.as_mut() {
+            k.tie_busy = false;
+        }
+        return true;
+    }
+    if k.rules_movie.contains(&pc) && guard_ok(c, &k, pc) {
+        // These run the game's own 2D drawers: the kernel must be in place for their syscalls and interrupts.
+        c.cold = Some(k);
+        let title = title_text(c);
+        if let Ok(mut g) = crate::TITLE_TEXT.lock() {
+            *g = title;
+        }
+        let subs = movie_subs(c, pc);
+        if let Ok(mut g) = crate::MOVIE_SUBS.lock() {
+            *g = subs;
+        }
+        c.pc = pc;
+        c.npc = pc.wrapping_add(4);
+        let Some(back) = c.cold.take() else { return false };
+        k = back;
+    }
     let r = stub_k(c, &mut k, pc);
     c.cold = Some(k);
     r
+}
+
+fn tie_split_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DL_TIE_SPLIT").is_none_or(|v| v != "0"))
+}
+
+/// The guard of the rules at `pc` holds (or there is none): this level's code is loaded there.
+fn guard_ok(c: &Cpu, k: &Kernel, pc: u32) -> bool {
+    let Some(&(a, l, x)) = k.guards.get(&pc) else { return true };
+    let code = c.mem.ram.get(a as usize..(a + l) as usize).unwrap_or(&[]);
+    code.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ b as u32).wrapping_mul(0x0100_0193)) == x
+}
+
+/// The tie draw (PAL level 10: 0x5ec540, the same code in every level). Its list builder stops at 1023 objects per view and
+/// the light cache has as many slots, so a wide view of a big scene lost whole object kinds (walls). Count the objects the
+/// builder will take (its own tests, 0x5ecfa8..0x5ed0a8) and, above the limit, hide the smallest on screen for this call
+/// with the instance's own skip bit (+0x1e bit 2). Every address comes from the code of the list builder.
+fn tie_draw(c: &mut Cpu, pc: u32) {
+    const KEEP: usize = 1020;
+    let ra = c.g(31) as u32;
+    let gp = c.g(28) as u32;
+    let tie = (c.mem.fetch(pc + 0x38) & 0x3ff_ffff) << 2;
+    let imm = |c: &mut Cpu, o: u32| c.mem.fetch(tie + o) as u16 as i16 as i32 as u32;
+    let addr = |c: &mut Cpu, o: u32| (c.mem.fetch(tie + o) << 16).wrapping_add(c.mem.fetch(tie + o + 4) as u16 as i16 as i32 as u32);
+    let (classes, bits, cam, view) = (addr(c, 0x34), addr(c, 0xb4), addr(c, 0x134), addr(c, 0x198));
+    let at = [0x30, 0x40, 0x98].map(|o| gp.wrapping_add(imm(c, o)));
+    let (n, inst, far) = (c.mem.rd32(at[0]).min(256), c.mem.rd32(at[1]), c.mem.rd32(at[2]) >> 4);
+    let f = |c: &mut Cpu, a: u32| f32::from_bits(c.mem.rd32(a));
+    let v3 = |c: &mut Cpu, a: u32| [f(c, a), f(c, a + 4), f(c, a + 8)];
+    let (eye, m) = (v3(c, cam + 0x140), [v3(c, cam), v3(c, cam + 0x10), v3(c, cam + 0x20)]);
+    let near = f(c, view + 0xa0) / 1024.0;
+    let (tan, sec) = ([f(c, view + 0xb0), f(c, view + 0xb4)], [f(c, view + 0x1f0), f(c, view + 0x1f4)]);
+
+    let mut seen: Vec<(f32, u32)> = Vec::new();
+    for i in 0..n {
+        let class = c.mem.rd32(classes + 4 * i);
+        if c.mem.rd16(class + 0x3c) & 9 != 0 {
+            continue;
+        }
+        let first = inst.wrapping_add(c.mem.rd32(class + 0x20) << 5);
+        for j in 0..c.mem.rd16(class + 0x3e) as u32 {
+            let t = first.wrapping_add(j << 5);
+            let mask = c.mem.rd8(t + 0x10);
+            let cell = c.mem.rd8(t + 0x11) as u32;
+            if c.mem.rd8(t + 0x1e) & 4 != 0 || c.mem.rd8(bits + cell) & mask == 0 {
+                continue;
+            }
+            let (pos, r) = (v3(c, t), f(c, t + 0xc));
+            let d = [pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]];
+            let e: [f32; 3] = std::array::from_fn(|k| m[0][k] * d[0] + m[1][k] * d[1] + m[2][k] * d[2]);
+            let max = ((c.mem.rd8(t + 0x1c) as u32).min(far) << 4) as f32;
+            let side = |k: usize| tan[k] * e[2] + sec[k] * r - e[k].abs() < 0.0;
+            if max < e[2] || near >= e[2] + r || side(0) || side(1) {
+                continue;
+            }
+            seen.push((r / e[2].max(r), t));
+        }
+    }
+    let hide = seen.len().saturating_sub(KEEP);
+    if hide > 0 {
+        seen.select_nth_unstable_by(hide - 1, |a, b| a.0.total_cmp(&b.0));
+        for &(_, t) in &seen[..hide] {
+            let v = c.mem.rd8(t + 0x1e);
+            c.mem.wr8(t + 0x1e, v | 4);
+        }
+    }
+    crate::hs::call(c, pc, ra);
+    for &(_, t) in &seen[..hide] {
+        let v = c.mem.rd8(t + 0x1e);
+        c.mem.wr8(t + 0x1e, v & !4);
+    }
+    // DL_TIE_LOG=1: this count next to the game's own (they agree unless the view is over the limit)
+    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *LOG.get_or_init(|| std::env::var_os("DL_TIE_LOG").is_some()) {
+        let used = gp.wrapping_add(imm(c, 0xe24));
+        eprintln!("ties: seen {} hidden {hide} drawn {}", seen.len(), c.mem.rd32(used) / 4);
+    }
 }
 
 // PAL level, first extent store, fill entry, occupancy bitmap.
@@ -653,6 +767,75 @@ const GRID: &[(u8, u32, u32, u32)] = &[
     (14, 0x54e0ac, 0x51d450, 0x293cb0),
     (15, 0x55fbcc, 0x52eef8, 0x293c70),
 ];
+
+// PAL menu screens from the game's own state (docs/agents/summaries/ui_state_levels.md): level, the menu mode stack
+// (player 0: current mode +4, depth +0xc; 0x3c per player), its push function, the vendor / bot shop menu (phase +0).
+const UI_STATE: &[(u8, u32, u32, u32)] = &[
+    (1, 0x32ef00, 0x5e0630, 0x3351c8),
+    (2, 0x32ba80, 0x5908a8, 0x331d48),
+    (4, 0x32ba00, 0x590450, 0x331cc8),
+    (5, 0x32be40, 0x5b65e0, 0x332108),
+    (6, 0x32b8c0, 0x588630, 0x331b88),
+    (7, 0x32b840, 0x57b608, 0x331b08),
+    (8, 0x32b8c0, 0x593010, 0x331b88),
+    (10, 0x32bbc0, 0x59d948, 0x331e88),
+    (11, 0x32b940, 0x58a6e8, 0x331c08),
+    (13, 0x32bbc0, 0x5a3f90, 0x331e88),
+    (14, 0x32ba80, 0x59dff8, 0x331d48),
+    (15, 0x32ba40, 0x5ae830, 0x331d08),
+    // multiplayer 41..74: one code (checked against every PAL ELF: same push, stack and vendor references)
+    (41, 0x30da80, 0x5484c8, 0x313d48),
+];
+
+/// The game's open menu screen: Some(0) none, Some(mode) its menu mode (pause 1, weapons 4, challenges 2/0xe, ...;
+/// 0x100 the vendor / bot shop); None unknown (other disc or level, or the level's push function is not the expected
+/// code: the overlay is not loaded yet). The HUD layout (dlshot hw.rs hud_edges) uses it instead of guessing from the
+/// prims. DL_UI_STATE=0: always None.
+pub fn ui_state(ram: &[u8]) -> Option<u32> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DL_UI_STATE").is_none_or(|v| v != "0"))
+        || crate::ver::disc() != crate::ver::Disc::Gladiator
+    {
+        return None;
+    }
+    let rd = |a: u32| ram.get(a as usize..a as usize + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    let level = *ram.get(0x21de98)?;
+    // co-op 21..35 runs the code of 1..15, multiplayer 41..74 one code (oracle_gl rec code_level)
+    let code = match level { 21..=35 => level - 20, 41..=74 => 41, l => l };
+    let &(_, stack, push, vendor) = UI_STATE.iter().find(|e| e.0 == code)?;
+    // push: lui v0,0x22; lw v0,lo(v0) (the split screen flag: its offset differs per level, e8a4 on L01, e774 on L02,
+    // e754 on L15); li a2,0x3c; then lui v1 / addiu v1 = the stack
+    let w: Vec<u32> = (0..12).map(|i| rd(push + i * 4)).collect::<Option<_>>()?;
+    let hi = w[3..8].iter().find(|&&x| x >> 16 == 0x3c03)?;
+    let lo = w[5..11].iter().find(|&&x| x >> 16 == 0x2463)?;
+    if w[0] != 0x3c02_0022 || w[1] >> 16 != 0x8c42 || w[2] != 0x2406_003c || (hi << 16).wrapping_add(*lo as u16 as i16 as u32) != stack {
+        static BAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if BAD.fetch_or(1 << (level & 31), std::sync::atomic::Ordering::Relaxed) & (1 << (level & 31)) == 0 {
+            eprintln!("ui: L{level:02} push {push:08x} not the expected code {w:08x?}");
+        }
+        return None;
+    }
+    let (mode, depth, phase) = (rd(stack + 4)?, rd(stack + 0xc)?, rd(vendor)?);
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let key = u64::from(level) << 56 | u64::from(mode & 0xffff) << 32 | u64::from(depth & 0xffff) << 16 | u64::from(phase & 0xffff);
+    if SEEN.swap(key, std::sync::atomic::Ordering::Relaxed) != key {
+        eprintln!("ui: L{level:02} mode {mode:#x} depth {depth} vendor phase {phase}");
+    }
+    // Between two screens the stack shows mode 0 with depth > 0 for a few fields: still the menu that was open
+    // (leaving the menu layout there flipped the screens to the game layout and back). Never entered from there.
+    static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let ui = if mode != 0 {
+        mode
+    } else if phase == 2 {
+        0x100
+    } else if depth != 0 {
+        LAST.load(std::sync::atomic::Ordering::Relaxed)
+    } else {
+        0
+    };
+    LAST.store(ui, std::sync::atomic::Ordering::Relaxed);
+    Some(ui)
+}
 
 // The stores are inside an AOT block. At the fill entry even the JAL delay
 // slot has retired, so interpreter and compiled callers share the stack layout.
@@ -771,6 +954,7 @@ fn stub_k(c: &mut Cpu, k: &mut Kernel, pc: u32) -> bool {
                 return false; // other code at this address (a level overlay): the rules do not apply
             }
         }
+        horplus_resync(c, k, pc);
         if k.rules_titledemo.contains(&pc) && c.g(4) == 0 && c.mem.rd32(0x23a900) == 3 && c.mem.rd8(0x171e6b) != 0 && std::env::var_os("DL_TITLE_DEMO").is_none_or(|v| v != "0") {
             c.s(4, 1);
             c.mem.wr32(0x21db58, 0);
@@ -838,10 +1022,7 @@ fn stub_k(c: &mut Cpu, k: &mut Kernel, pc: u32) -> bool {
             }
         }
         if k.rules_movie.contains(&pc) {
-            let title = title_text(c);
-            if let Ok(mut g) = crate::TITLE_TEXT.lock() {
-                *g = title;
-            }
+            // the title text and the subtitles were collected in `stub`
             if let (Some(hook), Some(iso)) = (crate::MOVIE_HOOK.get(), c.iso.as_ref().and_then(|f| f.try_clone().ok())) {
                 let track = match c.mem.rd8(0x171e75) {
                     id @ (2..=5) => id,
@@ -851,6 +1032,9 @@ fn stub_k(c: &mut Cpu, k: &mut Kernel, pc: u32) -> bool {
                 // 1 = skipped with Start: the front end then drops the title screen and the attract demo.
                 let skipped = hook(iso, c.g(4) as u32, c.g(5) as u32, track);
                 if let Ok(mut g) = crate::TITLE_TEXT.lock() {
+                    *g = None;
+                }
+                if let Ok(mut g) = crate::MOVIE_SUBS.lock() {
                     *g = None;
                 }
                 ret(c, skipped as u64);
@@ -1123,6 +1307,36 @@ fn horplus_end(c: &mut Cpu, h: Horplus) {
     c.mem.wr32(v + 0x1b4, p.to_bits());
 }
 
+/// `UpdateOcclusion` (at the camera function - 0x270 in every level), the last step before a view is drawn. Scene and flyover
+/// cameras write their own FOV back to +0xb0 after the camera function: the same number for the game, but a narrow tangent
+/// next to our wide secants, so the culls dropped the ground and walls at both sides. Puts the wide value back.
+/// DL_VIEW_RESYNC=0 turns it off.
+fn horplus_resync(c: &mut Cpu, k: &Kernel, pc: u32) {
+    let cam = pc.wrapping_add(0x270);
+    let Some(&(lui, addiu)) = k.rules_horplus.get(&cam) else { return };
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if c.mem.rd8(0x171e6b) == 0 || !*ON.get_or_init(|| std::env::var_os("DL_VIEW_RESYNC").is_none_or(|v| v != "0")) {
+        return;
+    }
+    if !guard_ok(c, k, cam) {
+        return; // another level's code is loaded here
+    }
+    let (hi, lo) = (c.mem.fetch(cam + lui), c.mem.fetch(cam + addiu));
+    if hi >> 26 != 0x0f || lo >> 26 != 0x09 {
+        return;
+    }
+    let v = (hi << 16).wrapping_add(lo as u16 as i16 as i32 as u32);
+    let (cur, sx) = (c.mem.rd32(v + 0xb0), f32::from_bits(c.mem.rd32(v + 0xb8)));
+    // Only when the secant in place is the one of the wide value paired with this game value.
+    let wide = k.horplus_pairs.iter().find(|p| {
+        let t = f32::from_bits(p.1);
+        p.1 != 0 && p.0 == cur && p.1 != cur && ((1.0 + t * t).sqrt() - sx).abs() < 1e-3 * sx
+    });
+    if let Some(&(_, wide)) = wide {
+        c.mem.wr32(v + 0xb0, wide);
+    }
+}
+
 /// The title's "Press START" (`crate::TitleText`): only where the game itself draws it over a movie (0x489550: the
 /// front end's movie queue 0x23a900 active, 0x449d20: mode 0x21db58 = 1). DL_TITLE_TEXT=0 turns it off.
 fn title_text(c: &mut Cpu) -> Option<crate::TitleText> {
@@ -1136,100 +1350,18 @@ fn title_text(c: &mut Cpu) -> Option<crate::TitleText> {
     if mode != 1 || queue == 0 || c.mem.rd32(0x449d20) != 0x27bd_ffd0 || c.mem.rd32(0x449e1c) != 0x2404_0244 {
         return None;
     }
-    // Run the drawer into a list below the stack (its own frames are a few hundred bytes), then put memory back.
-    let regs: Vec<u64> = (0..32).map(|r| c.g(r)).collect();
-    let list = ((c.g(29) as u32).wrapping_sub(0x8000)) & !0xf;
-    let saved: Vec<u32> = (0..0x800).map(|i| c.mem.rd32(list + i * 4)).collect();
-    let old = c.mem.rd32(0x221f20);
-    c.mem.wr32(0x221f20, list);
-    let ra = c.g(31) as u32;
-    let back = crate::hs::call(c, 0x449d20, ra);
-    let end = c.mem.rd32(0x221f20);
-    let words: Vec<u32> = if back && end > list && end <= list + 0x2000 { (0..(end - list) / 4).map(|i| c.mem.rd32(list + i * 4)).collect() } else { Vec::new() };
-    c.mem.wr32(0x221f20, old);
-    for (i, &w) in saved.iter().enumerate() {
-        c.mem.wr32(list + i as u32 * 4, w);
-    }
-    for (r, &v) in regs.iter().enumerate() {
-        c.s(r, v);
-    }
-    // Sprites from the list: DMA/VIF tags skipped, GIF REGLIST (TEX0, PRIM, CLAMP, RGBAQ, UV, XYZ2, UV, XYZ2) per glyph.
-    let q = |i: usize| -> [u32; 4] { [words[i * 4], words[i * 4 + 1], words[i * 4 + 2], words[i * 4 + 3]] };
-    let nq = words.len() / 4;
-    let mut sprites: Vec<(u64, u32, [(f32, f32); 2], [(f32, f32); 2])> = Vec::new();
-    let mut i = 0;
-    while i < nq {
-        let w = q(i);
-        if w[0] >> 28 == 1 && w[3] >> 24 == 0x50 {
-            i += 1;
-            continue;
-        }
-        let tag = w[0] as u64 | (w[1] as u64) << 32;
-        let (nloop, nreg, flg) = ((tag & 0x7fff) as usize, match (tag >> 60) as usize { 0 => 16, n => n }, (tag >> 58) & 3);
-        let regs = w[2] as u64 | (w[3] as u64) << 32;
-        i += 1;
-        if flg == 0 {
-            i += nloop * nreg;
-            continue;
-        }
-        if flg != 1 {
-            break;
-        }
-        let n = nloop * nreg;
-        let d64 = |k: usize| -> u64 { let x = q(i + k / 2); if k % 2 == 0 { x[0] as u64 | (x[1] as u64) << 32 } else { x[2] as u64 | (x[3] as u64) << 32 } };
-        if i + n.div_ceil(2) > nq {
-            break;
-        }
-        let (mut tex0, mut rgba, mut uv, mut xy) = (0u64, 0u32, Vec::new(), Vec::new());
-        for l in 0..nloop {
-            for r in 0..nreg {
-                let v = d64(l * nreg + r);
-                match (regs >> (4 * r)) & 15 {
-                    6 => tex0 = v,
-                    1 => rgba = v as u32,
-                    3 => uv.push(((v & 0x3fff) as f32 / 16.0, ((v >> 16) & 0x3fff) as f32 / 16.0)),
-                    5 => xy.push(((v & 0xffff) as f32 / 16.0, ((v >> 16) & 0xffff) as f32 / 16.0)),
-                    _ => {}
-                }
-            }
-            if xy.len() == 2 && uv.len() == 2 {
-                sprites.push((tex0, rgba, [uv[0], uv[1]], [xy[0], xy[1]]));
-                xy.clear();
-                uv.clear();
-            }
-        }
-        i += n.div_ceil(2);
-    }
+    let words = drawer_list(c, 0x449d20, 0x221f20, 0x8000, 0x2000);
+    // Sprites from the list: TEX0, PRIM, CLAMP, RGBAQ, UV, XYZ2, UV, XYZ2 per glyph.
+    let sprites: Vec<(u64, u32, [(f32, f32); 2], [(f32, f32); 2])> = gif_prims(&words)
+        .into_iter()
+        .filter_map(|p| match p {
+            Prim::Sprite { tex0, rgba, uv, xy } => Some((tex0, rgba, uv, xy)),
+            Prim::Tri { .. } => None,
+        })
+        .collect();
     let tex0 = sprites.first()?.0;
-    if (tex0 >> 20) & 63 != 0x14 {
-        return None;
-    }
-    let (tw, th) = (1u32 << ((tex0 >> 26) & 15), 1u32 << ((tex0 >> 30) & 15));
-    // The font container uploaded there (Tools/lab/font/fontdump.py): 16-entry alpha ramp CLUT at +0x110, the T4 image
-    // stored as PSMCT16 of half the width and height.
-    const RAMP: [u32; 4] = [0x0080_8080, 0x0880_8080, 0x1180_8080, 0x1980_8080];
-    let fits = |c: &mut Cpu, a: u32| -> Option<(u32, u32, u32)> {
-        if (0..4).any(|k| c.mem.rd32(a + 0x110 + 4 * k) != RAMP[k as usize]) || c.mem.rd8(a + 0x40) != 0x14 {
-            return None;
-        }
-        let hw = c.mem.rd32(a + 0x50);
-        let (wc, hc) = (1u32 << ((hw & 0xffff).saturating_sub(1)), 1u32 << ((hw >> 16).saturating_sub(1)));
-        (wc * 2 == tw && hc * 2 == th).then(|| (a + c.mem.rd32(a + 0xd0), wc, hc))
-    };
-    let (img, wc, hc) = [0x17_4480u32, 0x17_cfc0, 0x3e_5980].into_iter().find_map(|a| fits(&mut *c, a))?;
-    let mut vram = vec![0u8; 0x40_0000];
-    for y in 0..hc {
-        for x in 0..wc {
-            let a = crate::gs::Gs::a16(0, (wc / 64).max(1), x, y);
-            let v = c.mem.rd16(img + (y * wc + x) * 2);
-            vram[a..a + 2].copy_from_slice(&v.to_le_bytes());
-        }
-    }
-    let tbw = (((tex0 >> 14) & 63) as u32).max(1);
-    let texel = |u: u32, v: u32| -> u8 {
-        let n = crate::gs::Gs::a4(0, tbw, u % tw, v % th);
-        (vram[n >> 1] >> ((n & 1) * 4)) & 15
-    };
+    let font = Font::find(c, tex0, false)?;
+    let texel = |u: u32, v: u32| font.texel(u, v);
     let (ox, oy) = (c.mem.rd32(0x1d3fd0) as f32 / 16.0, c.mem.rd32(0x1d3fd4) as f32 / 16.0);
     let sh = c.mem.rd32(0x1d3fc4);
     let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
@@ -1260,6 +1392,327 @@ fn title_text(c: &mut Cpu) -> Option<crate::TitleText> {
     }
     eprintln!("title text: {} sprites, box {x0},{y0} {bw}x{bh} on {}x{sh}", sprites.len(), 512);
     Some(crate::TitleText { w: 512, h: sh, x0, y0, bw, bh, shadow_cov, main_cov, shadow, colors: [0x7fe0_e0e0, 0x5f66_ccff], count0: c.mem.rd32(0x237174) })
+}
+
+/// Run the game's 2D drawer `fun` with its GIF list pointer `[lp]` aimed at a scratch list `below` bytes under the
+/// stack (`size` bytes; the drawer's own frames stay above it), then put the list memory and registers back.
+fn drawer_list(c: &mut Cpu, fun: u32, lp: u32, below: u32, size: u32) -> Vec<u32> {
+    let regs: Vec<u64> = (0..32).map(|r| c.g(r)).collect();
+    let list = ((c.g(29) as u32).wrapping_sub(below)) & !0xf;
+    let saved: Vec<u32> = (0..size / 4).map(|i| c.mem.rd32(list + i * 4)).collect();
+    let old = c.mem.rd32(lp);
+    c.mem.wr32(lp, list);
+    let ra = c.g(31) as u32;
+    // no interrupt handler inside the drawer (its memory and registers are put back below): held until it is done
+    let eie = c.cp0[12] & 0x1_0000;
+    c.cp0[12] &= !0x1_0000;
+    let t0 = c.icount;
+    let back = crate::hs::call(c, fun, ra);
+    c.cp0[12] |= eie;
+    c.mem.unpark();
+    let end = c.mem.rd32(lp);
+    if *crate::SLOW_ON {
+        eprintln!("drawer {fun:x}: back {back} pc {:x} ra {ra:x} insns {} list {}", c.pc, c.icount - t0, end.wrapping_sub(list));
+    }
+    let words: Vec<u32> = if back && end > list && end <= list + size { (0..(end - list) / 4).map(|i| c.mem.rd32(list + i * 4)).collect() } else { Vec::new() };
+    c.mem.wr32(lp, old);
+    for (i, &w) in saved.iter().enumerate() {
+        c.mem.wr32(list + i as u32 * 4, w);
+    }
+    for (r, &v) in regs.iter().enumerate() {
+        c.s(r, v);
+    }
+    words
+}
+
+/// A primitive of a drawer's GIF list, in GS units (1/16 pixel, before the screen offset).
+enum Prim {
+    Sprite { tex0: u64, rgba: u32, uv: [(f32, f32); 2], xy: [(f32, f32); 2] },
+    Tri { rgba: u32, xy: [(f32, f32); 3] },
+}
+
+/// The sprites and triangles of a GIF list: DMA CNT + VIF DIRECT qwords skipped, REGLIST tags walked with the GS
+/// registers latched across tags (PRIM, RGBAQ, UV, TEX0; XYZF2/XYZ2 kick: sprites, triangles, triangle strips).
+fn gif_prims(words: &[u32]) -> Vec<Prim> {
+    let q = |i: usize| -> [u32; 4] { [words[i * 4], words[i * 4 + 1], words[i * 4 + 2], words[i * 4 + 3]] };
+    let nq = words.len() / 4;
+    let (mut prim, mut tex0, mut rgba, mut uv) = (6u64, 0u64, 0u32, (0f32, 0f32));
+    let mut verts: Vec<((f32, f32), (f32, f32))> = Vec::new();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < nq {
+        let w = q(i);
+        if w[0] >> 28 != 0 && matches!(w[3] >> 24, 0x50 | 0x51) {
+            i += 1;
+            continue;
+        }
+        let tag = w[0] as u64 | (w[1] as u64) << 32;
+        let (nloop, nreg, flg) = ((tag & 0x7fff) as usize, match (tag >> 60) as usize { 0 => 16, n => n }, (tag >> 58) & 3);
+        let regs = w[2] as u64 | (w[3] as u64) << 32;
+        i += 1;
+        if flg == 0 {
+            i += nloop * nreg;
+            continue;
+        }
+        if flg != 1 {
+            break;
+        }
+        let n = nloop * nreg;
+        if i + n.div_ceil(2) > nq {
+            break;
+        }
+        let d64 = |k: usize| -> u64 { let x = q(i + k / 2); if k % 2 == 0 { x[0] as u64 | (x[1] as u64) << 32 } else { x[2] as u64 | (x[3] as u64) << 32 } };
+        for k in 0..n {
+            let v = d64(k);
+            match (regs >> (4 * (k % nreg))) & 15 {
+                0 => {
+                    prim = v;
+                    verts.clear();
+                }
+                6 => tex0 = v,
+                1 => rgba = v as u32,
+                3 => uv = ((v & 0x3fff) as f32 / 16.0, ((v >> 16) & 0x3fff) as f32 / 16.0),
+                // XYZF2 (the flat plate behind subtitles, 0x44a540) and XYZ2: X and Y sit in the same bits
+                4 | 5 => {
+                    verts.push((uv, ((v & 0xffff) as f32 / 16.0, ((v >> 16) & 0xffff) as f32 / 16.0)));
+                    match prim & 7 {
+                        6 if verts.len() == 2 => {
+                            out.push(Prim::Sprite { tex0, rgba, uv: [verts[0].0, verts[1].0], xy: [verts[0].1, verts[1].1] });
+                            verts.clear();
+                        }
+                        3 | 4 if verts.len() == 3 => {
+                            out.push(Prim::Tri { rgba, xy: [verts[0].1, verts[1].1, verts[2].1] });
+                            if prim & 7 == 4 { verts.remove(0); } else { verts.clear(); }
+                        }
+                        3 | 4 | 6 => {}
+                        _ => verts.clear(),
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += n.div_ceil(2);
+    }
+    out
+}
+
+/// A T4 font image from one of the game's font containers (Tools/lab/font/fontdump.py: 16-entry alpha ramp CLUT at
+/// +0x110, image psm at +0x40, log2 sizes at +0x50, image offsets at +0xd0; the T4 image stored as PSMCT16 of half the
+/// width and height), swizzled into a scratch VRAM at block 0.
+struct Font {
+    vram: Vec<u8>,
+    tbw: u32,
+    tw: u32,
+    th: u32,
+}
+
+impl Font {
+    /// The font that `tex0` samples: the title's containers (image 0), or with `scan` any container in RAM (any image)
+    /// of the same size.
+    fn find(c: &mut Cpu, tex0: u64, scan: bool) -> Option<Font> {
+        if (tex0 >> 20) & 63 != 0x14 {
+            return None;
+        }
+        let (tw, th) = (1u32 << ((tex0 >> 26) & 15), 1u32 << ((tex0 >> 30) & 15));
+        const RAMP: [u32; 4] = [0x0080_8080, 0x0880_8080, 0x1180_8080, 0x1980_8080];
+        let fits = |c: &mut Cpu, a: u32, k: u32| -> Option<(u32, u32, u32)> {
+            if (0..4).any(|j| c.mem.rd32(a + 0x110 + 4 * j) != RAMP[j as usize]) || c.mem.rd8(a + 0x40 + k) != 0x14 {
+                return None;
+            }
+            let hw = c.mem.rd32(a + 0x50 + 4 * k);
+            let (wc, hc) = (1u32 << ((hw & 0xffff).saturating_sub(1)).min(12), 1u32 << ((hw >> 16).saturating_sub(1)).min(12));
+            (wc * 2 == tw && hc * 2 == th).then(|| (a.wrapping_add(c.mem.rd32(a + 0xd0 + 4 * k)), wc, hc))
+        };
+        const KNOWN: [u32; 3] = [0x17_4480, 0x17_cfc0, 0x3e_5980];
+        // Russian (language 6): the game samples the translation's own copies of these fonts, same sizes, with the Cyrillic cells
+        let mut found = crate::ru_font::containers(&c.mem.ram).into_iter().find_map(|a| fits(&mut *c, a, 0));
+        if found.is_none() {
+            found = KNOWN.into_iter().find_map(|a| fits(&mut *c, a, 0));
+        }
+        if found.is_none() && scan {
+            let ram = &c.mem.ram;
+            let ramp: Vec<u8> = RAMP.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let cands: Vec<u32> = (0..ram.len().saturating_sub(0x120)).step_by(16).filter(|&a| ram[a + 0x110..a + 0x120] == ramp[..]).map(|a| a as u32).collect();
+            found = cands.into_iter().find_map(|a| {
+                let n = (c.mem.rd8(a + 1) as u32).min(16);
+                (0..n).find_map(|k| fits(&mut *c, a, k))
+            });
+        }
+        let (img, wc, hc) = found?;
+        if img as u64 + (wc * hc * 2) as u64 > c.mem.ram.len() as u64 {
+            return None;
+        }
+        let mut vram = vec![0u8; 0x40_0000];
+        for y in 0..hc {
+            for x in 0..wc {
+                let a = crate::gs::Gs::a16(0, (wc / 64).max(1), x, y);
+                let v = c.mem.rd16(img + (y * wc + x) * 2);
+                vram[a..a + 2].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        Some(Font { vram, tbw: (((tex0 >> 14) & 63) as u32).max(1), tw, th })
+    }
+
+    fn texel(&self, u: u32, v: u32) -> u8 {
+        let n = crate::gs::Gs::a4(0, self.tbw, u % self.tw, v % self.th);
+        (self.vram[n >> 1] >> ((n & 1) * 4)) & 15
+    }
+}
+
+/// The layers of one drawer call, in the game's order: runs of primitives of one kind (textured / flat) and one
+/// colour, each rasterized to a coverage box (0..=128: texel alpha for text, full for flat shapes) at the screen offset.
+fn sub_layers(c: &mut Cpu, prims: &[Prim], ox: f32, oy: f32, fonts: &mut Vec<(u64, Option<Font>)>) -> Vec<crate::SubLayer> {
+    let key = |p: &Prim| match p { Prim::Sprite { rgba, .. } => (true, *rgba), Prim::Tri { rgba, .. } => (false, *rgba) };
+    let mut out = Vec::new();
+    let mut a = 0;
+    while a < prims.len() {
+        let k = key(&prims[a]);
+        let mut b = a + 1;
+        while b < prims.len() && key(&prims[b]) == k {
+            b += 1;
+        }
+        let run = &prims[a..b];
+        a = b;
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for p in run {
+            let pts: &[(f32, f32)] = match p { Prim::Sprite { xy, .. } => xy, Prim::Tri { xy, .. } => xy };
+            for &(x, y) in pts {
+                x0 = x0.min((x - ox).floor() as i32);
+                y0 = y0.min((y - oy).floor() as i32);
+                x1 = x1.max((x - ox).ceil() as i32 + 1);
+                y1 = y1.max((y - oy).ceil() as i32 + 1);
+            }
+        }
+        if x1 <= x0 || y1 <= y0 || x0 < -64 || y0 < -64 || x1 - x0 > 1024 || y1 - y0 > 512 {
+            continue;
+        }
+        let (bw, bh) = ((x1 - x0) as u32, (y1 - y0) as u32);
+        let mut cov = vec![0u8; (bw * bh) as usize];
+        for p in run {
+            match p {
+                Prim::Sprite { tex0, uv, xy, .. } => {
+                    if !fonts.iter().any(|f| f.0 == *tex0) {
+                        let f = Font::find(c, *tex0, true);
+                        if f.is_none() {
+                            eprintln!("movie subs: no font for TEX0 {tex0:#x}");
+                        }
+                        fonts.push((*tex0, f));
+                    }
+                    let Some(Some(font)) = fonts.iter().find(|f| f.0 == *tex0).map(|f| f.1.as_ref()) else { continue };
+                    let ([(u0, v0), (u1, v1)], [(sx0, sy0), (sx1, sy1)]) = (*uv, *xy);
+                    if sx1 <= sx0 || sy1 <= sy0 {
+                        continue;
+                    }
+                    for py in (sy0 - oy).ceil() as i32..(sy1 - oy).ceil() as i32 {
+                        for px in (sx0 - ox).ceil() as i32..(sx1 - ox).ceil() as i32 {
+                            let u = u0 + (px as f32 + ox - sx0) * (u1 - u0) / (sx1 - sx0);
+                            let v = v0 + (py as f32 + oy - sy0) * (v1 - v0) / (sy1 - sy0);
+                            let t = (font.texel(u.max(0.0) as u32, v.max(0.0) as u32) as u32 * 128 + 7) / 15;
+                            let k = ((py - y0) as u32 * bw + (px - x0) as u32) as usize;
+                            cov[k] = cov[k].max(t as u8);
+                        }
+                    }
+                }
+                Prim::Tri { xy, .. } => {
+                    let v: [(f32, f32); 3] = xy.map(|(x, y)| (x - ox, y - oy));
+                    let e = |a: (f32, f32), b: (f32, f32), x: f32, y: f32| (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0);
+                    for py in y0..y1 {
+                        for px in x0..x1 {
+                            let (x, y) = (px as f32, py as f32);
+                            let w = [e(v[0], v[1], x, y), e(v[1], v[2], x, y), e(v[2], v[0], x, y)];
+                            if w.iter().all(|&w| w >= 0.0) || w.iter().all(|&w| w <= 0.0) {
+                                cov[((py - y0) as u32 * bw + (px - x0) as u32) as usize] = 128;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cov.iter().any(|&v| v != 0) {
+            out.push(crate::SubLayer { x0, y0, bw, bh, cov, rgba: k.1 });
+        }
+    }
+    out
+}
+
+/// Subtitles over a movie (`crate::MovieSubs`), where the game draws them itself: the player's per-picture handler
+/// (jal at the hook + 0x1524) calls the subtitle drawer (jal at its + 0xec, 0x449e80 in main.elf) when no title queue is
+/// set. Each table line is drawn alone at the middle of its showing (counter at +0x74 of the drawer's base, other lines
+/// moved out of time), its layers kept; the host fades them by the drawer's formula. All addresses come from the code,
+/// so every level works. DL_MOVIE_SUBS=0 turns it off.
+fn movie_subs(c: &mut Cpu, pc: u32) -> Option<crate::MovieSubs> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DL_MOVIE_SUBS").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    let jal = |c: &mut Cpu, a: u32| -> Option<u32> {
+        let w = c.mem.rd32(a);
+        (w >> 26 == 3).then_some((a & 0xf000_0000) | (w & 0x3ff_ffff) << 2)
+    };
+    // lui hi / (addiu, lw, sw) lo: the address they form
+    let hilo = |c: &mut Cpu, hi: u32, lo: u32| -> Option<u32> {
+        let (h, l) = (c.mem.rd32(hi), c.mem.rd32(lo));
+        (h >> 26 == 0xf).then_some((h << 16).wrapping_add(l as u16 as i16 as i32 as u32))
+    };
+    let disp = jal(c, pc.wrapping_add(0x1524))?;
+    let sub = jal(c, disp + 0xec)?;
+    if c.mem.rd32(sub) != 0x27bd_ff70 || c.mem.rd32(sub + 0x34) != 0x8ca4_00b8 {
+        return None;
+    }
+    let lp = hilo(c, disp + 8, disp + 0xc)?;
+    let queue = hilo(c, disp + 0x70, disp + 0xc4)?;
+    let g = hilo(c, sub + 4, sub + 0xc)?;
+    let set = hilo(c, sub + 0x40, sub + 0x48)?;
+    let scr = hilo(c, sub + 0x134, sub + 0x234)?;
+    let ram = c.mem.ram.len() as u64;
+    let inside = |a: u32, n: u64| (a as u64) + n <= ram;
+    if !inside(lp, 4) || !inside(queue, 4) || !inside(g, 0xbc) || !inside(set, 0xc0) || !inside(scr, 0x18) || c.mem.rd32(queue) != 0 {
+        return None;
+    }
+    let table = c.mem.rd32(g + 0xb8);
+    if table == 0 || !inside(table, 6) {
+        return None;
+    }
+    // the lines end where the first line's first string starts
+    let first = c.mem.rd16(table + 4) as i16 as i32;
+    let n = (first.max(0) as u32 / 0x12).min(128);
+    if n == 0 || !inside(table, first as u64) {
+        eprintln!("movie subs: table {table:#x} looks broken (first string at +{first:#x})");
+        return None;
+    }
+    let lang = c.mem.rd8(set + 0xbd) as u32;
+    let idx = if (2..=5).contains(&lang) { lang - 1 } else { 5 };
+    let (ox, oy, sh) = (c.mem.rd32(scr + 0x10) as f32 / 16.0, c.mem.rd32(scr + 0x14) as f32 / 16.0, c.mem.rd32(scr + 4));
+    let count0 = c.mem.rd32(g + 0x74);
+    let starts: Vec<u16> = (0..n).map(|i| c.mem.rd16(table + i * 0x12)).collect();
+    let mut fonts = Vec::new();
+    let mut lines = Vec::new();
+    for i in 0..n {
+        let e = table + i * 0x12;
+        let (s, t) = ((starts[i as usize] as i16 as i32 * 5 + 2) / 6, (c.mem.rd16(e + 2) as i16 as i32 * 5 + 2) / 6);
+        if t < s {
+            continue;
+        }
+        let so = c.mem.rd16(e + 4 + 2 * idx) as i16 as i32;
+        let star = so >= 0 && inside(table, so as u64 + 1) && c.mem.rd8(table + so as u32) == b'*';
+        let mid = s + (t - s) / 2;
+        for j in (0..n).filter(|&j| j != i) {
+            c.mem.wr16(table + j * 0x12, 0x7fff);
+        }
+        c.mem.wr32(g + 0x74, mid as u32);
+        let words = drawer_list(c, sub, lp, 0x4_0000, 0x2_0000);
+        for j in 0..n {
+            c.mem.wr16(table + j * 0x12, starts[j as usize]);
+        }
+        let layers = sub_layers(c, &gif_prims(&words), ox, oy, &mut fonts);
+        if !layers.is_empty() {
+            lines.push(crate::SubLine { start: s, end: t, star, cap: crate::SubLine::level(star, s, t, mid), layers });
+        }
+    }
+    c.mem.wr32(g + 0x74, count0);
+    let nl: usize = lines.iter().map(|l| l.layers.len()).sum();
+    eprintln!("movie subs: table {table:#x}, {n} entries, {} lines, {nl} layers", lines.len());
+    (!lines.is_empty()).then_some(crate::MovieSubs { w: 512, h: sh, lines })
 }
 
 /// Scene time authored in 50 Hz frames at a game tick of `hz`: true = hold the scene counters this frame.

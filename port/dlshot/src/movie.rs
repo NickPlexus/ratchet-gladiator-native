@@ -166,6 +166,48 @@ pub fn title_overlay(p: &mut Picture, t: &ee_oracle::TitleText, n: u32) {
     }
 }
 
+/// Movie subtitles (`ee_oracle::MovieSubs`) at game field `n`: the lines showing then, each layer's colour faded by
+/// the drawer's level against the level it was captured at (normal lines: alpha and brightness, "*" lines: alpha),
+/// GS blending Cd + (Cs - Cd) * As (As = alpha x coverage, may exceed 1), clamped.
+pub fn subs_overlay(p: &mut Picture, s: &ee_oracle::MovieSubs, n: i32) {
+    let (pw, ph) = (p.w as i64, p.h as i64);
+    let (sw, sh) = (s.w.max(1) as i64, s.h.max(1) as i64);
+    for l in s.lines.iter().filter(|l| l.start <= n && n <= l.end) {
+        let r = ee_oracle::SubLine::level(l.star, l.start, l.end, n).max(0) as f32 / l.cap.max(1) as f32;
+        let k = if l.star { 1.0 } else { r };
+        for y in &l.layers {
+            let ch = |i: u32| ((y.rgba >> (8 * i)) & 0xff) as f32;
+            let col = [ch(0) * k, ch(1) * k, ch(2) * k, ch(3) * r];
+            let ya = (y.y0 as i64 * ph).div_euclid(sh).max(0);
+            let yb = (((y.y0 as i64 + y.bh as i64) * ph + sh - 1).div_euclid(sh)).min(ph);
+            let xa = (y.x0 as i64 * pw).div_euclid(sw).max(0);
+            let xb = (((y.x0 as i64 + y.bw as i64) * pw + sw - 1).div_euclid(sw)).min(pw);
+            for py in ya..yb {
+                let sy = py * sh / ph - y.y0 as i64;
+                if sy < 0 || sy >= y.bh as i64 {
+                    continue;
+                }
+                for px in xa..xb {
+                    let sx = px * sw / pw - y.x0 as i64;
+                    if sx < 0 || sx >= y.bw as i64 {
+                        continue;
+                    }
+                    let cov = y.cov[(sy * y.bw as i64 + sx) as usize];
+                    if cov == 0 {
+                        continue;
+                    }
+                    let a = col[3] * cov as f32 / (128.0 * 128.0);
+                    let o = ((py * pw + px) * 4) as usize;
+                    for c in 0..3 {
+                        let d = p.rgba[o + c] as f32;
+                        p.rgba[o + c] = (d + (col[c].min(255.0) - d) * a).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// HD movie pack (port/tools/movie_pack): an MPEG-2 video stream `<pack>/<lba as 8 hex digits>.m2v` shown instead of the
 /// disc's picture, same frame count and rate; the sound still comes from the disc. The pack directory is DL_MOVIE_PACK
 /// (0: off), else `movies_hd` next to the executable.
@@ -224,7 +266,7 @@ const FPS: [f64; 9] = [25.0, 23.976, 24.0, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0]
 /// Play the PSS range specified by the game. Returns the number of pictures presented and whether it was skipped.
 pub fn play(
     mut iso: std::fs::File, lba: u32, length: u32, track_id: u8,
-    sink: &dyn Fn(Picture), audio: &dyn Fn(&[(i16, i16)]), skip: &mut dyn FnMut() -> bool,
+    sink: &dyn Fn(Picture, f64), audio: &dyn Fn(&[(i16, i16)]), skip: &mut dyn FnMut() -> bool,
 ) -> (u64, bool) {
     let start = u64::from(lba) * SECTOR;
     if length < PACK as u32 || !iso.metadata().is_ok_and(|m| start + u64::from(length) <= m.len())
@@ -338,7 +380,8 @@ pub fn play(
             break;
         }
         if let Some(p) = cur.take() {
-            sink(p);
+            // the picture's time on the movie's own clock (dropped pictures still count)
+            sink(p, idx as f64 / fps);
         }
         // audio: keep ~250 ms ahead of the clock in the device queue
         while let Ok(a) = arx.try_recv() {

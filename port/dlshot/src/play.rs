@@ -34,7 +34,10 @@ const MOUSE_DEADZONE: f32 = 0.18;
 /// DL_POKE=addr=val,... (hex bytes) written every field from DL_POKE_FROM=N (default 0) to DL_POKE_TO=N (default forever);
 /// DL_POKE_LEVEL=L: write DL_POKE only while the level byte (0x21de98) equals L;
 /// DL_RAMDUMP=a,b,... EE RAM at those fields -> dl-ramdump-<field>.ram in the working directory;
-/// DL_RAMDUMP_LEVEL=L: EE RAM once, 600 fields after the level byte (0x21de98) first becomes L -> dl-ramdump-level<L>.ram.
+/// DL_RAMDUMP_LEVEL=L: EE RAM once, 600 fields after the level byte (0x21de98) first becomes L -> dl-ramdump-level<L>.ram;
+/// DL_POKE2=addr=val,... (hex bytes) a second set, written from DL_POKE2_AFTER=N fields (default 600) after the level
+/// byte first equals DL_POKE2_LEVEL=L (default 1) for DL_POKE2_FOR=M fields (default 1): a warp and then a poke on the
+/// new level (opening the station vendor) in one run.
 fn debug_pokes_and_dumps(cpu: &mut Cpu) {
     use std::sync::atomic::{AtomicU64, Ordering};
     struct Dbg {
@@ -44,19 +47,38 @@ fn debug_pokes_and_dumps(cpu: &mut Cpu) {
         dumps: Vec<u64>,
         level: Option<u8>,
         poke_level: Option<u8>,
+        poke2: Vec<(usize, u8)>,
+        poke2_level: u8,
+        poke2_after: u64,
+        poke2_for: u64,
     }
     static DBG: std::sync::OnceLock<Option<Dbg>> = std::sync::OnceLock::new();
     static FIELD: AtomicU64 = AtomicU64::new(0);
     static LEVEL_AT: AtomicU64 = AtomicU64::new(u64::MAX);
     let Some(d) = DBG.get_or_init(|| {
         let num = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok());
-        let poke: Vec<(usize, u8)> = std::env::var("DL_POKE").ok().map_or_else(Vec::new, |v| {
-            v.split(',').filter_map(|e| e.split_once('=')).filter_map(|(a, b)| Some((usize::from_str_radix(a, 16).ok()?, u8::from_str_radix(b, 16).ok()?))).collect()
-        });
+        let bytes = |k: &str| -> Vec<(usize, u8)> {
+            std::env::var(k).ok().map_or_else(Vec::new, |v| {
+                v.split(',').filter_map(|e| e.split_once('=')).filter_map(|(a, b)| Some((usize::from_str_radix(a, 16).ok()?, u8::from_str_radix(b, 16).ok()?))).collect()
+            })
+        };
+        let poke = bytes("DL_POKE");
+        let poke2 = bytes("DL_POKE2");
         let dumps: Vec<u64> = std::env::var("DL_RAMDUMP").ok().map_or_else(Vec::new, |v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect());
         let level = num("DL_RAMDUMP_LEVEL").map(|l| l as u8);
         let poke_level = num("DL_POKE_LEVEL").map(|l| l as u8);
-        (!poke.is_empty() || !dumps.is_empty() || level.is_some()).then(|| Dbg { poke, from: num("DL_POKE_FROM").unwrap_or(0), to: num("DL_POKE_TO").unwrap_or(u64::MAX), dumps, level, poke_level })
+        (!poke.is_empty() || !poke2.is_empty() || !dumps.is_empty() || level.is_some()).then(|| Dbg {
+            poke,
+            from: num("DL_POKE_FROM").unwrap_or(0),
+            to: num("DL_POKE_TO").unwrap_or(u64::MAX),
+            dumps,
+            level,
+            poke_level,
+            poke2,
+            poke2_level: num("DL_POKE2_LEVEL").unwrap_or(1) as u8,
+            poke2_after: num("DL_POKE2_AFTER").unwrap_or(600),
+            poke2_for: num("DL_POKE2_FOR").unwrap_or(1),
+        })
     }) else {
         return;
     };
@@ -64,6 +86,21 @@ fn debug_pokes_and_dumps(cpu: &mut Cpu) {
     if (d.from..d.to).contains(&n) && d.poke_level.is_none_or(|l| cpu.mem.ram[0x21de98] == l) {
         for &(a, b) in &d.poke {
             cpu.mem.ram[a] = b;
+        }
+    }
+    if !d.poke2.is_empty() {
+        static POKE2_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+        if cpu.mem.ram[0x21de98] == d.poke2_level && POKE2_AT.load(Ordering::Relaxed) == u64::MAX {
+            POKE2_AT.store(n, Ordering::Relaxed);
+        }
+        let at = POKE2_AT.load(Ordering::Relaxed).saturating_add(d.poke2_after);
+        if (at..at.saturating_add(d.poke2_for)).contains(&n) {
+            if n == at {
+                eprintln!("DL_POKE2: level {} field {n}", d.poke2_level);
+            }
+            for &(a, b) in &d.poke2 {
+                cpu.mem.ram[a] = b;
+            }
         }
     }
     if d.dumps.contains(&n) {
@@ -777,7 +814,17 @@ fn run() -> std::process::ExitCode {
         let hwnd = std::num::NonZeroIsize::new(hwnd).expect("Win32 window handle");
         hw::Hw::window_with_fallback(|| wgpu::SurfaceTargetUnsafe::RawHandle {
             raw_display_handle: Some(raw_window_handle::RawDisplayHandle::Windows(raw_window_handle::WindowsDisplayHandle::new())),
-            raw_window_handle: raw_window_handle::RawWindowHandle::Win32(raw_window_handle::Win32WindowHandle::new(hwnd)),
+            raw_window_handle: raw_window_handle::RawWindowHandle::Win32({
+                // Vulkan refuses a window without its module handle (DX12 ignores it)
+                let mut window = raw_window_handle::Win32WindowHandle::new(hwnd);
+                // (minifb registers its window without one, so GWLP_HINSTANCE is 0: the program's own handle is the right value)
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn GetModuleHandleW(name: *const u16) -> isize;
+                }
+                window.hinstance = std::num::NonZeroIsize::new(unsafe { GetModuleHandleW(std::ptr::null()) });
+                window
+            }),
         })
     };
     let gpu_failed = renderer.as_ref().map(hw::Hw::failure_flag);
@@ -829,12 +876,17 @@ fn run() -> std::process::ExitCode {
             let mut skip_armed = false;
             let title = ee_oracle::TITLE_TEXT.lock().ok().and_then(|g| g.clone());
             let title_t0 = std::cell::Cell::new(None::<std::time::Instant>);
+            let subs = ee_oracle::MOVIE_SUBS.lock().ok().and_then(|g| g.clone());
             let (pictures, skipped) = movie::play(
                 iso,
                 lba,
                 length,
                 track,
-                &|mut p| {
+                &|mut p, at| {
+                    // the game's player counts PAL fields from 1 at the first picture (0x489550 steps it before drawing)
+                    if let Some(s) = subs.as_ref() {
+                        movie::subs_overlay(&mut p, s, 1 + (at * 50.0) as i32);
+                    }
                     if let Some(t) = title.as_ref() {
                         let t0 = *title_t0.get().get_or_insert_with(std::time::Instant::now);
                         title_t0.set(Some(t0));
@@ -964,6 +1016,9 @@ fn run() -> std::process::ExitCode {
                 let mut cutscene_hold = cutscene_hold::Hold::default();
                 let hold_enabled = !std::env::var_os("DL_CUTSCENE_HOLD").is_some_and(|v| v == "0");
                 let mut osd = Osd::new();
+                let mut watchdog = hw::gpu_check::Watchdog::new();
+                let notice = hw::gpu_check::notice().map(|text| (text, Instant::now() + Duration::from_secs(3)));
+                let mut window_size = (0, 0);
                 let async_downloads = std::env::var_os("DL_GS_READBACK_ASYNC").is_some_and(|v| v != "0");
                 let download_device = h.download_device();
                 let download_worker = if async_downloads {
@@ -1078,6 +1133,9 @@ fn run() -> std::process::ExitCode {
                         }
                         low_prev_prims = prims;
                     }
+                    if r.is_ok() {
+                        watchdog.frame(&mut h, &cap, tg, CUR_LEVEL.load(Relaxed));
+                    }
                     let seq = cap.seq;
                     full.recycle_capture(cap);
                     if let Err(e) = r {
@@ -1103,6 +1161,14 @@ fn run() -> std::process::ExitCode {
                             h.osd = Some(pic);
                         }
                     }
+                    if let Some((text, _)) = notice.filter(|n| Instant::now() < n.1) {
+                        h.osd_show = true;
+                        h.osd = Some(hw::osd::render(&[(text.to_string(), [255.0, 220.0, 120.0])], (ch / 360).clamp(1, 4)));
+                    }
+                    if window_size != (cw, ch) {
+                        window_size = (cw, ch);
+                        hw::gpu_check::note_window_size(cw, ch);
+                    }
                     if suppress_present {
                         continue;
                     }
@@ -1118,6 +1184,7 @@ fn run() -> std::process::ExitCode {
                     render_end.last_presented = seq;
                     let presented = Instant::now();
                     if let Some(previous) = last_present.replace(presented) {
+                        hw::gpu_check::note_frame(CUR_LEVEL.load(Relaxed), presented.duration_since(previous), GUEST_FIELDS.load(Relaxed));
                         let gap = presented.duration_since(previous).as_nanos() as u64;
                         MAX_PRESENT_GAP_NS.fetch_max(gap, Relaxed);
                         if gap > 20_000_000 {
@@ -1209,7 +1276,8 @@ fn run() -> std::process::ExitCode {
     let (mut lmb_was, mut swallow_lmb) = (false, false);
     let mut next = Instant::now();
     let log_path = std::env::var_os("DL_PLAY_LOG").unwrap_or_else(|| "dl-play.log".into());
-    let mut log = std::fs::File::create(&log_path).expect("log");
+    // the log's last ~10 minutes also stay in memory for a graphics report (gpu_check.rs)
+    let mut log = hw::gpu_check::Tee::new(std::fs::File::create(&log_path).expect("log"));
     let pad_replay = std::env::var_os("DL_PADLOG").map(|path| {
         let data = std::fs::read(path).expect("pad replay");
         assert!(!data.is_empty() && data.len() % 18 == 0, "invalid pad replay length");
@@ -1268,6 +1336,10 @@ fn run() -> std::process::ExitCode {
     let run_gpu_failed = gpu_failed.clone();
     cpu.vblank_cb = Some(Box::new(move |cpu: &mut Cpu| {
         if gpu_failed.as_ref().is_some_and(|failed| failed.load(Relaxed)) {
+            std::panic::resume_unwind(Box::new(Quit));
+        }
+        // the GPU watchdog chose another mode: stop here (never during a memory card write) and start again in it
+        if hw::gpu_check::restart_pending() && !cpu.mc.dirty {
             std::panic::resume_unwind(Box::new(Quit));
         }
         // the game's own widescreen option (PAL 0x171E6B), locked on as in dl-shot (DL_FORCE_WIDESCREEN=0: the game's own setting);
@@ -1345,7 +1417,7 @@ fn run() -> std::process::ExitCode {
         }
         let _ = ftx.send(FieldIn {
             suppress_present: ee_oracle::presentation::pal_vox_loader_wait(cpu),
-            jobs, crtc: Crtc::from_regs(&cpu.mem.gs), main_fbp: gsfull::video_main_fbp(),
+            jobs, crtc: Crtc::from_regs(&cpu.mem.gs), main_fbp: gsfull::video_main_fbp(), ui: ee_oracle::cold::ui_state(&cpu.mem.ram),
             ee_timing: (trace_fields || hero_skin_on || reproject_cams).then_some((cb_end, ts)),
         });
         w_send += ts.elapsed().as_secs_f64();
@@ -1528,6 +1600,17 @@ fn run() -> std::process::ExitCode {
                     ee_oracle::ee_trace::report();
                 }
             }
+            if *ee_oracle::SLOW_ON && field % 300 == 0 {
+                let h = std::mem::take(&mut *ee_oracle::SLOW_HIST.lock().unwrap());
+                let mut by = [0u64; 5];
+                h.iter().for_each(|(k, n)| by[k.2 as usize] += n);
+                eprintln!("slow {field}: insns/field dyn {} masked-irq {} due {} near-due {} other {}", by[0] / 300, by[1] / 300, by[2] / 300, by[3] / 300, by[4] / 300);
+                let mut v: Vec<_> = h.into_iter().collect();
+                v.sort_by(|a, b| b.1.cmp(&a.1));
+                for ((pc, last, why), n) in v.iter().take(40) {
+                    eprintln!("slow   {pc:08x}..{last:08x} why {why}: {}", n / 300);
+                }
+            }
             if let Some((a, b)) = pc_win {
                 let on = field >= a && field < b;
                 if PC_SAMPLE.swap(on, std::sync::atomic::Ordering::Relaxed) != on {
@@ -1617,6 +1700,7 @@ fn run() -> std::process::ExitCode {
                         per(0),
                         per(2)
                     );
+                    hw::gpu_check::note_window(CUR_LEVEL.load(Relaxed), w_ee * 1e3 / 60.0, per(0) + per(2), hw_ms / hw_frames.max(1) as f64);
                     w_prev = now;
                     (w_ee, w_send, w_sleep) = (0.0, 0.0, 0.0);
                 }
@@ -1738,6 +1822,19 @@ fn run() -> std::process::ExitCode {
     let _ = r;
     // Join and destroy the surface before Cpu drops its callback-owned Win32 window.
     drop(render_thread);
+    if hw::gpu_check::restart_pending() {
+        drop(cpu);
+        return match hw::gpu_check::restart_now() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("gpu-check: could not start the game again: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if use_gpu {
+        hw::gpu_check::write_report("exit", true, false);
+    }
     // The game left a level with LoadExecPS2 of its own boot program (STOP 0x06): live play starts dl-play again with the
     // program's arguments (DL_BOOT_ARGS) and waits for it, so the launcher's console stays. Replays (DL_PADLOG) and
     // DL_NO_RELAUNCH=1 stop as before; at most 64 restarts in a row (DL_RELAUNCH_DEPTH).

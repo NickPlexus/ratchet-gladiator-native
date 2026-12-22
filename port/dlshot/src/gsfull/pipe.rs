@@ -34,6 +34,8 @@ pub struct FieldIn {
     pub jobs: Vec<Job>,
     pub crtc: Crtc,
     pub main_fbp: u32,
+    /// The game's open menu screen at the end of the field (ee_oracle::cold::ui_state)
+    pub ui: Option<u32>,
     pub ee_timing: Option<(Instant, Instant)>,
 }
 
@@ -49,6 +51,7 @@ pub struct Field {
     /// What the CRTC shows once the field is drawn.
     pub crtc: Crtc,
     pub main_fbp: u32,
+    pub ui: Option<u32>,
     /// DISPFB of the last job (what ee-oracle reported when that job was kicked).
     pub job_dispfb: u64,
     /// VIF1 + VU1 time of this field, ns, and the VU1 error count so far.
@@ -794,6 +797,7 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>, gpu: bool) -> Optio
                     f.crtc = inp.crtc;
                     f.main_fbp = inp.main_fbp;
                     f.suppress_present = inp.suppress_present;
+                    f.ui = inp.ui;
                     f.vu_ns = work;
                     f.vu_cycles = cycles;
                     f.timing = inp.ee_timing.map(|(ee_start, ee_ready)| super::gs::FieldTiming {
@@ -829,6 +833,7 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>, gpu: bool) -> Optio
                         let mut part = pipe.process_jobs(jobs.next(), inp.crtc, inp.main_fbp);
                         part.field = field;
                         part.suppress_present = inp.suppress_present;
+                        part.ui = inp.ui;
                         let ready = Instant::now();
                         work += (ready - start).as_nanos() as u64;
                         if ftx.send(FieldChunk { field: part, last: false }).is_err() {
@@ -845,6 +850,7 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>, gpu: bool) -> Optio
                 };
                 f.field = field;
                 f.suppress_present = inp.suppress_present;
+                f.ui = inp.ui;
                 let done = Instant::now();
                 f.vu_ns = work + (done - start).as_nanos() as u64;
                 f.vu_cycles = if measure_cycles { thread_cycles().saturating_sub(before) } else { 0 };
@@ -1002,6 +1008,7 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>, gpu: bool) -> Optio
                         });
                         cap.seq = f.field + 1;
                         cap.suppress_present = f.suppress_present;
+                        cap.ui = f.ui;
                         sh.last_cap.store(cap.seq, std::sync::atomic::Ordering::SeqCst);
                         s.pending = Some(cap);
                         drop(s);

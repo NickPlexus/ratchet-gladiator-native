@@ -50,6 +50,49 @@ pub struct TitleText {
 }
 /// Set by cold.rs for the movie the hook is playing (None: no text over it).
 pub static TITLE_TEXT: std::sync::Mutex<Option<TitleText>> = std::sync::Mutex::new(None);
+/// One layer of a movie subtitle line on the game's `MovieSubs::w` x `h` screen: coverage 0..=128 in a box, drawn
+/// in `rgba` (alpha 0x80 = 1) with GS blending.
+#[derive(Clone, Debug)]
+pub struct SubLayer {
+    pub x0: i32,
+    pub y0: i32,
+    pub bw: u32,
+    pub bh: u32,
+    pub cov: Vec<u8>,
+    pub rgba: u32,
+}
+/// One subtitle line, shown at game fields `start..=end` (50 Hz), its layers in the game's order (background, text)
+/// as drawn at fade level `cap`.
+#[derive(Clone, Debug)]
+pub struct SubLine {
+    pub start: i32,
+    pub end: i32,
+    pub star: bool,
+    pub cap: i32,
+    pub layers: Vec<SubLayer>,
+}
+impl SubLine {
+    /// The subtitle drawer's fade (0x449e80 in main.elf), the end edge tested first: normal lines alpha and brightness
+    /// 16 * (fields from the edge + 1) up to 0x80; "*" lines (fixed colour) alpha 8 * (..) inside 18 fields, else 0xb0.
+    pub fn level(star: bool, start: i32, end: i32, n: i32) -> i32 {
+        let (k, step, full) = if star { (18, 8, 0xb0) } else { (8, 16, 0x80) };
+        if end - n < k {
+            (end - n + 1) * step
+        } else if n - start < k {
+            (n - start + 1) * step
+        } else {
+            full
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct MovieSubs {
+    pub w: u32,
+    pub h: u32,
+    pub lines: Vec<SubLine>,
+}
+/// Set by cold.rs for the movie the hook is playing (None: no subtitles over it).
+pub static MOVIE_SUBS: std::sync::Mutex<Option<MovieSubs>> = std::sync::Mutex::new(None);
 /// Window client width / height (f32 bits, 0 = not known yet), set by the player: the wide view's aspect (cold.rs horplus).
 pub static WINDOW_ASPECT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// LoadExecPS2 (syscall 6) the game asked for: the program and its arguments (dl-play starts the program again with them).
@@ -84,6 +127,18 @@ pub static VU0_RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 pub const DL: bool = true;
 /// Deadlocked profiling (dl tools; PROF compiled in).
 pub const PROF: bool = false;
+/// DL_SLOW_HIST=1: count the instructions `rec::slow` interprets inside compiled blocks, by block and reason (dl-play prints them).
+/// DL_SLOW_HIST=1: the last interrupt events (kind, pc, ra, icount): 2 taken, 3 a kernel call, 4 returned, 5 a table rebuild unwinds,
+/// 6 a nested run ended inside a handler it was not started in (pc, ra = its target, return address), 7 `service` gave up.
+pub static IRQ_OFF: std::sync::Mutex<[(u8, u32, u32, u64); 24]> = std::sync::Mutex::new([(0, 0, 0, 0); 24]);
+pub fn irq_off(kind: u8, pc: u32, ra: u32, t: u64) {
+    if *SLOW_ON {
+        let mut l = IRQ_OFF.lock().unwrap();
+        l.rotate_right(1);
+        l[0] = (kind, pc, ra, t);
+    }
+}
+pub static SLOW_ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("DL_SLOW_HIST").is_some_and(|v| v == "1"));
 #[cfg(feature = "ee-trace")]
 pub mod ee_trace;
 pub static REC_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

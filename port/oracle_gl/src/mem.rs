@@ -1015,9 +1015,27 @@ impl Mem {
         self.limit = if self.irq_dirty { 0 } else { d };
     }
 
-    /// `limit` follows `irq_dirty` and `due` (test: the writers above keep it).
+    /// DL_IRQ_PARK=1: a line is up but Status masks it. Nothing can be taken until Status or a line changes (`unpark`,
+    /// `mark_dirty`) or an event comes due, so compiled blocks run on instead of being interpreted.
+    #[inline(always)]
+    pub fn park(&mut self) {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("DL_IRQ_PARK").is_some_and(|v| v == "1"));
+        if *ON {
+            self.limit = self.due;
+        }
+    }
+
+    /// Status was written: a line held up by the old mask is tested again at the next block.
+    #[inline(always)]
+    pub fn unpark(&mut self) {
+        if self.irq_dirty {
+            self.limit = 0;
+        }
+    }
+
+    /// `limit` follows `irq_dirty` and `due` (test: the writers above keep it); `park` may leave it at `due`.
     pub fn limit_ok(&self) -> bool {
-        self.limit == if self.irq_dirty { 0 } else { self.due }
+        self.limit == self.due || self.irq_dirty && self.limit == 0
     }
 
     /// The scheduled VIF1 stop becomes visible: registers, CIS1, interrupt.

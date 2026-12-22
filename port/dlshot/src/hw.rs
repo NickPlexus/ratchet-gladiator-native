@@ -266,6 +266,9 @@ struct HudEdges {
     start: usize,
     k: f32,
     anchor: Vec<f32>,
+    /// the field is a menu narrowed to a centred 4:3 box (the target width `w`)
+    menu: bool,
+    w: f32,
 }
 
 impl HudEdges {
@@ -418,7 +421,19 @@ fn hud_edges(cap: &Capture, t: Target, radar_bezel: &[Option<u32>; 4]) -> Option
         FULL_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
         MENU_HOLD.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-    let full_menu = menu_hold(&MENU_HOLD, limit, streak >= 3);
+    // The game's own menu state (Capture::ui, ee_oracle::cold::ui_state) decides from the menu's first field: the
+    // outline rule above needs three fields, and the stretched first ones stayed in the frame copies the menus draw
+    // behind their panels (a "ghost"). Unknown (other levels, front end): the outline rule. DL_UI_STATE=0: outline only.
+    // The pause root (mode 1) has no 3D pass of its own; its fade-in fields still draw the world and the game HUD,
+    // which keeps its edges: left to the rule above.
+    let full_menu = if cap.ui.is_some_and(|m| m > 1) {
+        FULL_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        MENU_HOLD.store(0, std::sync::atomic::Ordering::Relaxed);
+        true
+    } else {
+        menu_hold(&MENU_HOLD, limit, streak >= 3)
+    };
+    let mut menu = false;
     if (cap.hud_start.is_none() && (!window || front_end)) || full_menu {
         // menus (no 3D pass, no map window): the whole 4:3 layout narrows around the screen centre, as if drawn in a
         // centred 4:3 box; per-element edges would tear their panels apart. DL_MENU_EDGES=0: menus as drawn.
@@ -426,6 +441,7 @@ fn hud_edges(cap: &Capture, t: Target, radar_bezel: &[Option<u32>; 4]) -> Option
         if !*MENU.get_or_init(|| std::env::var_os("DL_MENU_EDGES").is_none_or(|v| v != "0")) {
             return None;
         }
+        menu = true;
         // every piece short of the full width: panels wider than half the screen too, only the full-screen
         // background stays; so do pieces as tall as the screen (the pause menu's black fill and dimmer are 32-px
         // strips 416 high: squeezed, they left a 4:3 box with the game showing at the sides)
@@ -435,7 +451,33 @@ fn hud_edges(cap: &Capture, t: Target, radar_bezel: &[Option<u32>; 4]) -> Option
             }
         }
     }
-    Some(HudEdges { start, k, anchor })
+    // Pieces reaching below the screen are no element of their own (hud_anchors_windows: `usable`), but the radar's
+    // corner pieces are such (x 376..536, y 354..450 on Kronos; with the map open they fly to its corners): left as
+    // drawn, they stayed at their 4:3 place beside the squeezed radar (the minimap "out of its frame", worst at 8:1).
+    // Such a piece takes the anchor of the elements it overlaps when they agree. DL_HUD_BELOW=0: left as drawn.
+    static BELOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *BELOW.get_or_init(|| std::env::var_os("DL_HUD_BELOW").is_none_or(|v| v != "0")) {
+        for i in 0..boxes.len() {
+            let Some(l) = boxes[i].filter(|l| anchor[i].is_nan() && l[3] > w * 0.83 && l[2] - l[0] <= w * 0.5 && l[3] - l[1] <= w * 0.6) else {
+                continue;
+            };
+            let mut found = None;
+            let mut agree = true;
+            for (b, &a) in boxes.iter().zip(&anchor) {
+                if b.is_some_and(|b| !a.is_nan() && b[0] < l[2] && l[0] < b[2] && b[1] < l[3] && l[1] < b[3]) {
+                    agree &= found.is_none_or(|f| f == a);
+                    found = Some(a);
+                }
+            }
+            if let (true, Some(a)) = (agree, found) {
+                anchor[i] = a;
+            }
+            if dbg {
+                eprintln!("  below {i} box {:.0},{:.0}-{:.0},{:.0} anchor {}", l[0], l[1], l[2], l[3], anchor[i]);
+            }
+        }
+    }
+    Some(HudEdges { start, k, anchor, menu, w })
 }
 
 /// Groups HUD prims into elements and picks each element's anchor: the left edge, the centre or the right edge,
@@ -523,18 +565,20 @@ fn hud_anchors_windows(boxes: &[Option<[f32; 4]>], draws: &[u32], w: f32) -> (Ve
     // a part wider than half the screen is a layer (a dimmer drawn in strips), not a panel: it joins nothing.
     // Elements inside a window (the full map's markers) stay with it.
     let inside = |a: &[f32; 4], b: &[f32; 4]| a[0] >= b[0] - 1.0 && a[2] <= b[2] + 1.0 && a[1] >= b[1] - 1.0 && a[3] <= b[3] + 1.0;
-    // a window's own decoration: parts in a ring just around it that reach into it (the full map's corner pieces, a
-    // ring 96..536 x 26..448 around the map at 134..502 x 70..408) belong to no element; they chained the weapon menu
-    // and the EXP bar into one group wider than half the screen, left stretched
-    let decoration = |b: &[f32; 4]| {
+    // a window's own decoration: parts in a ring just around it that stick out across one of its corners (the full
+    // map's corner pieces, a ring 96..536 x 26..448 around the map at 134..502 x 70..408) belong to no element; they
+    // chained the weapon menu and the EXP bar into one group wider than half the screen, left stretched. A HUD frame
+    // that only meets one side of the window (the quick select beside the map, N3) stays an element.
+    let corner = |b: &[f32; 4]| {
         windows.iter().any(|v| {
             let m = w * 0.09;
-            let aura = [v[0] - m, v[1] - m, v[2] + m, v[3] + m];
-            inside(b, &aura) && !inside(b, v) && b[0] < v[2] && b[2] > v[0] && b[1] < v[3] && b[3] > v[1]
+            inside(b, &[v[0] - m, v[1] - m, v[2] + m, v[3] + m])
+                && b[0] < v[2] && b[2] > v[0] && b[1] < v[3] && b[3] > v[1]
+                && (b[0] < v[0] || b[2] > v[2]) && (b[1] < v[1] || b[3] > v[3])
         })
     };
     let in_window = |b: &[f32; 4]| windows.iter().any(|v| inside(b, v));
-    let mut parts: Vec<(usize, [f32; 4])> = parts.into_iter().filter(|&(r, b)| b[2] - b[0] <= w * 0.5 && !(draws[r] == u32::MAX && decoration(&b))).collect();
+    let mut parts: Vec<(usize, [f32; 4])> = parts.into_iter().filter(|&(r, b)| b[2] - b[0] <= w * 0.5 && !(draws[r] == u32::MAX && corner(&b))).collect();
     let min_overlap = w * 0.015;
     sweep(&mut parts, 0.0, |a, ba, b, bb| {
         // the window's contents and outline stay apart from the elements around it
@@ -556,21 +600,69 @@ fn hud_anchors_windows(boxes: &[Option<[f32; 4]>], draws: &[u32], w: f32) -> (Ve
     }
     let anchors = (0..n)
         .map(|k| {
-            let Some(own) = usable(&boxes[k]) else {
+            // A window (the full map: outline, corners, markers, text) is a 4:3 panel: it narrows around the screen
+            // centre as a whole, like a menu, instead of staying stretched (NaN). HUD elements outside it keep their edges.
+            // (across the width, and by its centre across the height: the player's marker sits on the map's bottom line;
+            // the quick select's icon beside the map's top-left corner, half in it, stays with the quick select)
+            let centre_in = |b: &[f32; 4]| windows.iter().any(|v| inside(&[b[0], (b[1] + b[3]) * 0.5, b[2], (b[1] + b[3]) * 0.5], v));
+            // (not a piece as tall as the screen: the dimmer behind "challenge complete" is 32-px strips 416 high;
+            // those inside the panel narrowed, those outside stayed, gaps of game between them)
+            if framed(&boxes[k]).is_some_and(|b| b[3] - b[1] < w * 0.78 && (centre_in(&b) || (draws[k] == u32::MAX && corner(&b)))) {
+                return w * 0.5;
+            }
+            if usable(&boxes[k]).is_none() {
                 return f32::NAN;
-            };
+            }
             // (a wide layer has no group)
             let Some(&g) = groups.get(&find(&mut p, k)) else { return f32::NAN };
-            // a piece inside a window stays too, even when its group reaches out of it (the full map's corner joins
-            // the hidden radar's frame below the screen)
-            if g[2] - g[0] > w * 0.5 || windows.iter().any(|v| inside(&g, v) || inside(&own, v)) {
+            if g[2] - g[0] > w * 0.5 {
                 return f32::NAN;
             }
             let mid = ((g[0] + g[2]) * 0.5 - w * 0.5) / (w * 0.5);
             if mid < -1.0 / 3.0 { 0.0 } else if mid > 1.0 / 3.0 { w } else { w * 0.5 }
         })
         .collect::<Vec<f32>>();
-    (anchors, windows)
+    (subtitle_lines(boxes, anchors, w), windows)
+}
+
+/// A subtitle line (cut scenes, the hosts) is one 4:3 element: a plate wider than half the screen low in it, centred,
+/// with its end caps and text drawn next to it in the prim order. Left to the rules above the plate stayed stretched
+/// (wider than half the screen), the caps went to the edges and long lines of text stayed stretched too, short ones
+/// narrowed. All of them narrow around the centre together. DL_HUD_SUBS=0: as before.
+fn subtitle_lines(boxes: &[Option<[f32; 4]>], mut anchors: Vec<f32>, w: f32) -> Vec<f32> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DL_HUD_SUBS").is_none_or(|v| v != "0")) {
+        return anchors;
+    }
+    let n = boxes.len();
+    for k in 0..n {
+        // (a plate 40..471 x about 344..372 for one line; the top bar's EXP frame and the bosses' bars are high up)
+        let Some(p) = boxes[k].filter(|b| {
+            b[2] - b[0] > w * 0.5 && b[2] - b[0] < w * 0.98 && b[3] - b[1] <= w * 0.12
+                && (b[1] + b[3]) * 0.5 > w * 0.5 && ((b[0] + b[2]) * 0.5 - w * 0.5).abs() < w * 0.03
+        }) else {
+            continue;
+        };
+        let m = w * 0.02;
+        let near = |b: &[f32; 4]| b[0] >= p[0] - m && b[2] <= p[2] + m && b[1] >= p[1] - m && b[3] <= p[3] + m;
+        anchors[k] = w * 0.5;
+        // the pieces drawn right before and after it, as long as they lie on it (other targets in between are skipped)
+        for j in (0..k).rev() {
+            match boxes[j] {
+                Some(b) if near(&b) => anchors[j] = w * 0.5,
+                Some(_) => break,
+                None => {}
+            }
+        }
+        for j in k + 1..n {
+            match boxes[j] {
+                Some(b) if near(&b) => anchors[j] = w * 0.5,
+                Some(_) => break,
+                None => {}
+            }
+        }
+    }
+    anchors
 }
 
 #[cfg(test)]
@@ -627,8 +719,24 @@ mod hud_edges_tests {
         let x = u32::MAX;
         let boxes = [Some([96.0, 26.0, 300.0, 30.0]), Some([300.0, 26.0, 496.0, 30.0]), Some([96.0, 30.0, 100.0, 400.0]), Some([150.0, 330.0, 162.0, 342.0]), Some([8.0, 13.0, 128.0, 71.0])];
         let a = hud_anchors(&boxes, &[x, x, x, 3, 4], 512.0);
-        assert!(a[..4].iter().all(|v| v.is_nan()));
+        // the map is one 4:3 panel narrowing around the centre: frame and marker together
+        assert!(a[..4].iter().all(|&v| v == 256.0));
         assert_eq!(a[4], 0.0);
+    }
+
+    #[test]
+    fn map_corners_go_with_the_map_hud_beside_it_keeps_its_edge() {
+        // the map's frame 96..496 x 26..400, a corner piece sticking out across its top-left corner, and a quick
+        // select frame (untextured, left third) that only meets the map's left side (N3)
+        let x = u32::MAX;
+        // (the frame, a marker, then the corner and the quick select in another untextured draw)
+        // and an icon of the quick select half over the map's left side, a marker sticking out below the map
+        let boxes = [Some([96.0, 26.0, 300.0, 30.0]), Some([300.0, 26.0, 496.0, 30.0]), Some([96.0, 30.0, 100.0, 400.0]), Some([150.0, 330.0, 162.0, 342.0]), Some([60.0, 0.0, 130.0, 60.0]), Some([60.0, 100.0, 98.0, 150.0]), Some([90.0, 80.0, 102.0, 90.0]), Some([200.0, 392.0, 212.0, 406.0])];
+        let a = hud_anchors(&boxes, &[x, x, x, 3, x, x, 5, 6], 512.0);
+        assert!(a[..5].iter().all(|&v| v == 256.0));
+        assert_eq!(a[5], 0.0);
+        assert_eq!(a[6], 0.0);
+        assert_eq!(a[7], 256.0);
     }
 
     #[test]
@@ -651,6 +759,45 @@ mod hud_edges_tests {
         assert_eq!(&a[19..21], &[512.0; 2]);
         assert_eq!(a[21], 256.0);
         assert_eq!(a[22], 256.0);
+    }
+
+    #[test]
+    fn challenge_complete_dimmer_strips_stay_whole() {
+        // "challenge complete": a 4:3 panel (a window 120..400 x 20..340 in one untextured draw) over a dimmer of
+        // 32x416 strips; the strips whose x fell inside the panel narrowed with it, the others stayed: gaps of game
+        let x = u32::MAX;
+        let mut boxes = vec![Some([120.0, 20.0, 400.0, 24.0]), Some([120.0, 336.0, 400.0, 340.0]), Some([120.0, 24.0, 124.0, 336.0]), Some([396.0, 24.0, 400.0, 336.0])];
+        let mut draws = vec![x; 4];
+        boxes.extend((0..16).map(|i| Some([i as f32 * 32.0, 0.0, i as f32 * 32.0 + 32.0, 416.0])));
+        draws.extend([9; 16]);
+        let a = hud_anchors(&boxes, &draws, 512.0);
+        assert!(a[..4].iter().all(|&v| v == 256.0));
+        assert!(a[4..].iter().all(|v| v.is_nan()));
+    }
+
+    #[test]
+    fn subtitle_line_is_one_element() {
+        // a cut scene subtitle: the plate 40..471, its end caps 37..40 and 471..474, a long line of text (one draw,
+        // wider than half the screen) and a short second line; the top bar's EXP frame stays as it was
+        let x = u32::MAX;
+        let mut boxes = vec![Some([146.0, 23.0, 160.0, 39.0]), Some([160.0, 23.0, 342.0, 27.0]), Some([342.0, 23.0, 356.0, 39.0])];
+        let mut draws = vec![x; 3];
+        boxes.extend([Some([40.0, 336.0, 471.0, 382.0]), Some([37.0, 340.0, 40.0, 378.0]), Some([471.0, 340.0, 474.0, 378.0])]);
+        draws.extend([x, 4, 4]);
+        boxes.extend((0..30).map(|i| Some([50.0 + i as f32 * 14.0, 344.0, 62.0 + i as f32 * 14.0, 356.0])));
+        draws.extend([5; 30]);
+        boxes.extend((0..8).map(|i| Some([200.0 + i as f32 * 14.0, 362.0, 212.0 + i as f32 * 14.0, 374.0])));
+        draws.extend([5; 8]);
+        // then the radar in the bottom-right corner (drawn after the subtitle, partly in its rows)
+        boxes.push(Some([400.0, 354.0, 500.0, 448.0]));
+        draws.push(6);
+        let a = hud_anchors(&boxes, &draws, 512.0);
+        assert_eq!(&a[..3], &[256.0; 3]);
+        assert!(a[3..44].iter().all(|&v| v == 256.0));
+        assert!(a[44].is_nan() || a[44] == 512.0);
+        // a wide bar high up (a boss's health) is no subtitle
+        let a = hud_anchors(&[Some([60.0, 40.0, 452.0, 52.0])], &[x], 512.0);
+        assert!(a[0].is_nan());
     }
 }
 
@@ -1031,6 +1178,7 @@ pub struct PreparedFrame {
 pub mod hero_pass;
 /// On-screen FPS and game speed counters (DL_OSD=0 off, F10 toggles).
 pub mod osd;
+pub mod gpu_check;
 
 pub struct Hw {
     failed: Arc<std::sync::atomic::AtomicBool>,
@@ -1254,7 +1402,7 @@ pub fn adapter_is_integrated() -> bool {
         let Ok(ad) = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
-            force_fallback_adapter: false,
+            force_fallback_adapter: gpu_check::warp(),
             apply_limit_buckets: false,
         })) else { return false };
         let t = ad.get_info().device_type;
@@ -1332,21 +1480,39 @@ impl Hw {
 
     /// With `win`: the picture goes to that window's swapchain (`present_window`), no read back.
     pub fn with_window(win: Option<wgpu::SurfaceTargetUnsafe>) -> Option<Hw> {
-        Self::try_window(win, None, false, &mut None).map_err(|e| eprintln!("hw: startup failed: {e}")).ok()
+        Self::try_window(win, None, None, &mut None).map_err(|e| eprintln!("hw: startup failed: {e}")).ok()
     }
 
     /// The caller keeps the Win32 window alive until the render thread stops.
     /// No unsafe Send wrapper is needed: Hw itself must satisfy Send.
+    /// With the GPU check on (DL_GPU_CHECK unset or not 0) the modes are tried in order and the first one that draws the
+    /// self-check scene right is kept (gpu_check.rs); explicit WGPU_BACKEND / DL_MSAA / DL_SHADOW_ROV are only checked.
     pub fn window_with_fallback(mut target: impl FnMut() -> wgpu::SurfaceTargetUnsafe) -> Option<Hw> {
-        let primary = wgpu::InstanceDescriptor::new_without_display_handle_from_env().backends;
+        if !gpu_check::enabled() {
+            return Self::window_fixed(&mut target);
+        }
+        if !gpu_check::explicit() {
+            return gpu_check::pick(&mut target);
+        }
+        let mut hw = Self::window_fixed(&mut target);
+        if let Some(h) = hw.as_mut() {
+            gpu_check::verify_explicit(h);
+        }
+        hw
+    }
+
+    fn window_fixed(target: &mut dyn FnMut() -> wgpu::SurfaceTargetUnsafe) -> Option<Hw> {
+        // DX12 unless WGPU_BACKEND asks otherwise: with every backend open wgpu picks Vulkan, which has no ROV shadows here.
+        let primary = if cfg!(target_os = "windows") && std::env::var_os("WGPU_BACKEND").is_none() { wgpu::Backends::DX12 }
+            else { wgpu::InstanceDescriptor::new_without_display_handle_from_env().backends };
         let mut selected = None;
-        match Self::try_window(Some(target()), Some(primary), false, &mut selected) {
+        match Self::try_window(Some(target()), Some(primary), None, &mut selected) {
             Ok(hw) => return Some(hw),
             Err(e) => eprintln!("hw: requested graphics failed: {e}"),
         }
         for backend in fallback_backends(primary, selected) {
             eprintln!("hw: trying {backend:?} without ROV/MSAA");
-            match Self::try_window(Some(target()), Some(backend), true, &mut selected) {
+            match Self::try_window(Some(target()), Some(backend), Some(gpu_check::Mode::simple(backend)), &mut selected) {
                 Ok(hw) => return Some(hw),
                 Err(e) => eprintln!("hw: fallback {backend:?} failed: {e}"),
             }
@@ -1355,7 +1521,8 @@ impl Hw {
         None
     }
 
-    fn try_window(win: Option<wgpu::SurfaceTargetUnsafe>, backend: Option<wgpu::Backends>, simple: bool, selected: &mut Option<wgpu::Backend>) -> Result<Hw, String> {
+    /// `mode`: MSAA and ROV as that mode says; None: as DL_MSAA / DL_SHADOW_ROV (or the defaults) say.
+    fn try_window(win: Option<wgpu::SurfaceTargetUnsafe>, backend: Option<wgpu::Backends>, mode: Option<gpu_check::Mode>, selected: &mut Option<wgpu::Backend>) -> Result<Hw, String> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
         if let Some(backend) = backend { desc.backends = backend; }
         let inst = wgpu::Instance::new(desc);
@@ -1373,14 +1540,14 @@ impl Hw {
         let ad = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: surface.as_ref(),
-            force_fallback_adapter: false,
+            force_fallback_adapter: gpu_check::warp(),
             apply_limit_buckets: false,
         }))
         .map_err(|e| format!("adapter: {e}"))?;
         *selected = Some(ad.get_info().backend);
         eprintln!("hw: adapter {:?} ({:?})", ad.get_info().name, ad.get_info().backend);
         let windowed = surface.is_some();
-        let requested = if simple { 1 } else { std::env::var("DL_MSAA").ok().and_then(|v| v.parse::<u32>().ok())
+        let requested = if mode.is_some_and(|m| !m.msaa()) { 1 } else { std::env::var("DL_MSAA").ok().and_then(|v| v.parse::<u32>().ok())
             // 16x by default on discrete GPUs (the best the adapter supports is picked below); the ordered (ROV) shadow
             // volumes work at any sample count
             .unwrap_or(if surface.is_some() && !adapter_is_integrated() { 16 } else { 1 }) };
@@ -1391,7 +1558,10 @@ impl Hw {
             && ad.features().contains(feature) && color.sample_count_supported(n)
             && depth.sample_count_supported(n)
             && color.contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)).unwrap_or(1);
-        let request_rov = !simple && std::env::var_os("DL_SHADOW_ROV").is_none_or(|v| v == "1");
+        let request_rov = match mode {
+            Some(m) => m.rov(),
+            None => std::env::var_os("DL_SHADOW_ROV").is_none_or(|v| v == "1"),
+        };
         let use_rov = request_rov && samples > 1 && ad.get_info().backend == wgpu::Backend::Dx12
             && ad.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
             && ad.get_texture_format_features(wgpu::TextureFormat::R32Uint).flags
@@ -1421,6 +1591,7 @@ impl Hw {
             if !errors.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 eprintln!("hw: unrecoverable GPU error: {e}; restart required (GS VRAM cannot be migrated live)");
             }
+            gpu_check::note_error(format!("GPU error: {e}"));
             if let Some(wake) = wake.get() { wake(); }
         }));
         let lost = failed.clone();
@@ -1430,6 +1601,7 @@ impl Hw {
                 if !lost.swap(true, std::sync::atomic::Ordering::Relaxed) {
                     eprintln!("hw: device lost: {reason:?}: {message}; restart required");
                 }
+                gpu_check::note_error(format!("device lost: {reason:?}: {message}"));
                 if let Some(wake) = wake.get() { wake(); }
             }
         });
@@ -1825,16 +1997,24 @@ impl Hw {
             }
             let mut vs = vs;
             let mut scissor = reg(st, 0x40 + c);
-            if let Some(ax) = hud.as_ref().and_then(|h| h.anchor(pi).map(|a| (a, h.k))).map(|(a, k)| move |x: f32| a + (x - a) * k) {
+            if let Some((a, k, boxed)) = hud.as_ref().and_then(|h| h.anchor(pi).map(|a| (a, h.k, h.menu.then_some(h.w).filter(|&w| a == w * 0.5)))) {
+                let ax = move |x: f32| a + (x - a) * k;
                 for v in vs.iter_mut() {
                     v.x = (ofx + ax((v.x as f32 - ofx) / 16.0) * 16.0).round().clamp(0.0, 65535.0) as u16;
                 }
-                // a panel's scissor (the radar) moves with it
+                // a panel's scissor (the radar) moves with it. In a menu the narrowed pieces keep to the 4:3 box, as the
+                // screen's edge clipped them on the PS2: the vendor's animated lines lie beyond it (x -43 and past 512)
+                // and showed beside the menu (DL_MENU_CLIP=0: not clipped)
+                static CLIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let boxed = boxed.filter(|_| *CLIP.get_or_init(|| std::env::var_os("DL_MENU_CLIP").is_none_or(|v| v != "0")));
                 let (x0, x1) = ((scissor & 0x7ff) as f32, ((scissor >> 16) & 0x7ff) as f32);
-                if x0 > 0.0 || x1 + 1.0 < tfbw as f32 * 64.0 {
-                    let nx0 = ax(x0).round().max(0.0) as u64 & 0x7ff;
-                    let nx1 = (ax(x1 + 1.0).round() - 1.0).max(0.0) as u64 & 0x7ff;
-                    scissor = (scissor & !0x07ff_07ff) | nx0 | nx1 << 16;
+                if boxed.is_some() || x0 > 0.0 || x1 + 1.0 < tfbw as f32 * 64.0 {
+                    let (mut nx0, mut nx1) = (ax(x0).round().max(0.0), (ax(x1 + 1.0).round() - 1.0).max(0.0));
+                    if let Some(w) = boxed {
+                        nx0 = nx0.max(ax(0.0).round());
+                        nx1 = nx1.min(ax(w).round() - 1.0);
+                    }
+                    scissor = (scissor & !0x07ff_07ff) | (nx0 as u64 & 0x7ff) | (nx1 as u64 & 0x7ff) << 16;
                 }
             }
             // debug: DL_SC_STAT=1 prints each scissor narrower than the target (x0..x1 of 512) with its prim count, every

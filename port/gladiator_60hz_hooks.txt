@@ -109,3 +109,34 @@ horplus 5ad7a8 70 80
 # Title cycle: the attract demo (movie 1) in the game's widescreen mode too (titledemo in cold.rs; DL_TITLE_DEMO=0 = off).
 guard 4e3a20 4e3a20 44 7734bd26
 titledemo 4e3a20
+
+# Static objects over the game's 1023 per view: hide the smallest instead of losing walls (tie_draw in cold.rs; DL_TIE_SPLIT=0 = off).
+# Same function in every level, guarded by its list builder (FNV of +0x248, 0x28 bytes).
+guard 596ad0 5971f0 28 d38460ec
+tiesplit 596ad0
+guard 5c9e08 5ca870 28 d38460ec
+tiesplit 5c9e08
+guard 5d7228 5d78c0 28 d38460ec
+tiesplit 5d7228
+guard 5d92e0 5d9d48 28 d38460ec
+tiesplit 5d92e0
+guard 5dec50 5df2e8 28 d38460ec
+tiesplit 5dec50
+guard 5df0a8 5df740 28 d38460ec
+tiesplit 5df0a8
+guard 5e1c08 5e25e8 28 d38460ec
+tiesplit 5e1c08
+guard 5ec540 5ecf20 28 d38460ec
+tiesplit 5ec540
+guard 5ec7f8 5ed260 28 d38460ec
+tiesplit 5ec7f8
+guard 5f2b88 5f3568 28 d38460ec
+tiesplit 5f2b88
+guard 5fd000 5fd9e0 28 d38460ec
+tiesplit 5fd000
+guard 605268 605cd0 28 d38460ec
+tiesplit 605268
+guard 62f2f0 62fcd0 28 d38460ec
+tiesplit 62f2f0
+guard 673a10 6740a8 28 d38460ec
+tiesplit 673a10

@@ -40,8 +40,18 @@ pub fn register_level(level: u32, set: &'static [Fn]) {
 /// title runs with the level byte 0.
 pub const FRONT_LEVEL: u32 = 19;
 
+/// The level whose compiled code level byte `level` runs: the split-screen co-op programs 21..=35 are byte for byte the campaign's
+/// 1..=15, and all multiplayer maps (41..=54, split screen 61..=74) share one program, compiled as level 41 (PAL level ELFs).
+fn code_level(level: u32) -> u32 {
+    match level {
+        21..=35 => level - 20,
+        41..=74 => 41,
+        _ => level,
+    }
+}
+
 fn is_front(tag: Option<u32>) -> bool {
-    tag.is_some_and(|l| l >= FRONT_LEVEL)
+    tag.is_some_and(|l| l == FRONT_LEVEL || l == FRONT_LEVEL + 1)
 }
 
 fn register_at(tag: Option<u32>, set: &'static [Fn]) {
@@ -143,6 +153,8 @@ pub struct Table {
     pub loader: u16,
     /// The sets used, by registration index.
     sets: Vec<usize>,
+    /// Entries of the functions left out of a used set because their code in RAM differs (`partial`); `changed` runs them.
+    out: Vec<u32>,
     /// RAM words at every registered function's entry when built (address, word): a FlushCache that finds one
     /// changed rebuilds the table (`Cpu::rec_flushed`).
     probe: Vec<(u32, u32)>,
@@ -159,6 +171,44 @@ pub struct Table {
     hlin: Vec<(u32, fn(&mut Cpu) -> bool, u64)>,
     /// (entry, end) of every function in the sets used, by entry (`gap_frame`).
     spans: Vec<(u32, u32)>,
+}
+
+/// The functions to leave out of a set whose code in RAM differs in a few places (their entries), or none when the set must be
+/// dropped whole: too many differ (not loaded, another overlay), or one has a second entry, which its `hand` test does not guard.
+/// DL_REC_PARTIAL=0: always whole.
+fn partial(mem: &Mem, set: &[Fn], lo: u32, hi: u32) -> Vec<u32> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DL_REC_PARTIAL").is_none_or(|v| v != "0")) || set.iter().any(|f| f.end > hi || f.entry < lo) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for f in set.iter().filter(|f| hash(mem, f.entry, f.end) != f.hash) {
+        out.push(f.entry);
+        if out.len() * 8 > set.len() || f.labels != [f.entry] {
+            return Vec::new();
+        }
+    }
+    out
+}
+
+/// DL_REC_LEAVE=lo-hi,lo-hi (hex): these level functions run in the interpreter (bisecting a fault in compiled code).
+fn leave_out(entry: u32) -> bool {
+    static L: std::sync::OnceLock<Vec<(u32, u32)>> = std::sync::OnceLock::new();
+    L.get_or_init(|| {
+        let v = std::env::var("DL_REC_LEAVE").unwrap_or_default();
+        v.split(',').filter_map(|p| {
+            let (a, b) = p.split_once('-')?;
+            Some((u32::from_str_radix(a.trim(), 16).ok()?, u32::from_str_radix(b.trim(), 16).ok()?))
+        }).collect()
+    }).iter().any(|&(a, b)| entry >= a && entry < b)
+}
+
+/// The hand of a function `partial` left out: runs what is in RAM now (no compiled entry there, so the interpreter) until it returns.
+fn changed(c: &mut Cpu) -> bool {
+    c.mem.now = c.icount;
+    let (pc, ra) = (c.pc, c.g(31) as u32);
+    c.call_dyn(pc, ra);
+    true
 }
 
 impl Table {
@@ -180,6 +230,7 @@ impl Table {
             level,
             loader,
             sets: Vec::new(),
+            out: Vec::new(),
             probe: Vec::new(),
             pending: Vec::new(),
             front: Vec::new(),
@@ -192,10 +243,19 @@ impl Table {
         if (1..=6).contains(&loader) {
             return t;
         }
+        let code = Some(code_level(level));
         // A set is used only when all its functions match RAM (they call each other directly).
         for (i, &(tag, set)) in sets.iter().enumerate() {
             let bad = set.iter().find(|f| f.end > hi || f.entry < lo || hash(mem, f.entry, f.end) != f.hash);
-            let used = bad.is_none();
+            // Except: a few changed functions of the current level (the Russian disc patches ~10 per level) are left out one by
+            // one instead of dropping the other hundreds with them.
+            let mut out = if bad.is_some() && tag == code { partial(mem, set, lo, hi) } else { Vec::new() };
+            let used = bad.is_none() || !out.is_empty();
+            if used && tag == code {
+                for f in set.iter().filter(|f| f.labels == [f.entry] && leave_out(f.entry) && !out.contains(&f.entry)).collect::<Vec<_>>() {
+                    out.push(f.entry);
+                }
+            }
             if std::env::var("DL_RECSETS").is_ok() {
                 if let Some(b) = bad {
                     let nbad = set.iter().filter(|f| f.end > hi || f.entry < lo || hash(mem, f.entry, f.end) != f.hash).count();
@@ -216,7 +276,7 @@ impl Table {
                         t.probe.push((a, rd(mem, a)));
                     }
                 }
-            } else if let Some(b) = bad.filter(|b| (tag == Some(level) || is_front(tag)) && b.entry >= lo && b.end <= hi) {
+            } else if let Some(b) = bad.filter(|b| (tag == code || is_front(tag)) && b.entry >= lo && b.end <= hi) {
                 t.pending.push((b.entry, b.end, b.hash));
             }
             if !used {
@@ -227,6 +287,18 @@ impl Table {
                 t.front_sets.push(i);
             }
             for f in set.iter() {
+                if out.contains(&f.entry) {
+                    // direct calls inside the set still reach the compiled body: its `hand` test diverts them
+                    let i = ((f.entry - lo) / 4) as usize;
+                    t.hand_bits[i >> 6] |= 1 << (i & 63);
+                    t.hand.insert(f.entry, (changed, crate::hs::EXACT));
+                    t.hlin.push((f.entry, changed, crate::hs::EXACT));
+                    if hash(mem, f.entry, f.end) != f.hash {
+                        t.pending.push((f.entry, f.end, f.hash));
+                    }
+                    t.out.push(f.entry);
+                    continue;
+                }
                 t.fns.push(f.f);
                 let k = t.fns.len() as u32;
                 for &l in f.labels {
@@ -237,6 +309,10 @@ impl Table {
                     t.front.push((f.entry, f.end));
                 }
             }
+        }
+        if !t.out.is_empty() {
+            eprintln!("rec: level {level}: {} changed functions run from RAM, their sets stay compiled:{}", t.out.len(),
+                t.out.iter().take(24).map(|e| format!(" {e:x}")).collect::<String>());
         }
         t.spans.sort_unstable();
         t.front.sort_unstable();
@@ -404,6 +480,25 @@ impl Table {
         }
         (0..12).map(|i| rd(mem, entry + 4 * i)).find_map(|w| {
             (matches!(w >> 16, 0x27bd | 0x67bd) && w & 0x8000 != 0).then(|| 0x1_0000 - (w & 0xffff))
+        })
+    }
+
+    /// The compiled function whose body `pc` belongs to (inside it without a label there, e.g. a switch case the census did
+    /// not see, or after its end as in `gap_frame`): the frame its prologue allocates and where in it `ra` is saved. The census
+    /// also splits one body into several entries (L6 0x50b078 + 0x50b238): the prologue is looked for a few entries back.
+    fn body_frame(&self, pc: u32, mem: &Mem) -> Option<(u32, Option<u32>)> {
+        let k = self.spans.partition_point(|&(e, _)| e <= pc);
+        if self.spans.get(k.checked_sub(1)?)?.0 == pc {
+            return None;
+        }
+        self.spans[..k].iter().rev().take(16).find_map(|&(entry, _)| {
+            let word = |i: u32| rd(mem, entry + 4 * i);
+            let frame = (0..12).map(word).find_map(|w| {
+                (matches!(w >> 16, 0x27bd | 0x67bd) && w & 0x8000 != 0).then(|| 0x1_0000 - (w & 0xffff))
+            })?;
+            // sd / sq / sw ra, off(sp)
+            let ra = (0..64).map(word).find_map(|w| matches!(w >> 16, 0xffbf | 0x7fbf | 0xafbf).then_some(w & 0xffff));
+            Some((frame, ra.filter(|&o| o < frame)))
         })
     }
 }
@@ -591,9 +686,10 @@ impl Cpu {
             eprintln!("rec_rebuild {} {} {}{}", self.icount, self.mem.ram[crate::LEVEL as usize], loader(&self.mem), t.stale_report(&self.mem));
         }
         let n = Table::build(&self.mem, self.mem.ram[crate::LEVEL as usize] as u32);
-        let changed = n.sets != t.sets;
+        let changed = n.sets != t.sets || n.out != t.out;
         self.rec = Some(Box::new(n));
         if changed && self.rec_catch {
+            crate::irq_off(5, self.pc, self.g(31) as u32, self.icount);
             std::panic::resume_unwind(Box::new(crate::RecRebuilt));
         }
     }
@@ -641,6 +737,7 @@ impl Cpu {
                     self.vblank_cb = Some(f);
                 }
                 if std::mem::take(&mut self.rec_unwind) {
+                    crate::irq_off(5, self.pc, self.g(31) as u32, self.icount);
                     std::panic::resume_unwind(Box::new(crate::RecRebuilt));
                 }
                 true
@@ -666,6 +763,20 @@ impl Cpu {
         self.poll_slow(n)
     }
 
+    /// DL_SLOW_HIST=1: says once who left the interrupts off when none was taken for ~1 s of game time.
+    #[cold]
+    fn irq_stuck(&self) {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let l = *crate::IRQ_OFF.lock().unwrap();
+        if self.icount.saturating_sub(l[0].3) > 300_000_000 && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("irq stuck: pc {:x} ra {:x} status {:x} cause {:x} epc {:x} lines {:?} icount {}", self.pc, self.r[31] as u32,
+                self.cp0[12], self.cp0[13], self.cp0[14], self.mem.irq_lines(), self.icount);
+            for (k, pc, ra, t) in l {
+                eprintln!("irq stuck:   off kind {k} pc {pc:x} ra {ra:x} icount {t}");
+            }
+        }
+    }
+
     /// False also when an interrupt did not return here (the caller checks the PC).
     #[inline(never)]
     fn poll_slow(&mut self, n: u64) -> bool {
@@ -685,6 +796,12 @@ impl Cpu {
                         return false;
                     }
                     continue;
+                }
+                if self.mem.irq_dirty {
+                    if *crate::SLOW_ON {
+                        self.irq_stuck();
+                    }
+                    self.mem.park();
                 }
             }
             return self.icount + n <= self.mem.due;
@@ -718,6 +835,8 @@ impl Cpu {
             if !i0 && !i1 {
                 self.cp0[13] &= !0xc00;
                 self.mem.clear_dirty();
+            } else if !Self::irq_taken(self.cp0[12], i0, i1) {
+                self.mem.park();
             }
         }
     }
@@ -738,6 +857,19 @@ impl Cpu {
             let why = if self.mem.irq_dirty { 1u32 } else if self.icount >= self.mem.due { 2 } else { 3 };
             *crate::SLOW_HIST.lock().unwrap().entry((self.pc, last, why)).or_insert(0) += 1;
         }
+        if *crate::SLOW_ON {
+            // 1 = a masked interrupt is waiting, 2 = an event is due now, 3 = one is due inside the block, 4 = neither
+            let why = if self.mem.irq_dirty { 1u32 } else if self.icount >= self.mem.due { 2 } else if self.icount + 64 > self.mem.due { 3 } else { 4 };
+            let from = (self.pc, self.icount);
+            let r = self.slow_run(last, brl);
+            *crate::SLOW_HIST.lock().unwrap().entry((from.0, last, why)).or_insert(0) += self.icount.saturating_sub(from.1);
+            return r;
+        }
+        self.slow_run(last, brl)
+    }
+
+    #[inline(always)]
+    fn slow_run(&mut self, last: u32, brl: u32) -> bool {
         loop {
             if self.stop.is_some() {
                 return false;
@@ -765,6 +897,7 @@ impl Cpu {
         let epc = self.cp0[14];
         while !(self.pc == epc && self.cp0[12] & 2 == 0) {
             if self.stop.is_some() || self.unwind_wait() {
+                crate::irq_off(7, self.pc, epc, self.icount);
                 return false;
             }
             self.step_rec_impl::<true>();
@@ -794,21 +927,23 @@ impl Cpu {
         }
         #[cfg(feature = "ee-trace")]
         let trace_start = crate::ee_trace::interpreter_steps();
-        let frame = if from_tail {
-            self.rec.as_ref().and_then(|table| table.gap_frame(t, &self.mem)).unwrap_or(0)
-        } else {
-            0
-        };
+        let body = if from_tail { self.rec.as_ref().and_then(|table| table.body_frame(t, &self.mem)) } else { None };
         let sp = self.r[29] as u32;
-        let up = sp.wrapping_add(frame);
+        let up = sp.wrapping_add(body.map_or(0, |b| b.0));
+        // `ra` may be an inner call's by now (a function cut in its middle): the function's own return address is in its frame.
+        let saved = body.and_then(|b| b.1).map(|o| (sp.wrapping_add(o) & 0x01ff_ffff) as usize);
+        let ret2 = saved.and_then(|a| self.mem.ram.get(a..a + 4)).map_or(ret, |b| u32::from_le_bytes(b.try_into().unwrap()));
+        let exl = self.cp0[12] & 2;
         // [PC] (speed) A compiled function (and the vblank poll heads) can only be entered at a control transfer: while the
         // pc just moved on by one word the table lookups of `step_rec_impl` cannot hit and are skipped.
         let mut transfer = true;
-        while !(self.pc == ret && (self.r[29] as u32 == sp || self.r[29] as u32 == up)) {
+        let mut steps = 0u64;
+        while !(self.pc == ret && (self.r[29] as u32 == sp || self.r[29] as u32 == up) || self.pc == ret2 && self.r[29] as u32 == up) {
             if self.stop.is_some() || self.unwind_wait() {
                 break;
             }
             let before = self.pc;
+            steps += 1;
             if transfer {
                 self.step_rec_impl::<true>();
             } else {
@@ -818,6 +953,19 @@ impl Cpu {
                 }
             }
             transfer = self.pc != before.wrapping_add(4);
+            if transfer && self.pc == ret && *crate::SLOW_ON && !matches!(self.r[29] as u32, s if s == sp || s == up) {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                    eprintln!("missed return: target {t:x} ret {ret:x} sp {:x} wanted {sp:x} icount {}", self.r[29] as u32, self.icount);
+                }
+            }
+        }
+        if self.cp0[12] & 2 != exl {
+            crate::irq_off(6, t, ret, self.icount);
+        }
+        if *crate::SLOW_ON {
+            // 0 = a call or tail into code without a compiled entry: target, return address, interpreter steps
+            *crate::SLOW_HIST.lock().unwrap().entry((t, ret, 0)).or_insert(0) += steps;
         }
         #[cfg(feature = "ee-trace")]
         if let Some(start) = trace_start {

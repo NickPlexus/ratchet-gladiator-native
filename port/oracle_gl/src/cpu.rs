@@ -338,6 +338,7 @@ impl Cpu {
         self.cp0[14] = if bd { self.pc.wrapping_sub(4) } else { self.pc };
         self.cp0[13] = (self.cp0[13] & !0x8000_007c) | if bd { 0x8000_0000 } else { 0 };
         self.cp0[12] |= 2;
+        crate::irq_off(2, self.pc, self.g(31) as u32, self.icount);
         self.pc = 0x8000_0200;
         self.npc = 0x8000_0204;
     }
@@ -774,6 +775,9 @@ impl Cpu {
                 if rd != 25 {
                     self.cp0[rd] = self.g(rt) as u32
                 }
+                if rd == 12 {
+                    self.mem.unpark();
+                }
             }
             8 => {
                 // CPCOND0: DMA always idle.
@@ -786,7 +790,10 @@ impl Cpu {
                 }
             }
             16 => match op & 0x3f {
-                0x38 => self.cp0[12] |= 0x1_0000,
+                0x38 => {
+                    self.cp0[12] |= 0x1_0000;
+                    self.mem.unpark();
+                }
                 0x39 => self.cp0[12] &= !0x1_0000,
                 0x18 => {
                     let t = if self.cp0[12] & 4 != 0 {

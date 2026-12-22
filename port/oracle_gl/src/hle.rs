@@ -21,6 +21,7 @@ impl Cpu {
             self.cp0[14] = pc;
             self.cp0[13] = (self.cp0[13] & !0x8000_007c) | 8 << 2;
             self.cp0[12] |= 2;
+            crate::irq_off(3, pc, self.g(31) as u32, self.icount);
             self.pc = 0x8000_0180;
             self.npc = 0x8000_0184;
             return;

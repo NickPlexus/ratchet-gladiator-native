@@ -534,7 +534,7 @@ TITLE_CODE = [(0x3c020000, 0xffff0000), (0x8c420000, 0xffff0000), (0x50400004, ~
               (0xac820034, ~0), (0x03e00008, ~0), (0x0000102d, ~0)]
 FE_WINDOW = None     # (lo, hi): the front end's text, the only place discover_holes looks for functions
 FE_DROP = {}         # entry -> what: functions that are not compiled
-if lvl >= FRONT_A:
+if lvl in (FRONT_A, FRONT_B):  # 21+ are real level overlays (co-op, multiplayer)
     if A.src != 'iso':
         sys.exit('--level 19/20 (front end) needs --src iso')
     _wlo, _whi_b, _whi_a = iso_front_window(_d)

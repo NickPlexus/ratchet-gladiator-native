@@ -96,6 +96,17 @@ pub fn prepare(iso: &mut std::fs::File) {
     st.block = Some(block.to_vec());
 }
 
+/// The font containers of the block in RAM (64-aligned, 16-entry alpha ramp at +0x110) while the game's language is Russian.
+pub fn containers(ram: &[u8]) -> Vec<u32> {
+    const LANG: usize = 0x17_1e75;
+    const LEN: u32 = 0x3_5640;
+    const RAMP: [u32; 4] = [0x0080_8080, 0x0880_8080, 0x1180_8080, 0x1980_8080];
+    if ram.len() < 0x20_0000 || ram[LANG] != 6 || !ram[BLOCK as usize..].starts_with(MAGIC) {
+        return Vec::new();
+    }
+    (BLOCK..BLOCK + LEN).step_by(64).filter(|&a| (0..4).all(|j| word(ram, a + 0x110 + 4 * j) == RAMP[j as usize])).collect()
+}
+
 /// Once per field: patch the font hook cave and keep the block in place (after `prepare`).
 pub fn field(ram: &mut [u8], iso: Option<&mut std::fs::File>) {
     if crate::ver::disc() != crate::ver::Disc::Gladiator || ram.len() < 0x20_0000 {
