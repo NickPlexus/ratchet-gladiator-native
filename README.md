@@ -162,7 +162,7 @@ To try another build, install it into a fresh folder. Saves stay where they are.
 ## 🐞 Known issues
 
 - **Split-screen:** the lower Station view can lose geometry or HUD between frames; the P2 vendor prompt may show without text. Co-op beyond Station needs more testing.
-- **Performance:** busy scenes can drop below 60 FPS even on the recommended PC. Shaar can freeze for 1–2 seconds at some points; the cause is being investigated.
+- **Performance:** busy scenes can drop below 60 FPS even on the recommended PC. Shaar is the heaviest place measured so far: the picture can drop to 25–35 FPS there, with brief dips in game speed.
 - **Sound:** short dropouts or crackle can be heard now and then.
 - **Menus and subtitles:** some overlay clipping and subtitle timing issues remain.
 
