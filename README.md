@@ -160,14 +160,6 @@ To try another build, install it into a fresh folder. Saves stay where they are.
 
 ## 🐞 Known issues
 
-Being fixed now:
-
-- **Objects at the sides flicker or get clipped in some in-engine cutscenes**, such as the arrival on Torval. Gameplay uses the wide view; some cutscene cameras still cull as if the screen were 4:3.
-- **Wide screens and menus:** the weapon menu is stretched for the first seconds after it opens; the full map and the minimap are not adapted to widescreen yet.
-- **Robot rails** have not been rechecked after the glass fix and may still disappear at some camera angles.
-
-Also open:
-
 - **Split-screen:** the lower Station view can lose geometry or HUD between frames; the P2 vendor prompt may show without text. Co-op beyond Station needs more testing.
 - **Performance:** busy scenes can drop below 60 FPS even on the recommended PC, and the first appearance of a new effect can stutter. Profiling and a shader cache are next.
 - **Menus and subtitles:** some overlay clipping and subtitle timing issues remain.
