@@ -370,6 +370,8 @@ pub fn raster(g: &mut Gs, f: &Field) {
     let last1 = f.segs.iter().rposition(|s| s.1 == 1).map(|x| x as i64).unwrap_or(-1);
     if let Some(capture) = g.capture.as_mut() {
         capture.hud_start = None;
+        capture.field_start = capture.prims.len();
+        capture.path1.clear();
     }
     let mut dl = f.downloads.iter();
     for (i, seg) in f.segs.iter().enumerate() {
@@ -388,7 +390,24 @@ pub fn raster(g: &mut Gs, f: &Field) {
         let end = f.segs.get(i + 1).map(|s| s.0 as usize).unwrap_or(f.qs.len());
         g.path = seg.1;
         g.prog = seg.2;
+        let before = g.capture.as_ref().map(|c| c.prims.len());
         g.gif_slice(&f.qs[seg.0 as usize..end]);
+        if let (1, Some(b), Some(c)) = (seg.1, before, g.capture.as_mut()) {
+            let n = c.prims.len();
+            match c.path1.last_mut() {
+                _ if n <= b => {}
+                Some(r) if r.1 == b => r.1 = n,
+                _ => c.path1.push((b, n)),
+            }
+        }
+    }
+    // A slow frame cut by the vblank right after a PATH1 segment (its rest comes next field) still drew a world: its HUD
+    // is empty. With None the whole field counted as 2D and the HUD rule moved pieces of the world (co-op 33 under load:
+    // light vertical strips, HUD text torn apart).
+    if last1 >= 0 && last1 as usize + 1 == f.segs.len() {
+        if let Some(c) = g.capture.as_mut() {
+            c.hud_start = Some(c.prims.len());
+        }
     }
 }
 

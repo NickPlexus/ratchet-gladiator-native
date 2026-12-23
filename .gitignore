@@ -10,3 +10,7 @@ dl-play.err
 dl-play.pad
 saves/
 __pycache__/
+dl-play.pad2
+dl-play.log.*
+dl-play.pad.*
+dl-play.pad2.*

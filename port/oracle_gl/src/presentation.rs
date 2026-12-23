@@ -13,6 +13,20 @@ pub fn pal_vox_loader_wait(cpu: &Cpu) -> bool {
         && crate::rec::hash(&cpu.mem, 0x634a08, 0x634a90) == LOADER_HASH
 }
 
+/// The game thread polls in sceGsSyncV (0x138d70) for the vblank: its frame is drawn (Gladiator; false otherwise).
+pub fn in_vsync_wait(cpu: &Cpu) -> bool {
+    let (offset, ra) = match cpu.pc {
+        0x127070..=0x127088 if cpu.pc & 3 == 0 => (0u32, 0x138d9cu64),
+        0x127110..=0x127128 if cpu.pc & 3 == 0 => (0x10, 0x138dd8u64),
+        _ => return false,
+    };
+    let sp = cpu.g(29) as u32;
+    crate::ver::disc() == Disc::Gladiator
+        && sp.checked_add(offset).filter(|&a| a < 0x0200_0000 - 8).is_some_and(|a| {
+            cpu.mem.ram.get(a as usize..a as usize + 8).is_some_and(|b| u64::from_le_bytes(b.try_into().unwrap()) == ra)
+        })
+}
+
 fn matches_wait(ram: &[u8], disc: Disc, pc: u32, sp: u32) -> bool {
     if disc != Disc::Gladiator || ram.get(0x21de98) != Some(&1) || sp & 15 != 0 {
         return false;

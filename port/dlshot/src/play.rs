@@ -13,6 +13,7 @@ mod gamepad;
 mod prof;
 mod cutscene_hold;
 mod audio_rate;
+mod dbg_menu;
 
 use ee_oracle::cpu::Cpu;
 use gsfull::crtc::Crtc;
@@ -115,6 +116,50 @@ fn debug_pokes_and_dumps(cpu: &mut Cpu) {
             eprintln!("DL_RAMDUMP_LEVEL: level {l} RAM written at field {n}");
         }
     }
+}
+
+/// Two-player split screen (co-op 21..35, multiplayer 41..74): the game draws each view in a 4:3 box with decorative
+/// panels beside it; its split table (0x50 bytes, once in every level overlay) is rewritten so both views span the full
+/// width. Written when the table holds its original bytes, i.e. once per overlay load (the overlay brings them back).
+/// The 3-4 player layouts use other entries. DL_COOP_WIDE=0: as the game draws it. (The old launcher poke also set
+/// 0x1f02cc = 1: the game leaves it 0 and it changed no pixel of the split view, so it is not written.)
+fn coop_wide_split(cpu: &mut Cpu) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("DL_COOP_WIDE").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let level = cpu.mem.ram[0x21de98];
+    let at = match level {
+        21 => 0x3b6780,
+        22 => 0x3af350,
+        24 => 0x3ae7c0,
+        25 => 0x3b0900,
+        26 => 0x3ae180,
+        27 => 0x3ae6c0,
+        28 => 0x3ae4c0,
+        30 => 0x3af940,
+        31 => 0x3ada00,
+        33 => 0x3af600,
+        34 => 0x3afd80,
+        35 => 0x3b4060,
+        41..=74 => 0x3911b0,
+        _ => return,
+    };
+    const ORIGINAL: [u8; 0x50] = [
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3f,
+        0x00, 0x00, 0x30, 0x3f, 0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x20, 0xbe, 0x00, 0x00, 0x80, 0xbe,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb0, 0x3f, 0x00, 0x00, 0xa0, 0x3e, 0x00, 0x00, 0x80, 0x3f,
+        0x00, 0x00, 0x00, 0x3f, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x30, 0x3f, 0x00, 0x00, 0x00, 0x3f,
+        0x00, 0x00, 0x20, 0x3e, 0x00, 0x00, 0x80, 0x3e, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb0, 0x3f,
+    ];
+    let t = &mut cpu.mem.ram[at..at + 0x50];
+    if *t != ORIGINAL {
+        return;
+    }
+    for (off, v) in [(0x04, 1.0f32), (0x10, 1.0), (0x18, 0.0), (0x24, 2.0), (0x28, 0.0), (0x38, 1.0), (0x40, 0.0), (0x4c, 2.0)] {
+        t[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    eprintln!("coop: full-width split table at {at:#x} (level {level})");
 }
 
 fn mouse_axis(d: f32) -> f32 {
@@ -613,6 +658,48 @@ fn scale_draw_dist(ram: &mut [u8], k: f32, dd: &mut std::collections::HashMap<u3
     }
 }
 
+/// A frame cut by the vblank (the game ran late, co-op under load): the game draws into the main target (0xf4) and
+/// copies the finished picture into the buffer the CRTC shows (DISPFB 0) after its vsync wait, so a PS2 keeps showing
+/// the previous whole frame. We show the main target: a field that ends with a world pass and no HUD after it (the
+/// last segment is PATH1, `hud_start` at the end) stopped mid-frame, and P2's half showed half-drawn, without its HUD
+/// and from another camera. Such a field is not presented and the last picture stays. A whole frame always ends with
+/// its HUD, so nothing is held at full speed. Two-player levels only (co-op 21..35, multiplayer 41..74), at most 6
+/// fields in a row. DL_HOLD_TORN=0: off.
+fn torn_capture(cap: &gsfull::gs::Capture, level: u32) -> bool {
+    use std::sync::atomic::AtomicU32;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static HELD: AtomicU32 = AtomicU32::new(0);
+    if !*ON.get_or_init(|| std::env::var_os("DL_HOLD_TORN").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    let torn = matches!(level, 21..=35 | 41..=74) && cap.prims.len() > cap.field_start && cap.hud_start == Some(cap.prims.len());
+    if !torn {
+        HELD.store(0, Relaxed);
+        return false;
+    }
+    let held = HELD.fetch_add(1, Relaxed) < 6;
+    if held && std::env::var_os("DL_DISP_LOG").is_some() {
+        eprintln!("torn: field {} held ({} prims, field from {})", cap.seq, cap.prims.len(), cap.field_start);
+    }
+    held
+}
+
+/// Renames path to path.1, path.1 to path.2 and so on; path.{keep} is replaced (only these names are touched).
+fn keep_previous(path: &std::path::Path, keep: u32) {
+    if !path.exists() {
+        return;
+    }
+    let nth = |i: u32| {
+        let mut s = path.as_os_str().to_owned();
+        s.push(format!(".{i}"));
+        std::path::PathBuf::from(s)
+    };
+    for i in (1..keep).rev() {
+        let _ = std::fs::rename(nth(i), nth(i + 1));
+    }
+    let _ = std::fs::rename(path, nth(1));
+}
+
 fn pad_report(buttons: u16, sticks: [u8; 4]) -> [u8; 18] {
     let nb = !buttons;
     let mut r = [0u8; 18];
@@ -1102,7 +1189,8 @@ fn run() -> std::process::ExitCode {
                     // every GS draw and readback against the real, changing render targets.
                     let hold_present = hold_enabled && !first && cutscene_hold.update(
                         cap.seq, &cutscene_hold::inspect(&cap), Instant::now());
-                    let suppress_present = (cap.suppress_present && !first) || hold_present;
+                    let torn = !first && torn_capture(&cap, CUR_LEVEL.load(Relaxed));
+                    let suppress_present = (cap.suppress_present && !first) || hold_present || torn;
                     h.hero = if prepared.is_some() {
                         hero
                     } else {
@@ -1164,6 +1252,10 @@ fn run() -> std::process::ExitCode {
                     if let Some((text, _)) = notice.filter(|n| Instant::now() < n.1) {
                         h.osd_show = true;
                         h.osd = Some(hw::osd::render(&[(text.to_string(), [255.0, 220.0, 120.0])], (ch / 360).clamp(1, 4)));
+                    }
+                    if let Some(lines) = dbg_menu::overlay() {
+                        h.osd_show = true;
+                        h.osd = Some(hw::osd::render(&lines, (ch / 360).clamp(1, 4)));
                     }
                     if window_size != (cw, ch) {
                         window_size = (cw, ch);
@@ -1276,6 +1368,13 @@ fn run() -> std::process::ExitCode {
     let (mut lmb_was, mut swallow_lmb) = (false, false);
     let mut next = Instant::now();
     let log_path = std::env::var_os("DL_PLAY_LOG").unwrap_or_else(|| "dl-play.log".into());
+    // Live play: the game restarts dl-play itself on a level change (LoadExecPS2), and the new process would overwrite
+    // the previous part's log and input record; keep the last 5 of each as <name>.1 (newest) .. <name>.5.
+    if std::env::var_os("DL_PADLOG").is_none() {
+        for p in [log_path.clone(), "dl-play.pad".into(), "dl-play.pad2".into()] {
+            keep_previous(std::path::Path::new(&p), 5);
+        }
+    }
     // the log's last ~10 minutes also stay in memory for a graphics report (gpu_check.rs)
     let mut log = hw::gpu_check::Tee::new(std::fs::File::create(&log_path).expect("log"));
     let pad_replay = std::env::var_os("DL_PADLOG").map(|path| {
@@ -1284,6 +1383,24 @@ fn run() -> std::process::ExitCode {
         data
     });
     let mut padlog = pad_replay.is_none().then(|| std::io::BufWriter::new(std::fs::File::create("dl-play.pad").expect("pad log")));
+    // P2's input, same 18-byte reports per field, all zero = no device in port 1 (a real report never is: idle is ff ff ..).
+    // Replay: DL_PADLOG2=file, or <DL_PADLOG>2 next to the P1 record when it exists (DL_PADLOG2=0: none).
+    let mut padlog2 = pad_replay.is_none().then(|| std::io::BufWriter::new(std::fs::File::create("dl-play.pad2").expect("pad log 2")));
+    let pad_replay2 = std::env::var_os("DL_PADLOG").and_then(|p1| {
+        let path = match std::env::var_os("DL_PADLOG2") {
+            Some(v) if v == "0" => return None,
+            Some(v) => std::path::PathBuf::from(v),
+            None => {
+                let mut p = p1;
+                p.push("2");
+                std::path::PathBuf::from(p)
+            }
+        };
+        let data = std::fs::read(&path).ok()?;
+        assert!(data.len() % 18 == 0, "invalid P2 pad replay length");
+        eprintln!("P2 replay: {} ({} fields)", path.display(), data.len() / 18);
+        Some(data)
+    });
     // Co-op input stays out of the 18-byte P1 replay (a replay has no P2 track, so P2 is absent there).
     let coop = match std::env::var("DL_COOP_INPUT").as_deref() {
         Ok("kbpad") => Coop::KbPad,
@@ -1298,6 +1415,10 @@ fn run() -> std::process::ExitCode {
     eprintln!("coop mode: {} (DL_COOP_TEST_KEYS={})", match coop { Coop::Solo => "solo", Coop::KbPad => "kbpad", Coop::Pads => "pads", Coop::AutoL21 => "auto-l21" }, coop_test_keys as u8);
     let (mut field, t_start, mut t_last) = (0u64, Instant::now(), 0f64);
     let mut p2_left_prev: Option<[u8; 2]> = None;
+    let disp_log: Option<(u64, u64)> = std::env::var("DL_DISP_LOG").ok().and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+    });
     // per-window timing (the log line every 60 fields): game code between vblanks, blocked on the send into the
     // VU1 stage, the pacing sleep; and the VU1 / GS stages' work over the same window (deltas of their counters)
     let (mut cb_end, mut w_ee, mut w_send, mut w_sleep) = (Instant::now(), 0f64, 0f64, 0f64);
@@ -1359,6 +1480,8 @@ fn run() -> std::process::ExitCode {
         }
         w_ee += cb_end.elapsed().as_secs_f64();
         debug_pokes_and_dumps(cpu);
+        dbg_menu::field(cpu);
+        coop_wide_split(cpu);
         if draw_dist != 1.0 && draw_dist > 0.0 && ee_oracle::ver::disc() == ee_oracle::ver::Disc::Gladiator {
             scale_draw_dist(&mut cpu.mem.ram, draw_dist, &mut draw_dist_seen);
         }
@@ -1413,6 +1536,15 @@ fn run() -> std::process::ExitCode {
                         q.pop_front();
                     }
                 }
+            }
+        }
+        let torn = !ee_oracle::presentation::in_vsync_wait(cpu);
+        // DL_DISP_LOG=a,b: which buffers the CRTC shows (DISPFB1/2 FBP, PMODE), the guest PC and whether the game is still
+        // drawing (not in its vsync wait) on fields a..b
+        if let Some((a, b)) = disp_log {
+            if field >= a && field < b {
+                let c = Crtc::from_regs(&cpu.mem.gs);
+                eprintln!("disp field {field}: pmode {:x} dispfb1 {:x} dispfb2 {:x} main {:x} pc {:08x} drawing {torn}", c.pmode & 3, c.dispfb[0] & 0x1ff, c.dispfb[1] & 0x1ff, gsfull::video_main_fbp(), cpu.pc);
             }
         }
         let _ = ftx.send(FieldIn {
@@ -1548,6 +1680,8 @@ fn run() -> std::process::ExitCode {
             }
             inp.buttons = now | held;
         }
+        // F7 debug menu (DL_DBG_MENU=1): while open it takes the keys and the game gets a neutral pad
+        let menu_open = pad_replay.is_none() && dbg_menu::input(win.is_key_down(Key::F7), &mut inp.buttons, &mut inp.sticks);
         if pad_replay.is_none() {
             let start_sent = inp.buttons & 0x800 != 0;
             let next_capture = mouse_capture_after_start(captured, start_was, start_sent, win.is_active());
@@ -1585,11 +1719,21 @@ fn run() -> std::process::ExitCode {
             }
         }
         cpu.pad2 = p2_pad.map(|p| pad_report(p.buttons, p.sticks));
+        if menu_open {
+            cpu.pad2 = cpu.pad2.map(|_| pad_report(0, [0x80; 4]));
+        }
+        if let Some(data) = pad_replay2.as_ref() {
+            let start = field as usize * 18;
+            cpu.pad2 = data.get(start..start + 18).and_then(|r| <[u8; 18]>::try_from(r).ok()).filter(|r| r.iter().any(|&b| b != 0));
+        }
         // input record (replayable headless: dl-shot DL_PADLOG=dl-play.pad) + a status line every 60 fields
         {
             use std::io::Write;
             if let Some(padlog) = padlog.as_mut() {
                 let _ = padlog.write_all(&rep);
+            }
+            if let Some(padlog2) = padlog2.as_mut() {
+                let _ = padlog2.write_all(&cpu.pad2.unwrap_or([0; 18]));
             }
             field += 1;
             #[cfg(feature = "ee-trace")]

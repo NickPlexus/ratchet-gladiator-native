@@ -103,6 +103,9 @@ pub struct Capture {
     pub prims: Vec<(u8, [Vtx; 3], u32)>,
     /// First prim of the last field's HUD (drawn after its last PATH1 segment); None: no world drawn in that field.
     pub hud_start: Option<usize>,
+    /// First prim of the last field and the prim ranges its PATH1 segments drew (VU1: the world, a menu's 3D models)
+    pub field_start: usize,
+    pub path1: Vec<(usize, usize)>,
     /// The game's open menu screen (FieldIn::ui); None: not known
     pub ui: Option<u32>,
     /// Textures decoded for this field. A negative state index means no decoded texture.
@@ -125,6 +128,8 @@ impl Capture {
         self.states.clear();
         self.prims.clear();
         self.hud_start = None;
+        self.field_start = 0;
+        self.path1.clear();
         self.ui = None;
         self.textures.clear();
         self.state_tex.clear();

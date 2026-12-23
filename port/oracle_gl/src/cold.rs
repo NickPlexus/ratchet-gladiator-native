@@ -145,6 +145,15 @@ pub struct Kernel {
     /// smallest ones instead. DL_TIE_SPLIT=0: off.
     pub rules_tiesplit: HashSet<u32>,
     pub tie_busy: bool,
+    /// `hudrect PC`: the level's HUD box function (a0..a3 <- x0, x1, y0, y1 px: box * HUD size + the split view's offset).
+    /// It scales the view's y offset by a fixed 448 (PAL) instead of the HUD height (416 on the NTSC path), so in the lower
+    /// split view the radar map (its quad and scissor) sat 16 lines below its mask and bezel (`hud_rect`). DL_HUDRECT=0: off.
+    pub rules_hudrect: HashSet<u32>,
+    /// `hudclip PC`: the level's HUD scissor function (the same box sum); it scales the view's y offset by a float it loads
+    /// (+0x94 / +0x98) that holds 448 on the NTSC path too: the lower view's radar map scissor and its markers' clip started
+    /// 16 lines low (`hud_clip`). DL_HUDRECT=0: off (both rules).
+    pub rules_hudclip: HashSet<u32>,
+    pub hudrect_busy: bool,
     /// horplus is running the camera function itself (its nested entry runs plain)
     pub horplus_busy: bool,
     /// Wide view (DL_WIDEVIEW, on by default): +0xb0 stays wide after the camera function. Recent (game value, wide value)
@@ -247,6 +256,12 @@ pub fn read_hooks(t: &str, k: &mut Kernel, hooked: &mut [bool]) {
             }
             "tiesplit" => {
                 k.rules_tiesplit.insert(pc);
+            }
+            "hudrect" => {
+                k.rules_hudrect.insert(pc);
+            }
+            "hudclip" => {
+                k.rules_hudclip.insert(pc);
             }
             "horplus" => {
                 k.rules_horplus.insert(pc, (h(w[2]), h(w[3])));
@@ -653,6 +668,30 @@ pub fn stub(c: &mut Cpu, pc: u32) -> bool {
         }
         return true;
     }
+    if k.rules_hudrect.contains(&pc) && !k.hudrect_busy && hudrect_on() && guard_ok(c, &k, pc) && c.mem.fetch(pc + 0x98) == 0x3c01_43e0 {
+        k.hudrect_busy = true;
+        c.cold = Some(k);
+        hud_rect(c, pc);
+        if let Some(k) = c.cold.as_mut() {
+            k.hudrect_busy = false;
+        }
+        return true;
+    }
+    if k.rules_hudclip.contains(&pc)
+        && !k.hudrect_busy
+        && hudrect_on()
+        && guard_ok(c, &k, pc)
+        && c.mem.fetch(pc + 0x7c) >> 16 == 0xc428
+        && c.mem.fetch(pc + 0x98) >> 16 == 0xc424
+    {
+        k.hudrect_busy = true;
+        c.cold = Some(k);
+        hud_clip(c, pc);
+        if let Some(k) = c.cold.as_mut() {
+            k.hudrect_busy = false;
+        }
+        return true;
+    }
     if k.rules_movie.contains(&pc) && guard_ok(c, &k, pc) {
         // These run the game's own 2D drawers: the kernel must be in place for their syscalls and interrupts.
         c.cold = Some(k);
@@ -677,6 +716,77 @@ pub fn stub(c: &mut Cpu, pc: u32) -> bool {
 fn tie_split_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DL_TIE_SPLIT").is_none_or(|v| v != "0"))
+}
+
+fn hudrect_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DL_HUDRECT").is_none_or(|v| v != "0"))
+}
+
+/// `hudrect` (see `rules_hudrect`): runs the box function, then moves y0 / y1 of a view below the top by the game's offset
+/// (fraction * 448) minus fraction * the HUD height. The offset alone comes from a first run with the HUD height (the float
+/// the function loads with its own `lui` / `lwc1` at +0xe0 / +0xe4) set to 0. Top views and the single player: offset 0,
+/// the game's result untouched.
+fn hud_rect(c: &mut Cpu, pc: u32) {
+    let ra = c.g(31) as u32;
+    let args: [u64; 4] = [4, 5, 6, 7].map(|r| c.g(r));
+    let hat = (c.mem.fetch(pc + 0xe0) << 16).wrapping_add(c.mem.fetch(pc + 0xe4) as u16 as i16 as i32 as u32);
+    let h = f32::from_bits(c.mem.rd32(hat));
+    let mut off = 0;
+    if h > 0.0 && h != 448.0 {
+        // no interrupt handler while the HUD height reads 0
+        let eie = c.cp0[12] & 0x1_0000;
+        c.cp0[12] &= !0x1_0000;
+        c.mem.wr32(hat, 0);
+        let back = crate::hs::call(c, pc, ra);
+        c.mem.wr32(hat, h.to_bits());
+        c.cp0[12] |= eie;
+        if !back {
+            return;
+        }
+        off = c.mem.rd32(args[2] as u32) as i32;
+        for (r, v) in [4, 5, 6, 7].into_iter().zip(args) {
+            c.s(r, v);
+        }
+        c.s(31, ra as u64);
+    }
+    if !crate::hs::call(c, pc, ra) {
+        return;
+    }
+    let d = hudrect_shift(off, h);
+    if d != 0 {
+        for p in [args[2] as u32, args[3] as u32] {
+            let v = c.mem.rd32(p) as i32;
+            c.mem.wr32(p, v.wrapping_sub(d) as u32);
+        }
+    }
+}
+
+/// `hudclip` (see `rules_hudclip`): runs the scissor function with the view-offset height it loads (`lui` / `lwc1` at
+/// +0x94 / +0x98) set to the HUD height it loads (+0x78 / +0x7c) for the call, then puts the game's value back.
+fn hud_clip(c: &mut Cpu, pc: u32) {
+    let ra = c.g(31) as u32;
+    let at = |c: &mut Cpu, o: u32| (c.mem.fetch(pc + o) << 16).wrapping_add(c.mem.fetch(pc + o + 4) as u16 as i16 as i32 as u32);
+    let (hat, vat) = (at(c, 0x78), at(c, 0x94));
+    let (h, v) = (c.mem.rd32(hat), c.mem.rd32(vat));
+    if f32::from_bits(h) <= 0.0 || h == v {
+        crate::hs::call(c, pc, ra);
+        return;
+    }
+    let eie = c.cp0[12] & 0x1_0000;
+    c.cp0[12] &= !0x1_0000;
+    c.mem.wr32(vat, h);
+    crate::hs::call(c, pc, ra);
+    c.mem.wr32(vat, v);
+    c.cp0[12] |= eie;
+}
+
+/// Lines to move a box up: the game's view offset `off` (fraction * 448) minus fraction * the HUD height `h`.
+fn hudrect_shift(off: i32, h: f32) -> i32 {
+    if off <= 0 || h <= 0.0 {
+        return 0;
+    }
+    off - (off as f32 * h / 448.0).round() as i32
 }
 
 /// The guard of the rules at `pc` holds (or there is none): this level's code is loaded there.
@@ -1005,13 +1115,11 @@ fn stub_k(c: &mut Cpu, k: &mut Kernel, pc: u32) -> bool {
             }
         }
         if let Some(&ad) = k.rules_hudmesh.get(&pc) {
-            let h = c.mem.rd32(ad) as i32;
-            if h > 0 && h != 448 {
-                let s = h as f32 / 448.0;
+            // the view struct: width at ad - 4, height at ad
+            let (w, h) = (c.mem.rd32(ad.wrapping_sub(4)) as i32, c.mem.rd32(ad) as i32);
+            if let Some((s, x, y)) = hudmesh_adjust(w, h, c.g(5) as i32 as i64, c.g(6) as i32 as i64) {
                 c.f[13] = (f32::from_bits(c.f[13]) * s).to_bits();
-                let bias = (4096.0 * (1.0 - s)).round() as i64;
-                let y = c.g(6) as i32 as i64;
-                let y = if y >= 2048 { y + bias } else if y <= -2048 { y - bias } else { y };
+                c.s(5, x as u64);
                 c.s(6, y as u64);
             }
         }
@@ -1750,5 +1858,70 @@ mod tests {
         for s in ["", "xx", "32", "-1", "1.5", "english2"] {
             assert_eq!(parse_language(s), None, "{s}");
         }
+    }
+}
+
+/// `hudmesh` (see `rules_hudmesh`): for a view `w` x `h` and the mesh origin `x`, `y` (px), the y scale factor and the
+/// new origin; None: nothing to change (the 448-line PAL screen).
+/// Split screen (DL_HUDMESH_SPLIT=0: off): each view reports its own height (208, half of 416), but the origins passed in
+/// follow the whole screen (the radar bezel's y is the single-player 2988 in both halves), so the full height is used.
+/// The 2-player views are widened from the game's 352 px to 512 (play.rs coop_wide_split); the game scales a far x origin
+/// (the radar bezel: x >= 2048, relying on the 4096 px GS wrap) with the view width, wrap included (5189 instead of
+/// 3328 at 512 px), so the wrap is brought back to 4096.
+fn hudmesh_adjust(w: i32, h: i32, x: i64, y: i64) -> Option<(f32, i64, i64)> {
+    static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let split = h > 0 && h <= 224 && *SPLIT.get_or_init(|| std::env::var_os("DL_HUDMESH_SPLIT").is_none_or(|v| v != "0"));
+    let h = if split { h * 2 } else { h };
+    if h <= 0 || h == 448 {
+        return None;
+    }
+    let far = |v: i64, bias: i64| if v >= 2048 { v + bias } else if v <= -2048 { v - bias } else { v };
+    let s = h as f32 / 448.0;
+    let y = far(y, (4096.0 * (1.0 - s)).round() as i64);
+    let x = if split && w > 352 { far(x, -(4096.0 * (w as f32 / 352.0 - 1.0)).round() as i64) } else { x };
+    Some((s, x, y))
+}
+
+#[cfg(test)]
+mod hudrect_tests {
+    use super::hudrect_shift;
+
+    #[test]
+    fn lower_view_offset_follows_the_hud_height() {
+        // co-op 28, field 2500: the lower view (fraction 0.5) got 224 (0.5 * 448); its view starts at 208 on the NTSC path
+        assert_eq!(hudrect_shift(224, 416.0), 16);
+        // the top view and the single player: no offset, nothing moves
+        assert_eq!(hudrect_shift(0, 416.0), 0);
+        // PAL: the game's own height
+        assert_eq!(hudrect_shift(224, 448.0), 0);
+    }
+}
+
+#[cfg(test)]
+mod hudmesh_tests {
+    use super::hudmesh_adjust;
+
+    #[test]
+    fn single_player_radar_bezel_as_before() {
+        // NTSC path, 512 x 416: y scale 416/448 and the y wrap kept unscaled (+293); x untouched
+        let (s, x, y) = hudmesh_adjust(512, 416, 3328, 2988).unwrap();
+        assert!((s - 416.0 / 448.0).abs() < 1e-6);
+        assert_eq!((x, y), (3328, 3281));
+        assert_eq!(hudmesh_adjust(512, 416, 40, 100).map(|r| (r.1, r.2)), Some((40, 100)));
+        assert!(hudmesh_adjust(512, 448, 3328, 3218).is_none());
+    }
+
+    #[test]
+    fn split_view_uses_the_whole_screen() {
+        // co-op 28, field 2500: both views 208 lines, widened to 512 px; the bezel lands where the single player's does
+        let (s, x, y) = hudmesh_adjust(512, 208, 5189, 2988).unwrap();
+        assert!((s - 416.0 / 448.0).abs() < 1e-6);
+        assert_eq!((x, y), (3327, 3281));
+        // the game's own 352 px views (DL_COOP_WIDE=0): x as the game passes it
+        assert_eq!(hudmesh_adjust(352, 208, 3567, 2988).map(|r| (r.1, r.2)), Some((3567, 3281)));
+        // near origins are not moved
+        assert_eq!(hudmesh_adjust(512, 208, 65, 201).map(|r| (r.1, r.2)), Some((65, 201)));
+        // PAL split (224 lines): no change
+        assert!(hudmesh_adjust(352, 224, 3567, 3218).is_none());
     }
 }

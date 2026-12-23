@@ -41,6 +41,91 @@ hudmesh 60e988 1d3fc4
 guard 5a7ce0 5a7ce0 70 bab7e0a1
 hudmesh 5a7ce0 1d3fc4
 
+# HUD box (cold.rs hudrect): box * HUD size + the split view's offset, but the offset's y is scaled by a fixed 448 (PAL),
+# not by the HUD height (416 on the NTSC path): the lower co-op/multiplayer view's radar map and its scissor sat 16 lines
+# below the map mask and the bezel. The function per level overlay (FNV over its first 0x40 bytes; levels 21..35 run the
+# code of 1..15, 41..74 share one). DL_HUDRECT=0: off.
+# 01/21
+guard 65bba8 65bba8 40 2f5524ac
+hudrect 65bba8
+# 02/22
+guard 60b558 60b558 40 22dfb1cd
+hudrect 60b558
+# 04/24
+guard 60b268 60b268 40 4de3f64a
+hudrect 60b268
+# 05/25
+guard 631ba8 631ba8 40 a55b0fbe
+hudrect 631ba8
+# 06/26
+guard 6036d8 6036d8 40 f0b772d7
+hudrect 6036d8
+# 07/27
+guard 5f6530 5f6530 40 f0b772d7
+hudrect 5f6530
+# 08/28
+guard 60e480 60e480 40 87803457
+hudrect 60e480
+# 10/30
+guard 618d78 618d78 40 af597818
+hudrect 618d78
+# 11/31
+guard 605ba0 605ba0 40 a0a70aca
+hudrect 605ba0
+# 13/33
+guard 61f468 61f468 40 af597818
+hudrect 61f468
+# 14/34
+guard 6190b8 6190b8 40 22dfb1cd
+hudrect 6190b8
+# 15/35
+guard 6297f8 6297f8 40 a0a70aca
+hudrect 6297f8
+# 41..74
+guard 5c27a8 5c27a8 40 22dfb1cd
+hudrect 5c27a8
+# HUD scissor (cold.rs hudclip), 0x258 before the box function: the same sum with the view offset's height loaded from
+# a float that holds 448 on the NTSC path too (the map scissor and the markers' clip of the lower view started 16 lines low).
+# 01/21
+guard 65b950 65b950 40 20232d29
+hudclip 65b950
+# 02/22
+guard 60b300 60b300 40 130a63c2
+hudclip 60b300
+# 04/24
+guard 60b010 60b010 40 e1e460a8
+hudclip 60b010
+# 05/25
+guard 631950 631950 40 4c602f2a
+hudclip 631950
+# 06/26
+guard 603480 603480 40 06629db4
+hudclip 603480
+# 07/27
+guard 5f62d8 5f62d8 40 f0f2f8d0
+hudclip 5f62d8
+# 08/28
+guard 60e228 60e228 40 33eb4b73
+hudclip 60e228
+# 10/30
+guard 618b20 618b20 40 a28adf9d
+hudclip 618b20
+# 11/31
+guard 605948 605948 40 259fb05c
+hudclip 605948
+# 13/33
+guard 61f210 61f210 40 d95223ca
+hudclip 61f210
+# 14/34
+guard 618e60 618e60 40 8b1e140c
+hudclip 618e60
+# 15/35
+guard 6295a0 6295a0 40 4d7dd139
+hudclip 6295a0
+# 41..74
+guard 5c2550 5c2550 40 c34cd8d5
+hudclip 5c2550
+
 # In-engine scene sequencer (Vox broadcasts etc.): the scene length (+0x80) is authored in 50 Hz frames while voice and
 # animation run on real time, so on the NTSC path the scene ended at 83%. scenetick (cold.rs) holds the scene frame counter
 # +0x74 on 1 of 6 frames at 60 Hz (50 / tick rate in general). The page frame +0x78 is held the same way and the page

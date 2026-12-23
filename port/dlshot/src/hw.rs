@@ -266,14 +266,24 @@ struct HudEdges {
     start: usize,
     k: f32,
     anchor: Vec<f32>,
+    /// a menu's 3D model: moved by this x (GS pixels) instead of narrowed toward its anchor; NaN: not a model
+    shift: Vec<f32>,
     /// the field is a menu narrowed to a centred 4:3 box (the target width `w`)
     menu: bool,
     w: f32,
+    /// split screen: the upper player's HUD, drawn between the two worlds (before `start`): (its first prim, anchors)
+    split: Option<(usize, Vec<f32>)>,
 }
 
 impl HudEdges {
     fn anchor(&self, pi: usize) -> Option<f32> {
+        if pi < self.start {
+            return self.split.as_ref().and_then(|(s, a)| pi.checked_sub(*s).and_then(|i| a.get(i))).copied().filter(|a| !a.is_nan());
+        }
         pi.checked_sub(self.start).and_then(|i| self.anchor.get(i)).copied().filter(|a| !a.is_nan())
+    }
+    fn shift(&self, pi: usize) -> Option<f32> {
+        pi.checked_sub(self.start).and_then(|i| self.shift.get(i)).copied().filter(|a| !a.is_nan())
     }
 }
 
@@ -338,25 +348,21 @@ fn hud_edges(cap: &Capture, t: Target, radar_bezel: &[Option<u32>; 4]) -> Option
         return None;
     }
     let w = t.w as f32;
-    let mut boxes = Vec::with_capacity(cap.prims.len().saturating_sub(start));
-    let mut draws = Vec::with_capacity(boxes.capacity());
-    for &(ty, vs, si) in cap.prims.iter().skip(start) {
+    // the box of a 2D-layer piece (GS pixels); None: other targets, frame copies and destination-alpha layers, which
+    // stay as they are
+    let piece = |ty: u8, vs: &[Vtx; 3], si: u32| -> Option<[f32; 4]> {
         let st = &cap.states[si as usize];
         let at = st[0];
         let c = ((at >> 9) & 1) as usize;
         let frame = reg(st, 0x4c + c);
         let fbp = (frame & 0x1ff) as u32;
         let tex0 = reg(st, 0x06 + c);
-        // one draw = the same texture in a row: text alternates its shadow and glyph states letter by letter
-        draws.push(if at & 0x10 != 0 { (tex0 & 0x3fff) as u32 } else { u32::MAX });
         let alpha = reg(st, 0x42 + c);
-        // other targets, frame copies and destination-alpha layers stay as they are
         if fbp != t.fbp || (frame >> 24) & 0x3f > 1 || ty < 3
             || (at & 0x10 != 0 && tex0 & 0x3fff == u64::from(fbp * 32))
             || (at & 0x40 != 0 && (alpha >> 4) & 3 == 1)
         {
-            boxes.push(None);
-            continue;
+            return None;
         }
         let xyo = reg(st, 0x18 + c);
         let (ofx, mut ofy) = ((xyo & 0xffff) as f32, ((xyo >> 32) & 0xffff) as f32);
@@ -368,7 +374,72 @@ fn hud_edges(cap: &Capture, t: Target, radar_bezel: &[Option<u32>; 4]) -> Option
             let (x, y) = ((v.x as f32 - ofx) / 16.0, (v.y as f32 - ofy) / 16.0);
             b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
         }
-        boxes.push(Some(b));
+        // what is drawn: a scissor narrower than the target clips the box (the map's tiles run far past its window while
+        // it opens: their group grew wider than half the screen and the map stayed stretched for a field or two).
+        // Full-target scissors leave it alone (pieces reaching below the screen stay such).
+        let sc = reg(st, 0x40 + c);
+        let (sx0, sx1, sy0, sy1) = ((sc & 0x7ff) as f32, ((sc >> 16) & 0x7ff) as f32, ((sc >> 32) & 0x7ff) as f32, ((sc >> 48) & 0x7ff) as f32);
+        if sx0 > 0.0 || sx1 + 1.0 < t.w as f32 {
+            b[0] = b[0].max(sx0);
+            b[2] = b[2].min(sx1 + 1.0);
+        }
+        if !radar_bezel.contains(&Some(si)) && (sy0 > 0.0 || sy1 + 1.0 < t.h as f32) {
+            b[1] = b[1].max(sy0);
+            b[3] = b[3].min(sy1 + 1.0);
+        }
+        (b[0] <= b[2] && b[1] <= b[3]).then_some(b)
+    };
+    // The game's own menu state (Capture::ui, ee_oracle::cold::ui_state; mode 1 = the pause root, left to the outline
+    // rule below), and the closing animation of a menu: it still draws its panel for a few fields after the game left
+    // the mode (the station vendor: 6..8 fields, its frame stretched across the screen over the game), so the menu
+    // layout is kept for DL_MENU_AFTER fields (default 8) after the last menu field.
+    static AFTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static AFTER_LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let after = *AFTER_LIMIT.get_or_init(|| std::env::var("DL_MENU_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(8));
+    let ui_open = cap.ui.is_some_and(|m| m > 1);
+    let ui_menu = if ui_open {
+        AFTER.store(after, std::sync::atomic::Ordering::Relaxed);
+        true
+    } else {
+        cap.ui.is_some() && AFTER.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+    };
+    // A menu with 3D models over its panels (bot shop, EQUIPMENT, SKINS) draws them last, after its 2D layer: the HUD
+    // would start after them (hud_start = after the last PATH1 segment) and the panels stayed stretched. In a menu the
+    // layout starts at the field's first 2D panel instead (not PATH1, not the full width); the world still drawn
+    // before it on fading fields stays as it is, and the models drawn after it move with their panel (below).
+    // DL_MENU_MODELS=0: from hud_start as before.
+    static MODELS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let models_on = ui_menu && *MODELS.get_or_init(|| std::env::var_os("DL_MENU_MODELS").is_none_or(|v| v != "0"));
+    let in_path1 = |i: usize| cap.path1.iter().any(|r| r.0 <= i && i < r.1);
+    let start = if models_on {
+        (cap.field_start..cap.prims.len())
+            .find(|&i| {
+                let (ty, vs, si) = &cap.prims[i];
+                !in_path1(i) && piece(*ty, vs, *si).is_some_and(|b| menu_panel(&b, w))
+            })
+            .unwrap_or(start)
+    } else {
+        start
+    };
+    let mut boxes = Vec::with_capacity(cap.prims.len().saturating_sub(start));
+    let mut draws = Vec::with_capacity(boxes.capacity());
+    // (index from start, box) of the PATH1 prims after start: a menu's 3D models
+    let mut models: Vec<(usize, [f32; 4])> = Vec::new();
+    for (i, &(ty, vs, si)) in cap.prims.iter().enumerate().skip(start) {
+        let st = &cap.states[si as usize];
+        let at = st[0];
+        let tex0 = reg(st, 0x06 + ((at >> 9) & 1) as usize);
+        // one draw = the same texture in a row: text alternates its shadow and glyph states letter by letter
+        draws.push(if at & 0x10 != 0 { (tex0 & 0x3fff) as u32 } else { u32::MAX });
+        let b = piece(ty, &vs, si);
+        if models_on && in_path1(i) {
+            if let Some(b) = b {
+                models.push((boxes.len(), b));
+            }
+            boxes.push(None);
+        } else {
+            boxes.push(b);
+        }
     }
     // DL_HUD_DEBUG=a,b: dump the grouping of the a-th, b-th call (about one per field) to stderr
     static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -376,16 +447,22 @@ fn hud_edges(cap: &Capture, t: Target, radar_bezel: &[Option<u32>; 4]) -> Option
     // (or p:N: the first five calls with at least N prims)
     static BIG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let dbg = std::env::var("DL_HUD_DEBUG").is_ok_and(|v| match v.strip_prefix("p:") {
+        _ if v.starts_with("f:") => v[2..].split(',').any(|s| s.parse::<u64>().is_ok_and(|f| f == cap.seq || f + 1 == cap.seq)),
         Some(n) => n.parse().is_ok_and(|n: usize| boxes.len() >= n && BIG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5),
         None if v == "n" => true,
         None => v.split(',').any(|s| s.parse() == Ok(call)),
     });
-    let (anchor, windows) = hud_anchors_windows(&boxes, &draws, w);
+    // Split screen: a view is half the screen tall, and so is the full map's window in it (co-op 28/33: 146 lines, under
+    // the single player's 0.3 w); without a window its frame came apart (sides to the edges, top and bottom lines to the
+    // centre, the picture left stretched).
+    let split_view = cap.hud_start.is_some() && split_hud_range(cap, t, start, false).is_some();
+    let win_h = if split_view { 0.15 } else { 0.3 };
+    let (anchor, windows) = hud_anchors_windows(&boxes, &draws, w, win_h);
     let window = !windows.is_empty();
     // a field without a 3D pass: only the full map (a window over the frozen picture); pause and other menus as before
     if dbg {
         let moved = anchor.iter().filter(|a| !a.is_nan()).count();
-        eprintln!("hud debug call {call}: {} prims from {start} world {} moved {moved} windows {windows:?}", boxes.len(), cap.hud_start.is_some());
+        eprintln!("hud debug call {call} seq {}: {} prims from {start} world {} moved {moved} windows {windows:?} ui {:?} path1 {:?} models {}", cap.seq, boxes.len(), cap.hud_start.is_some(), cap.ui, cap.path1, models.len());
         if !std::env::var("DL_HUD_DEBUG").is_ok_and(|v| v == "n") {
             for (i, (b, a)) in boxes.iter().zip(&anchor).enumerate() {
                 if let Some(b) = b {
@@ -395,6 +472,7 @@ fn hud_edges(cap: &Capture, t: Target, radar_bezel: &[Option<u32>; 4]) -> Option
         }
     }
     let mut anchor = anchor;
+    let mut shift = vec![f32::NAN; anchor.len()];
     // (front-end menus have no 3D pass for long; their outlines are no map window)
     let front_end = SINCE_WORLD.load(std::sync::atomic::Ordering::Relaxed) >= 600;
     // a full-screen menu over a 3D preview (station vendor, bot shop: a rotating model makes a 3D pass): its outline
@@ -426,9 +504,15 @@ fn hud_edges(cap: &Capture, t: Target, radar_bezel: &[Option<u32>; 4]) -> Option
     // behind their panels (a "ghost"). Unknown (other levels, front end): the outline rule. DL_UI_STATE=0: outline only.
     // The pause root (mode 1) has no 3D pass of its own; its fade-in fields still draw the world and the game HUD,
     // which keeps its edges: left to the rule above.
-    let full_menu = if cap.ui.is_some_and(|m| m > 1) {
+    // A menu's closing animation still draws its panel for a few fields after the game left the mode (the station
+    // vendor: 6..8 fields, its frame stretched across the screen over the game): the menu layout is kept for
+    // DL_MENU_AFTER fields (default 8) after the last menu field.
+    // (ui_menu above)
+    let full_menu = if ui_open {
         FULL_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
         MENU_HOLD.store(0, std::sync::atomic::Ordering::Relaxed);
+        true
+    } else if ui_menu {
         true
     } else {
         menu_hold(&MENU_HOLD, limit, streak >= 3)
@@ -446,9 +530,13 @@ fn hud_edges(cap: &Capture, t: Target, radar_bezel: &[Option<u32>; 4]) -> Option
         // background stays; so do pieces as tall as the screen (the pause menu's black fill and dimmer are 32-px
         // strips 416 high: squeezed, they left a 4:3 box with the game showing at the sides)
         for (a, b) in anchor.iter_mut().zip(&boxes) {
-            if b.is_some_and(|b| b[2] - b[0] < w * 0.98 && b[3] - b[1] < w * 0.78) {
+            if b.is_some_and(|b| menu_panel(&b, w)) {
                 *a = w * 0.5;
             }
+        }
+        for (i, dx) in menu_models(&models, w, k) {
+            anchor[i] = w * 0.5;
+            shift[i] = dx;
         }
     }
     // Pieces reaching below the screen are no element of their own (hud_anchors_windows: `usable`), but the radar's
@@ -477,18 +565,149 @@ fn hud_edges(cap: &Capture, t: Target, radar_bezel: &[Option<u32>; 4]) -> Option
             }
         }
     }
-    Some(HudEdges { start, k, anchor, menu, w })
+    // Split screen (co-op): each half draws its world, then its HUD: world P1, HUD P1, world P2, HUD P2. Only the
+    // last HUD lies after hud_start; the upper one stayed stretched (P1's bars a third wider than P2's). Its prims
+    // (the run between the worlds) get their own groups and anchors, so the halves never join. DL_HUD_SPLIT=0: off.
+    static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let split = if menu || models_on || cap.hud_start.is_none() || !*SPLIT.get_or_init(|| std::env::var_os("DL_HUD_SPLIT").is_none_or(|v| v != "0")) {
+        None
+    } else {
+        split_hud_range(cap, t, start, dbg).map(|(lo, hi)| {
+            let mut b1 = Vec::with_capacity(hi - lo);
+            let mut d1 = Vec::with_capacity(hi - lo);
+            for &(ty, vs, si) in &cap.prims[lo..hi] {
+                let st = &cap.states[si as usize];
+                let at = st[0];
+                let tex0 = reg(st, 0x06 + ((at >> 9) & 1) as usize);
+                d1.push(if at & 0x10 != 0 { (tex0 & 0x3fff) as u32 } else { u32::MAX });
+                b1.push(piece(ty, &vs, si));
+            }
+            let (a1, _) = hud_anchors_windows(&b1, &d1, w, 0.15);
+            if dbg {
+                eprintln!("  split: upper HUD {lo}..{hi}, {} moved", a1.iter().filter(|a| !a.is_nan()).count());
+                for (i, (b, a)) in b1.iter().zip(&a1).enumerate() {
+                    if let Some(b) = b {
+                        eprintln!("  s{} draw {:x} box {:.0},{:.0}-{:.0},{:.0} anchor {a}", lo + i, d1[i], b[0], b[1], b[2], b[3]);
+                    }
+                }
+            }
+            (lo, a1)
+        })
+    };
+    Some(HudEdges { start, k, anchor, shift, menu, w, split })
+}
+
+/// Split screen: the prims of the upper half's HUD, from the end of the upper world to the start of the lower one.
+/// The halves are told apart by their scissor: a split world draws to the display target with a scissor of its own
+/// half (the upper one ending above 0.65 h, the lower one starting below 0.35 h); a full-screen world (single player)
+/// never meets it. None: no split.
+fn split_hud_range(cap: &Capture, t: Target, start: usize, dbg: bool) -> Option<(usize, usize)> {
+    let h = t.h as f32;
+    // (y0, y1) of the scissor of the first prim in a PATH1 range that draws to the display target
+    let half = |r: &(usize, usize)| -> Option<(f32, f32)> {
+        (r.0..r.1.min(start)).find_map(|i| {
+            let st = &cap.states[cap.prims[i].2 as usize];
+            let c = ((st[0] >> 9) & 1) as usize;
+            ((reg(st, 0x4c + c) & 0x1ff) as u32 == t.fbp).then(|| {
+                let sc = reg(st, 0x40 + c);
+                (((sc >> 32) & 0x7ff) as f32, ((sc >> 48) & 0x7ff) as f32)
+            })
+        })
+    };
+    let segs: Vec<(usize, usize, Option<(f32, f32)>)> = cap.path1.iter().filter(|r| r.0 < start).map(|r| (r.0, r.1, half(r))).collect();
+    if dbg {
+        for s in &segs {
+            eprintln!("  path1 {}..{} scissor y {:?}", s.0, s.1, s.2);
+        }
+    }
+    split_between_worlds(&segs, h, cap.field_start)
+}
+
+/// `split_hud_range` on (PATH1 range, scissor y0..y1 on the display target; None: drawn elsewhere) in draw order;
+/// `first`: the field's first prim.
+fn split_between_worlds(segs: &[(usize, usize, Option<(f32, f32)>)], h: f32, first: usize) -> Option<(usize, usize)> {
+    let mut upper_end = None;
+    for &(a, b, y) in segs {
+        match y {
+            // A slow frame cut by the vblank after the upper world (co-op 33 under load, field 4499): this field begins
+            // with the upper HUD, then the lower world. The upper HUD is everything before that world.
+            Some((y0, _)) if y0 >= h * 0.35 && upper_end.is_none() => return (first < a).then_some((first, a)),
+            Some((y0, _)) if y0 >= h * 0.35 => return upper_end.filter(|&e| e < a).map(|e| (e, a)),
+            Some((_, y1)) if y1 + 1.0 <= h * 0.65 => upper_end = Some(b),
+            Some(_) => return None,
+            None => {}
+        }
+    }
+    // A field cut short after the upper HUD (co-op 33, field 4500): the lower world had only begun, with a PATH1 pass
+    // that draws elsewhere (prog 5, before any prim on the display), so no lower scissor came. The upper HUD still lies
+    // between the upper world and that pass.
+    let e = upper_end?;
+    segs.iter().find(|s| s.0 >= e).map(|s| (e, s.0)).filter(|&(e, a)| e < a)
+}
+
+/// A piece the menu layout narrows: short of the full width (the full-screen background stays) and of the screen's
+/// height (the pause menu's black fill and dimmer are 32-px strips 416 high: squeezed, they left a 4:3 box with the
+/// game showing at the sides).
+fn menu_panel(b: &[f32; 4], w: f32) -> bool {
+    b[2] - b[0] < w * 0.98 && b[3] - b[1] < w * 0.78
+}
+
+/// A menu's 3D models (PATH1 prims drawn over its panels: (index, box)): each model (the prims whose boxes overlap)
+/// moves with the panel it lies on, which narrows around the screen centre; it is not narrowed itself, the game's
+/// widescreen projection already drew it in proportion (narrowed, it came out thin). Anything wider than half the
+/// screen (the world) stays. Returns (index, x shift in GS pixels).
+fn menu_models(models: &[(usize, [f32; 4])], w: f32, k: f32) -> Vec<(usize, f32)> {
+    let n = models.len();
+    let mut p: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| models[a].1[0].total_cmp(&models[b].1[0]));
+    for x in 0..n {
+        let ba = models[order[x]].1;
+        for &y in order[x + 1..].iter().take_while(|&&y| models[y].1[0] <= ba[2] + 1.0) {
+            let bb = models[y].1;
+            if bb[1] <= ba[3] + 1.0 && ba[1] <= bb[3] + 1.0 {
+                let (ra, rb) = (find(&mut p, order[x]), find(&mut p, y));
+                p[rb] = ra;
+            }
+        }
+    }
+    let mut groups: HashMap<usize, [f32; 4]> = HashMap::new();
+    for i in 0..n {
+        let r = find(&mut p, i);
+        let b = models[i].1;
+        let e = groups.entry(r).or_insert(b);
+        *e = [e[0].min(b[0]), e[1].min(b[1]), e[2].max(b[2]), e[3].max(b[3])];
+    }
+    (0..n)
+        .filter_map(|i| {
+            let g = groups[&find(&mut p, i)];
+            if g[2] - g[0] > w * 0.5 {
+                return None;
+            }
+            let cx = (g[0] + g[2]) * 0.5;
+            Some((models[i].0, (w * 0.5 + (cx - w * 0.5) * k) - cx))
+        })
+        .collect()
 }
 
 /// Groups HUD prims into elements and picks each element's anchor: the left edge, the centre or the right edge,
 /// by the third of the screen its middle is in. Layers wider than half the screen are left alone (NaN).
 /// grouping thresholds as in hdglifezach/OpenRAC place_hud
 fn hud_anchors(boxes: &[Option<[f32; 4]>], draws: &[u32], w: f32) -> Vec<f32> {
-    hud_anchors_windows(boxes, draws, w).0
+    hud_anchors_windows(boxes, draws, w, 0.3).0
 }
 
 /// `hud_anchors` and whether the field has a window (the full map's outline).
-fn hud_anchors_windows(boxes: &[Option<[f32; 4]>], draws: &[u32], w: f32) -> (Vec<f32>, Vec<[f32; 4]>) {
+/// `win_h`: the least height of a window as a fraction of w (half in a split view; there it must lie on the screen:
+/// world pieces of the lower view drawn before it, co-op 33 field 4497, made an outline reaching past the right edge).
+fn hud_anchors_windows(boxes: &[Option<[f32; 4]>], draws: &[u32], w: f32, win_h: f32) -> (Vec<f32>, Vec<[f32; 4]>) {
     fn find(p: &mut [usize], mut i: usize) -> usize {
         while p[i] != i {
             p[i] = p[p[i]];
@@ -549,7 +768,10 @@ fn hud_anchors_windows(boxes: &[Option<[f32; 4]>], draws: &[u32], w: f32) -> (Ve
         }
     }
     // (and tall: a long bar along the bottom with its end pieces is no window)
-    let windows: Vec<[f32; 4]> = outline.values().filter(|b| b[2] - b[0] > w * 0.5 && b[3] - b[1] > w * 0.3 && (b[0] > w * 0.02 || b[2] < w * 0.98)).copied().collect();
+    // (or narrower than half the screen when pressed against its edge: the full map while it opens out of the radar,
+    // whose markers were torn off it until it grew past half the screen)
+    let wide = |b: &[f32; 4]| b[2] - b[0] > w * 0.5 || (b[2] - b[0] > w * 0.3 && (w - b[2] <= w * 0.04 || b[0] <= w * 0.04));
+    let windows: Vec<[f32; 4]> = outline.values().filter(|b| wide(b) && b[3] - b[1] > w * win_h && (win_h >= 0.3 || (b[0] >= -1.0 && b[2] <= w + 1.0)) && (b[0] > w * 0.02 || b[2] < w * 0.98)).copied().collect();
     // elements from the usable pieces only
     p = (0..n).collect();
     join_runs(&mut p, boxes, draws, w, &usable);
@@ -569,20 +791,39 @@ fn hud_anchors_windows(boxes: &[Option<[f32; 4]>], draws: &[u32], w: f32) -> (Ve
     // map's corner pieces, a ring 96..536 x 26..448 around the map at 134..502 x 70..408) belong to no element; they
     // chained the weapon menu and the EXP bar into one group wider than half the screen, left stretched. A HUD frame
     // that only meets one side of the window (the quick select beside the map, N3) stays an element.
-    let corner = |b: &[f32; 4]| {
-        windows.iter().any(|v| {
+    let corner_of = |b: &[f32; 4]| {
+        windows.iter().find(|v| {
             let m = w * 0.09;
             inside(b, &[v[0] - m, v[1] - m, v[2] + m, v[3] + m])
                 && b[0] < v[2] && b[2] > v[0] && b[1] < v[3] && b[3] > v[1]
                 && (b[0] < v[0] || b[2] > v[2]) && (b[1] < v[1] || b[3] > v[3])
         })
     };
+    let corner = |b: &[f32; 4]| corner_of(b).is_some();
+    // A window keeps the edge it is pressed against: the full map (134..502 on Kronos) grows out of the radar in the
+    // bottom-right corner, which as a small element already goes to the right edge; narrowed around the centre once it
+    // counted as a window, it jumped left mid-animation. Pressed right (right gap <= 0.04 w, left gap >= 0.15 w): the
+    // right edge, mirrored the left one, otherwise the centre ("challenge complete", menus).
+    let window_anchor = |v: &[f32; 4]| {
+        if w - v[2] <= w * 0.04 && v[0] >= w * 0.15 {
+            w
+        } else if v[0] <= w * 0.04 && w - v[2] >= w * 0.15 {
+            0.0
+        } else {
+            w * 0.5
+        }
+    };
     let in_window = |b: &[f32; 4]| windows.iter().any(|v| inside(b, v));
     let mut parts: Vec<(usize, [f32; 4])> = parts.into_iter().filter(|&(r, b)| b[2] - b[0] <= w * 0.5 && !(draws[r] == u32::MAX && corner(&b))).collect();
     let min_overlap = w * 0.015;
+    // a marker (small) and a big frame (the full map while it opens, still short of a window) do not join: a star on
+    // the map's left line made its group wider than half the screen and the map stayed stretched for a field. The
+    // marker takes the frame's anchor below when its middle is inside it.
+    let small = |b: &[f32; 4]| b[2] - b[0] <= w * 0.1 && b[3] - b[1] <= w * 0.1;
+    let large = |b: &[f32; 4]| b[2] - b[0] > w * 0.3 && b[3] - b[1] > w * 0.3;
     sweep(&mut parts, 0.0, |a, ba, b, bb| {
         // the window's contents and outline stay apart from the elements around it
-        if in_window(ba) != in_window(bb) {
+        if in_window(ba) != in_window(bb) || (small(ba) && large(bb)) || (small(bb) && large(ba)) {
             return;
         }
         let overlap = ba[2].min(bb[2]) - ba[0].max(bb[0]) > min_overlap && ba[3].min(bb[3]) - ba[1].max(bb[1]) > min_overlap;
@@ -604,22 +845,85 @@ fn hud_anchors_windows(boxes: &[Option<[f32; 4]>], draws: &[u32], w: f32) -> (Ve
             // centre as a whole, like a menu, instead of staying stretched (NaN). HUD elements outside it keep their edges.
             // (across the width, and by its centre across the height: the player's marker sits on the map's bottom line;
             // the quick select's icon beside the map's top-left corner, half in it, stays with the quick select)
-            let centre_in = |b: &[f32; 4]| windows.iter().any(|v| inside(&[b[0], (b[1] + b[3]) * 0.5, b[2], (b[1] + b[3]) * 0.5], v));
+            let centre_in = |b: &[f32; 4]| windows.iter().find(|v| inside(&[b[0], (b[1] + b[3]) * 0.5, b[2], (b[1] + b[3]) * 0.5], v));
+            // a line of text that only reaches into the window (the weapon's name beside the split view's map: "V5"
+            // went with the map) stays with its line: its group is wider than a marker and centred outside the window
+            // split view: the reticle sits at the centre of its view and stays there when the map opens over it (it went
+            // with the map's window, x 320 instead of 256)
+            if win_h < 0.3 {
+                if let Some(b) = boxes[k].filter(|b| b[2] - b[0] <= w * 0.1 && b[3] - b[1] <= w * 0.1) {
+                    let (cx, cy) = ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5);
+                    if (cx - w * 0.5).abs() < w * 0.02 && ((cy - w * 0.203).abs() < w * 0.02 || (cy - w * 0.609).abs() < w * 0.02) {
+                        return w * 0.5;
+                    }
+                }
+            }
+            let outside = groups.get(&find(&mut p, k)).is_some_and(|g| {
+                let (gx, gy) = ((g[0] + g[2]) * 0.5, (g[1] + g[3]) * 0.5);
+                g[2] - g[0] > w * 0.1 && !windows.iter().any(|v| gx > v[0] && gx < v[2] && gy > v[1] && gy < v[3])
+            });
             // (not a piece as tall as the screen: the dimmer behind "challenge complete" is 32-px strips 416 high;
             // those inside the panel narrowed, those outside stayed, gaps of game between them)
-            if framed(&boxes[k]).is_some_and(|b| b[3] - b[1] < w * 0.78 && (centre_in(&b) || (draws[k] == u32::MAX && corner(&b)))) {
-                return w * 0.5;
+            if let Some(v) = framed(&boxes[k])
+                .filter(|b| b[3] - b[1] < w * 0.78 && !outside)
+                .and_then(|b| centre_in(&b).or_else(|| if draws[k] == u32::MAX { corner_of(&b) } else { None }))
+            {
+                return window_anchor(v);
             }
-            if usable(&boxes[k]).is_none() {
-                return f32::NAN;
+            let Some(b) = usable(&boxes[k]) else { return f32::NAN };
+            // a marker on the window's edge (the full map's stars and arrows on its left line stick out of it): a small
+            // piece whose middle lies inside the window goes with it. Not one whose middle is on the edge itself (the
+            // quick select's icon over the map's left side, N3)
+            let (cx, cy) = ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5);
+            if b[2] - b[0] <= w * 0.1 && b[3] - b[1] <= w * 0.1 && !outside {
+                if let Some(v) = windows.iter().find(|v| cx > v[0] + 0.5 && cx < v[2] - 0.5 && cy > v[1] && cy < v[3]) {
+                    return window_anchor(v);
+                }
             }
             // (a wide layer has no group)
             let Some(&g) = groups.get(&find(&mut p, k)) else { return f32::NAN };
-            if g[2] - g[0] > w * 0.5 {
-                return f32::NAN;
+            let thirds = |g: &[f32; 4]| {
+                if g[2] - g[0] > w * 0.5 {
+                    return f32::NAN;
+                }
+                let mid = ((g[0] + g[2]) * 0.5 - w * 0.5) / (w * 0.5);
+                if mid < -1.0 / 3.0 { 0.0 } else if mid > 1.0 / 3.0 { w } else { w * 0.5 }
+            };
+            if small(&g) {
+                let (gx, gy) = ((g[0] + g[2]) * 0.5, (g[1] + g[3]) * 0.5);
+                if let Some(f) = groups.values().find(|f| large(f) && gx > f[0] && gx < f[2] && gy > f[1] && gy < f[3]) {
+                    return thirds(f);
+                }
+                // an off-map pointer (a star with its arrow) clamped just outside the map's edge goes with the map too, when
+                // no other HUD element is next to it (the quick select's icon by the map's corner sits by its own frame, N3)
+                let (m, n) = (w * 0.03, w * 0.02);
+                let near = |a: &[f32; 4], b: &[f32; 4]| a[0] < b[2] + n && a[2] > b[0] - n && a[1] < b[3] + n && a[3] > b[1] - n;
+                let union = |a: &[f32; 4], b: &[f32; 4]| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+                // (the star and its arrow are two such pieces: neighbours that stay a small cluster together count as one;
+                // the quick select's icon and frame together are no longer small)
+                let mut cl = g;
+                for o in groups.values() {
+                    if *o != g && small(o) && near(o, &g) && small(&union(o, &cl)) {
+                        cl = union(o, &cl);
+                    }
+                }
+                let cy = (cl[1] + cl[3]) * 0.5;
+                let by = |f: &[f32; 4]| cl[0] < f[2] + m && cl[2] > f[0] - m && cy > f[1] && cy < f[3];
+                // (a neighbour whose middle is inside a window goes with it anyway: the arrow beside the map's star)
+                let lonely = !groups.values().any(|o| {
+                    let (ox, oy) = ((o[0] + o[2]) * 0.5, (o[1] + o[3]) * 0.5);
+                    !large(o) && near(o, &cl) && !(o[0] >= cl[0] && o[2] <= cl[2] && o[1] >= cl[1] && o[3] <= cl[3])
+                        && !(small(o) && windows.iter().any(|v| ox > v[0] + 0.5 && ox < v[2] - 0.5 && oy > v[1] && oy < v[3]))
+                });
+                if lonely {
+                    if let Some(v) = windows.iter().find(|v| by(v)) {
+                        return window_anchor(v);
+                    } else if let Some(f) = groups.values().find(|f| large(f) && by(f)) {
+                        return thirds(f);
+                    }
+                }
             }
-            let mid = ((g[0] + g[2]) * 0.5 - w * 0.5) / (w * 0.5);
-            if mid < -1.0 / 3.0 { 0.0 } else if mid > 1.0 / 3.0 { w } else { w * 0.5 }
+            thirds(&g)
         })
         .collect::<Vec<f32>>();
     (subtitle_lines(boxes, anchors, w), windows)
@@ -667,7 +971,152 @@ fn subtitle_lines(boxes: &[Option<[f32; 4]>], mut anchors: Vec<f32>, w: f32) -> 
 
 #[cfg(test)]
 mod hud_edges_tests {
-    use super::{hud_anchors, menu_hold};
+    use super::{hud_anchors, menu_hold, menu_models, menu_panel, split_between_worlds};
+
+    #[test]
+    fn split_screen_upper_hud_lies_between_the_worlds() {
+        let h = 448.0;
+        // world P1 (scissor 0..223, with a shadow pass elsewhere), HUD P1, world P2 (224..447), HUD P2 after hud_start
+        let segs = [(10, 500, Some((0.0, 223.0))), (500, 520, None), (530, 900, Some((0.0, 223.0))), (1200, 2000, Some((224.0, 447.0))), (2010, 2100, Some((224.0, 447.0)))];
+        assert_eq!(split_between_worlds(&segs, h, 0), Some((900, 1200)));
+        // single player: the world's scissor is the whole screen (a radar drawn low on the screen after it changes nothing)
+        let segs = [(10, 500, Some((0.0, 447.0))), (700, 720, Some((354.0, 447.0)))];
+        assert_eq!(split_between_worlds(&segs, h, 0), None);
+        // only the upper half drawn so far, or the lower world right after the upper one: no HUD between them
+        assert_eq!(split_between_worlds(&[(10, 500, Some((0.0, 223.0)))], h, 0), None);
+        assert_eq!(split_between_worlds(&[(10, 500, Some((0.0, 223.0))), (500, 900, Some((224.0, 447.0)))], h, 0), None);
+        // a field cut short: upper world, upper HUD, then only the lower world's first pass (drawn elsewhere)
+        assert_eq!(split_between_worlds(&[(10, 400, Some((0.0, 207.0))), (420, 500, Some((0.0, 207.0))), (900, 950, None)], h, 0), Some((500, 900)));
+        assert_eq!(split_between_worlds(&[(10, 400, Some((0.0, 207.0))), (900, 950, None), (960, 990, None)], h, 0), Some((400, 900)));
+        // no upper HUD gap, or no upper world: nothing
+        assert_eq!(split_between_worlds(&[(10, 400, Some((0.0, 207.0))), (400, 450, None)], h, 0), None);
+        assert_eq!(split_between_worlds(&[(10, 400, None), (420, 500, None)], h, 0), None);
+        // a single-player world (full scissor) followed by an offscreen pass stays alone
+        assert_eq!(split_between_worlds(&[(10, 400, Some((0.0, 415.0))), (900, 950, None)], h, 0), None);
+        // the halves' HUDs grouped apart come out alike: P1's bars at the top, P2's the same 224 lower
+        let x = u32::MAX;
+        let p1 = [Some([8.0, 13.0, 128.0, 41.0]), Some([200.0, 13.0, 312.0, 25.0]), Some([400.0, 13.0, 500.0, 41.0])];
+        let p2: Vec<Option<[f32; 4]>> = p1.iter().map(|b| b.map(|b| [b[0], b[1] + 224.0, b[2], b[3] + 224.0])).collect();
+        assert_eq!(hud_anchors(&p1, &[x, 3, x], 512.0), hud_anchors(&p2, &[x, 3, x], 512.0));
+        assert_eq!(hud_anchors(&p1, &[x, 3, x], 512.0), vec![0.0, 256.0, 512.0]);
+    }
+
+    /// Real segment lists (qword offset, PATH, VU1 program) of co-op 33 fields, ui6b_coop33/window-capture-*/gs_field_segs.txt,
+    /// as (PATH1 segment, scissor): programs 5 and 6 draw elsewhere, the others on their half (qword offsets stand for prims).
+    fn real_segs(list: &str, lower_from: usize) -> Vec<(usize, usize, Option<(f32, f32)>)> {
+        let s: Vec<[usize; 3]> = list.split(',').map(|e| {
+            let v: Vec<usize> = e.split_whitespace().map(|x| x.parse().unwrap()).collect();
+            [v[0], v[1], v[2]]
+        }).collect();
+        (0..s.len()).filter(|&i| s[i][1] == 1).map(|i| {
+            let end = s.get(i + 1).map_or(s[i][0] + 1, |n| n[0]);
+            let y = match s[i][2] { 5 | 6 => None, _ if s[i][0] >= lower_from => Some((208.0, 415.0)), _ => Some((0.0, 207.0)) };
+            (s[i][0], end, y)
+        }).collect()
+    }
+
+    #[test]
+    fn split_screen_field_cut_after_the_upper_world() {
+        let h = 416.0;
+        // 4497: P1's world, HUD P1 (198605, PATH2 program 10), P2's world from 200826: HUD P1 between them
+        const F4497: &str = "
+            0 2 10, 20405 1 5, 40889 1 6, 42818 2 6, 42820 2 15, 57394 1 15, 60898 2 15, 60900 1 15,
+            61302 2 15, 61304 1 15, 78362 2 15, 78364 1 15, 80233 2 15, 80235 1 15, 98518 2 15, 98520 1 15,
+            101064 2 15, 101066 1 15, 124457 2 15, 124459 1 15, 125884 2 15, 125886 1 15, 173336 2 15, 173338 1 15,
+            175528 2 15, 175530 1 15, 194805 2 15, 194807 1 15, 195374 2 15, 195376 1 15, 198598 2 15, 198605 2 10,
+            200816 2 15, 200826 1 15";
+        assert_eq!(split_between_worlds(&real_segs(F4497, 200826), h, 0), Some((198598, 200826)));
+        // 4499: P1's world went with the previous field, this one begins with HUD P1 (7, program 10) and P2's world
+        // follows from 2228: HUD P1 = everything before it (it stayed stretched, P2's was right)
+        const F4499: &str = "
+            0 2 15, 7 2 10, 2218 2 15, 2228 1 15, 85846 2 15, 86255 2 3, 86264 1 3, 128190 2 3,
+            128192 1 3, 142966 2 3, 142969 2 15, 147603 1 15, 147676 2 15, 147678 1 15, 147751 2 15, 147753 1 15,
+            147826 2 15, 147828 1 15, 150081 2 15, 150083 1 15, 152336 2 15, 152338 1 15, 154591 2 15, 154593 1 15,
+            156846 2 15, 156848 1 15, 159101 2 15, 159103 1 15, 161356 2 15, 161358 1 15, 165291 2 15, 165293 1 15,
+            169226 2 15, 169228 1 15, 173161 2 15, 173163 1 15, 177096 2 15, 177098 1 15, 181031 2 15, 181033 1 15,
+            184966 2 15, 184968 1 15, 187221 2 15, 187223 1 15, 189476 2 15, 189478 1 15, 191731 2 15, 191733 1 15,
+            193986 2 15, 193988 1 15, 196241 2 15, 196243 1 15, 200176 2 15, 200178 1 15, 204111 2 15, 204113 1 15,
+            208134 2 15, 208136 1 15, 212157 2 15, 212161 1 15, 215466 2 15, 215470 1 15, 221039 2 15, 221043 1 15,
+            222946 2 15, 222948 1 15, 226269 2 15, 226271 1 15, 229592 2 15, 229596 1 15, 235488 2 15, 235490 1 15,
+            237051 2 15, 237055 1 15, 237074 2 15, 237078 1 15, 237097 2 15, 237101 1 15, 237120 2 15, 237124 1 15,
+            237143 2 15, 240760 1 15, 268597 2 15, 268746 1 15, 299985 2 15, 299989 1 15, 301882 2 15, 301884 1 15,
+            304920 2 15, 304922 1 15, 308832 2 15, 308834 1 15, 311408 2 15, 311412 1 15, 314704 2 15, 314706 2 15,
+            316402 2 10, 316427 2 15, 316430 1 15, 317510 2 15, 317519 2 10, 317536 1 10, 317622 2 10, 317627 1 10,
+            317670 2 10, 317672 1 10, 317715 2 10, 317717 1 10, 317730 2 10, 317737 1 10, 317815 2 10, 317817 1 10,
+            317843 2 10, 317845 1 10, 317923 2 10, 317925 1 10, 317951 2 10, 317953 1 10, 319293 2 10, 319298 1 10,
+            319399 2 10, 319471 1 10, 320104 2 10";
+        assert_eq!(split_between_worlds(&real_segs(F4499, 0), h, 0), Some((0, 2228)));
+        // the same from a later first prim; nothing before the lower world: no upper HUD
+        assert_eq!(split_between_worlds(&real_segs(F4499, 0), h, 100), Some((100, 2228)));
+        assert_eq!(split_between_worlds(&[(0, 500, Some((208.0, 415.0)))], h, 0), None);
+    }
+
+    #[test]
+    fn menu_models_move_with_their_panel() {
+        let (w, k) = (512.0, 0.75);
+        // panel, model in its left half, panel, model last (EQUIPMENT: Ratchet left, the bot right, both drawn last)
+        let left = [(1, [60.0, 80.0, 140.0, 300.0]), (2, [70.0, 90.0, 130.0, 290.0])];
+        let right = [(5, [330.0, 60.0, 450.0, 320.0])];
+        let models: Vec<(usize, [f32; 4])> = left.iter().chain(&right).copied().collect();
+        let s = menu_models(&models, w, k);
+        let shift = |i: usize| s.iter().find(|e| e.0 == i).map(|e| e.1);
+        // one model = one shift: its centre goes where the narrowed panel puts that x, its width is kept
+        assert_eq!(shift(1), shift(2));
+        let c = 100.0;
+        assert!((shift(1).unwrap() - ((256.0 + (c - 256.0) * k) - c)).abs() < 1e-3);
+        let c = 390.0;
+        assert!((shift(5).unwrap() - ((256.0 + (c - 256.0) * k) - c)).abs() < 1e-3);
+        // the world (one piece wider than half the screen) stays
+        let s = menu_models(&[(0, [0.0, 0.0, 512.0, 416.0]), (3, [200.0, 100.0, 300.0, 200.0])], w, k);
+        assert!(s.is_empty());
+        // panels: short of the full width and height
+        assert!(menu_panel(&[20.0, 20.0, 490.0, 400.0], w));
+        assert!(!menu_panel(&[0.0, 0.0, 512.0, 100.0], w));
+        assert!(!menu_panel(&[0.0, 0.0, 32.0, 416.0], w));
+    }
+
+    #[test]
+    fn opening_map_with_a_marker_on_its_edge_is_not_left_stretched() {
+        // the map at 248..495 x 178..408 (short of a window), a star on its left line sticking out to 242
+        let x = u32::MAX;
+        let boxes = [Some([248.0, 178.0, 495.0, 180.0]), Some([248.0, 406.0, 495.0, 408.0]), Some([248.0, 178.0, 252.0, 408.0]), Some([493.0, 178.0, 495.0, 408.0]), Some([242.0, 250.0, 262.0, 266.0]), Some([226.0, 300.0, 240.0, 312.0]), Some([216.0, 302.0, 225.0, 310.0])];
+        let a = hud_anchors(&boxes, &[x, x, x, x, 3, 4, 5], 512.0);
+        // (and an off-map pointer just outside its left line: a star and its arrow)
+        assert!(a.iter().all(|&v| v == 512.0), "{a:?}");
+    }
+
+    #[test]
+    fn markers_on_the_map_edge_go_with_it() {
+        // the full map 225..501 x 150..408 (four untextured lines), a star on its left line sticking out of it, the
+        // quick select's icon whose middle is the line itself (N3), a HUD panel on the left
+        let x = u32::MAX;
+        let boxes = [Some([225.0, 150.0, 501.0, 152.0]), Some([225.0, 406.0, 501.0, 408.0]), Some([225.0, 150.0, 227.0, 408.0]), Some([499.0, 150.0, 501.0, 408.0]), Some([220.0, 250.0, 236.0, 266.0]), Some([219.0, 300.0, 231.0, 310.0]), Some([8.0, 13.0, 128.0, 71.0])];
+        let a = hud_anchors(&boxes, &[x, x, x, x, 3, 4, 5], 512.0);
+        assert!(a[..4].iter().all(|&v| v == 512.0));
+        assert_eq!(a[4], 512.0);
+        assert_ne!(a[5], 512.0);
+        assert_eq!(a[6], 0.0);
+    }
+
+    #[test]
+    fn full_map_keeps_its_right_edge_while_it_opens() {
+        // the map's outline (four untextured lines, one draw) grows from the radar's size to 134..502 x 70..408,
+        // pressed against the right edge: the narrowed right edge must not jump when the outline becomes a window
+        let (w, k) = (512.0f32, 0.75f32);
+        let mut edges = Vec::new();
+        for step in 0..=10 {
+            let t = step as f32 / 10.0;
+            let (x0, y0, x1, y1) = (420.0 - 286.0 * t, 330.0 - 260.0 * t, 502.0, 408.0);
+            let boxes = [Some([x0, y0, x1, y0 + 2.0]), Some([x0, y1 - 2.0, x1, y1]), Some([x0, y0, x0 + 2.0, y1]), Some([x1 - 2.0, y0, x1, y1])];
+            let a = hud_anchors(&boxes, &[u32::MAX; 4], w);
+            assert!(a.iter().all(|&x| x == a[0]), "step {step}: {a:?}");
+            edges.push(a[0] + (x1 - a[0]) * k);
+        }
+        assert!(edges.iter().all(|&e| (e - edges[0]).abs() < 0.5), "{edges:?}");
+        // a centred window ("challenge complete") still narrows around the centre
+        let boxes = [Some([100.0, 100.0, 412.0, 102.0]), Some([100.0, 300.0, 412.0, 302.0]), Some([100.0, 100.0, 102.0, 302.0]), Some([410.0, 100.0, 412.0, 302.0])];
+        assert!(hud_anchors(&boxes, &[u32::MAX; 4], w).iter().all(|&a| a == 256.0));
+    }
 
     #[test]
     fn menu_hold_survives_a_missing_field_but_is_bounded() {
@@ -719,8 +1168,8 @@ mod hud_edges_tests {
         let x = u32::MAX;
         let boxes = [Some([96.0, 26.0, 300.0, 30.0]), Some([300.0, 26.0, 496.0, 30.0]), Some([96.0, 30.0, 100.0, 400.0]), Some([150.0, 330.0, 162.0, 342.0]), Some([8.0, 13.0, 128.0, 71.0])];
         let a = hud_anchors(&boxes, &[x, x, x, 3, 4], 512.0);
-        // the map is one 4:3 panel narrowing around the centre: frame and marker together
-        assert!(a[..4].iter().all(|&v| v == 256.0));
+        // the map is one 4:3 panel: frame and marker together, toward the right edge it is pressed against (UI-2 p.7)
+        assert!(a[..4].iter().all(|&v| v == 512.0));
         assert_eq!(a[4], 0.0);
     }
 
@@ -733,10 +1182,10 @@ mod hud_edges_tests {
         // and an icon of the quick select half over the map's left side, a marker sticking out below the map
         let boxes = [Some([96.0, 26.0, 300.0, 30.0]), Some([300.0, 26.0, 496.0, 30.0]), Some([96.0, 30.0, 100.0, 400.0]), Some([150.0, 330.0, 162.0, 342.0]), Some([60.0, 0.0, 130.0, 60.0]), Some([60.0, 100.0, 98.0, 150.0]), Some([90.0, 80.0, 102.0, 90.0]), Some([200.0, 392.0, 212.0, 406.0])];
         let a = hud_anchors(&boxes, &[x, x, x, 3, x, x, 5, 6], 512.0);
-        assert!(a[..5].iter().all(|&v| v == 256.0));
+        assert!(a[..5].iter().all(|&v| v == 512.0));
         assert_eq!(a[5], 0.0);
         assert_eq!(a[6], 0.0);
-        assert_eq!(a[7], 256.0);
+        assert_eq!(a[7], 512.0);
     }
 
     #[test]
@@ -1999,8 +2448,10 @@ impl Hw {
             let mut scissor = reg(st, 0x40 + c);
             if let Some((a, k, boxed)) = hud.as_ref().and_then(|h| h.anchor(pi).map(|a| (a, h.k, h.menu.then_some(h.w).filter(|&w| a == w * 0.5)))) {
                 let ax = move |x: f32| a + (x - a) * k;
+                let dx = hud.as_ref().and_then(|h| h.shift(pi));
                 for v in vs.iter_mut() {
-                    v.x = (ofx + ax((v.x as f32 - ofx) / 16.0) * 16.0).round().clamp(0.0, 65535.0) as u16;
+                    let x = (v.x as f32 - ofx) / 16.0;
+                    v.x = (ofx + dx.map_or_else(|| ax(x), |d| x + d) * 16.0).round().clamp(0.0, 65535.0) as u16;
                 }
                 // a panel's scissor (the radar) moves with it. In a menu the narrowed pieces keep to the 4:3 box, as the
                 // screen's edge clipped them on the PS2: the vendor's animated lines lie beyond it (x -43 and past 512)
