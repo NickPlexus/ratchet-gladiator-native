@@ -1447,6 +1447,8 @@ fn run() -> std::process::ExitCode {
         .filter(|hz| (1.0..=1000.0).contains(hz));
     let mut hz = hz_override.unwrap_or_else(ee_oracle::ver::field_hz);
     let mut frame_time = Duration::from_secs_f64(1.0 / hz);
+    // F7 menu game speed (dbg_menu.rs): fields paced at hz * speed; PSS movies keep their own clock
+    let mut speed = 1.0f64;
     let trace_fields = use_gpu && std::env::var_os("DL_TRACE_SLOW_PRESENT").is_some_and(|v| v != "0");
     let hero_skin_on = use_gpu && std::env::var_os("DL_HERO_SKIN").is_some();
     let reproject_cams = use_gpu && reproject_requested();
@@ -1878,12 +1880,14 @@ fn run() -> std::process::ExitCode {
         }
         let now = Instant::now();
         let guest_hz = hz_override.unwrap_or_else(ee_oracle::ver::field_hz);
-        if hz != guest_hz {
+        let menu_speed = dbg_menu::speed();
+        if hz != guest_hz || speed != menu_speed {
             hz = guest_hz;
-            frame_time = Duration::from_secs_f64(1.0 / hz);
+            speed = menu_speed;
+            frame_time = Duration::from_secs_f64(1.0 / (hz * speed));
             next = now;
             use std::io::Write;
-            let _ = writeln!(log, "video pacing: {hz:.3} fields/s at field {field}");
+            let _ = writeln!(log, "video pacing: {hz:.3} fields/s x {speed} at field {field}");
         }
         next += frame_time;
         if next > now {

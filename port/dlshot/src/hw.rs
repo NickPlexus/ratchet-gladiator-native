@@ -938,7 +938,18 @@ fn subtitle_lines(boxes: &[Option<[f32; 4]>], mut anchors: Vec<f32>, w: f32) -> 
     if !*ON.get_or_init(|| std::env::var_os("DL_HUD_SUBS").is_none_or(|v| v != "0")) {
         return anchors;
     }
+    for (a, on) in anchors.iter_mut().zip(subtitle_pieces(boxes, w)) {
+        if on {
+            *a = w * 0.5;
+        }
+    }
+    anchors
+}
+
+/// The pieces of subtitle lines (`subtitle_lines`): the plates and what is drawn on them next to them.
+fn subtitle_pieces(boxes: &[Option<[f32; 4]>], w: f32) -> Vec<bool> {
     let n = boxes.len();
+    let mut out = vec![false; n];
     for k in 0..n {
         // (a plate 40..471 x about 344..372 for one line; the top bar's EXP frame and the bosses' bars are high up)
         let Some(p) = boxes[k].filter(|b| {
@@ -949,24 +960,74 @@ fn subtitle_lines(boxes: &[Option<[f32; 4]>], mut anchors: Vec<f32>, w: f32) -> 
         };
         let m = w * 0.02;
         let near = |b: &[f32; 4]| b[0] >= p[0] - m && b[2] <= p[2] + m && b[1] >= p[1] - m && b[3] <= p[3] + m;
-        anchors[k] = w * 0.5;
+        out[k] = true;
         // the pieces drawn right before and after it, as long as they lie on it (other targets in between are skipped)
         for j in (0..k).rev() {
             match boxes[j] {
-                Some(b) if near(&b) => anchors[j] = w * 0.5,
+                Some(b) if near(&b) => out[j] = true,
                 Some(_) => break,
                 None => {}
             }
         }
         for j in k + 1..n {
             match boxes[j] {
-                Some(b) if near(&b) => anchors[j] = w * 0.5,
+                Some(b) if near(&b) => out[j] = true,
                 Some(_) => break,
                 None => {}
             }
         }
     }
-    anchors
+    out
+}
+
+/// F7 menu "Hide HUD" (dlshot dbg_menu.rs).
+pub static HIDE_HUD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Prims to skip for HIDE_HUD (empty: none): on fields with a 3D pass while the game says no menu is open (ui 0 or 1:
+/// the game runs in mode 1 after its intro, F7-MENU-5; the pause root is mode 1 too but has no 3D pass; a
+/// menu's closing animation keeps DL_MENU_AFTER fields more, unknown = drawn), the 2D layer after the world on the
+/// display target (and, split screen, the upper half's HUD). Kept: full-width pieces (fades, bars, frame copies) and
+/// subtitle lines. Fields without a 3D pass (pause menu, map, front end) and movies are never touched.
+fn hidden_hud(cap: &Capture, t: Target) -> Vec<bool> {
+    static AFTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if !HIDE_HUD.load(std::sync::atomic::Ordering::Relaxed) {
+        return Vec::new();
+    }
+    if !matches!(cap.ui, Some(0) | Some(1)) {
+        let after = std::env::var("DL_MENU_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+        AFTER.store(after, std::sync::atomic::Ordering::Relaxed);
+        return Vec::new();
+    }
+    if AFTER.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+        return Vec::new();
+    }
+    let Some(start) = cap.hud_start else { return Vec::new() };
+    let w = t.w as f32;
+    let bx = |i: usize| -> Option<[f32; 4]> {
+        let (ty, vs, si) = &cap.prims[i];
+        let st = &cap.states[*si as usize];
+        let c = ((st[0] >> 9) & 1) as usize;
+        if *ty < 3 || (reg(st, 0x4c + c) & 0x1ff) as u32 != t.fbp {
+            return None;
+        }
+        let xyo = reg(st, 0x18 + c);
+        let (ofx, ofy) = ((xyo & 0xffff) as f32, ((xyo >> 32) & 0xffff) as f32);
+        let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for v in &vs[..if *ty == 6 { 2 } else { 3 }] {
+            let (x, y) = ((v.x as f32 - ofx) / 16.0, (v.y as f32 - ofy) / 16.0);
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+        }
+        Some(b)
+    };
+    let mut hide = vec![false; cap.prims.len()];
+    let ranges = [Some((start, cap.prims.len())), split_hud_range(cap, t, start, false)];
+    for (lo, hi) in ranges.into_iter().flatten() {
+        let boxes: Vec<Option<[f32; 4]>> = (lo..hi).map(bx).collect();
+        for (k, (b, sub)) in boxes.iter().zip(subtitle_pieces(&boxes, w)).enumerate() {
+            hide[lo + k] = !sub && b.is_some_and(|b| b[2] - b[0] < w * 0.98);
+        }
+    }
+    hide
 }
 
 #[cfg(test)]
@@ -1470,7 +1531,8 @@ impl Repeat {
             if let Some((bg, ow, oh, pipe)) = &s.osd {
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, bg, &[]);
-                pass.set_viewport((s.w - ow - 8) as f32, 8.0, *ow as f32, *oh as f32, 0.0, 1.0);
+                let (ox, oy) = osd::place(s.w, s.h, *ow, *oh);
+                pass.set_viewport(ox, oy, *ow as f32, *oh as f32, 0.0, 1.0);
                 pass.draw(0..3, 0..1);
             }
         }
@@ -1644,6 +1706,8 @@ pub struct Hw {
     osd_tex: Option<(wgpu::Texture, wgpu::BindGroup, u32, u32)>,
     /// Draw the counters (the last picture given in `osd`).
     pub osd_show: bool,
+    /// The F7 menu picture (osd::CENTER) is blended over the frame: its pipeline for the window format.
+    osd_blend: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     pub hero: Option<hero_pass::HeroFrame>,
     hero_pass: Option<hero_pass::HeroPass>,
     anisotropy: f64,
@@ -2120,7 +2184,7 @@ impl Hw {
             }],
         });
         let anisotropy = std::env::var("DL_ANISO").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if windowed && !adapter_is_integrated() { 4 } else { 1 }).clamp(1, 16) as f64;
-        let mut hw = Hw { failed, failure_wake, movie: None, movie_active: false, movie_pipe: None, osd: None, osd_tex: None, osd_show: false, hero: None, hero_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, readback_pack_failed: false, ms_date_layout, instance: inst, window_handle, surface_recovery_attempted: false, surface: Arc::new(std::sync::Mutex::new(surface.map(|s| (s, None)))), repeat: None, field_camera: None, rp_field: 0, rp_mask: [0; 8], rp_hz: 59.94, rp: None, retained: None, adapter: ad, pipes: HashMap::new(), texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), hd_async: std::env::var_os("DL_HD_ASYNC").is_some_and(|v| v == "1").then(hd_textures::AsyncLoader::new), hd_pending: HashSet::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() };
+        let mut hw = Hw { failed, failure_wake, movie: None, movie_active: false, movie_pipe: None, osd: None, osd_tex: None, osd_show: false, osd_blend: None, hero: None, hero_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, readback_pack_failed: false, ms_date_layout, instance: inst, window_handle, surface_recovery_attempted: false, surface: Arc::new(std::sync::Mutex::new(surface.map(|s| (s, None)))), repeat: None, field_camera: None, rp_field: 0, rp_mask: [0; 8], rp_hz: 59.94, rp: None, retained: None, adapter: ad, pipes: HashMap::new(), texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), hd_async: std::env::var_os("DL_HD_ASYNC").is_some_and(|v| v == "1").then(hd_textures::AsyncLoader::new), hd_pending: HashSet::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() };
         hw.ensure_pipeline(Key { blend: None, shadow_count: false, ztst: 1, zw: true, mask: 15, date: 0, samples });
         hw.ensure_blit();
         let surface_result = hw.configure_window(640, 448);
@@ -2401,6 +2465,7 @@ impl Hw {
         let sc_stat = std::env::var("DL_SC_STAT").ok().and_then(|v| v.parse::<u64>().ok());
         let radar_bezel = misplaced_radar_bezel(cap, t);
         let hud = hud_edges(cap, t, &radar_bezel);
+        let hide_hud = hidden_hud(cap, t);
         let mut last_target_layout = [None; 512];
         let mut draw_state: Option<(u32, u64, DrawState)> = None;
         for (pi, &(ty, vs, si)) in cap.prims.iter().enumerate() {
@@ -2414,6 +2479,9 @@ impl Hw {
                 barriers.push((draws.len(), next_up));
                 bar = draws.len();
                 next_up += 1;
+            }
+            if hide_hud.get(pi).copied().unwrap_or(false) {
+                continue;
             }
             stats.prims += 1;
             let st = &cap.states[si as usize];
@@ -3771,6 +3839,37 @@ impl Hw {
         Ok(())
     }
 
+    /// The F7 menu's pipeline: the OSD picture (premultiplied RGBA 0..255) blended over the window.
+    fn osd_blend_pipe(&self, fmt: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+        const WGSL: &str = "@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+struct O { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> O {
+    var o: O;
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    o.pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    o.uv = vec2<f32>(p.x, 1.0 - p.y);
+    return o;
+}
+@fragment fn fs(o: O) -> @location(0) vec4<f32> {
+    return clamp(textureSample(src, smp, o.uv) / 255.0, vec4<f32>(0.0), vec4<f32>(1.0));
+}";
+        let module = self.dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("osd blend"), source: wgpu::ShaderSource::Wgsl(WGSL.into()) });
+        let (bgl, _, _) = self.blit.as_ref().unwrap();
+        let layout = self.dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("osd blend"), bind_group_layouts: &[Some(bgl)], immediate_size: 0 });
+        self.dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("osd blend"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: fmt, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })] }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
     /// The target stretched over the window's swapchain, size `w` x `h`.
     pub fn present_window(&mut self, w: u32, h: u32) -> bool {
         if w == 0 || h == 0 {
@@ -3820,6 +3919,13 @@ impl Hw {
                 return false;
             }
         };
+        let menu = self.osd_show && osd::CENTER.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(fmt) = cfg.as_ref().map(|c| c.0.format).filter(|_| menu) {
+            if self.osd_blend.as_ref().is_none_or(|b| b.0 != fmt) {
+                let pipe = self.osd_blend_pipe(fmt);
+                self.osd_blend = Some((fmt, pipe));
+            }
+        }
         let (bgl, _, sampler) = self.blit.as_ref().unwrap();
         let bg: &wgpu::BindGroup = if movie_on {
             &self.movie.as_ref().unwrap().1
@@ -3882,8 +3988,12 @@ impl Hw {
                 }
                 if let Some(t) = self.osd_tex.as_ref().filter(|t| t.2 + 8 <= w && t.3 + 8 <= h) {
                     // 1:1 pixels in the corner (whole-pixel viewport: the linear sampler hits texel centres, sharp text)
+                    if let Some(b) = self.osd_blend.as_ref().filter(|_| menu) {
+                        pass.set_pipeline(&b.1);
+                    }
                     pass.set_bind_group(0, &t.1, &[]);
-                    pass.set_viewport((w - t.2 - 8) as f32, 8.0, t.2 as f32, t.3 as f32, 0.0, 1.0);
+                    let (ox, oy) = osd::place(w, h, t.2, t.3);
+                    pass.set_viewport(ox, oy, t.2 as f32, t.3 as f32, 0.0, 1.0);
                     pass.draw(0..3, 0..1);
                 }
             }
@@ -3923,7 +4033,7 @@ impl Hw {
                     wgpu::TexelCopyTextureInfo { texture: &r.0, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                     wgpu::Extent3d { width: g.w, height: g.h, depth_or_array_layers: 1 },
                 );
-                let osd = self.osd_tex.as_ref().filter(|t| self.osd_show && t.2 + 8 <= w && t.3 + 8 <= h).map(|t| (t.1.clone(), t.2, t.3, cfg.as_ref().unwrap().1.clone()));
+                let osd = self.osd_tex.as_ref().filter(|t| self.osd_show && t.2 + 8 <= w && t.3 + 8 <= h).map(|t| (t.1.clone(), t.2, t.3, self.osd_blend.as_ref().filter(|_| menu).map_or_else(|| cfg.as_ref().unwrap().1.clone(), |b| b.1.clone())));
                 let fmt = cfg.as_ref().unwrap().0.format;
                 let cam = self.field_camera.take().filter(|_| g.w * 416 == g.h * 512);
                 let rp_shown = match (self.rp.as_mut(), cam) {
