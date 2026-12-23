@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/download/v2026.12.22/GladiatorPC-Setup-2026.12.22.exe"><b>⬇ Download the installer (v2026.12.22)</b></a>
+  <a href="../../releases/download/v2026.12.23/GladiatorPC-Setup-2026.12.23.exe"><b>⬇ Download the installer (v2026.12.23)</b></a>
   &nbsp;·&nbsp; <a href="#-system-requirements">Requirements</a>
   &nbsp;·&nbsp; <a href="#-gallery">Gallery</a>
   &nbsp;·&nbsp; <a href="#-known-issues">Known issues</a>
@@ -21,18 +21,17 @@
 
 > You only need this section to play.
 
-1. **Download** [GladiatorPC-Setup-2026.12.22.exe](../../releases/download/v2026.12.22/GladiatorPC-Setup-2026.12.22.exe) and run it.
+1. **Download** [GladiatorPC-Setup-2026.12.23.exe](../../releases/download/v2026.12.23/GladiatorPC-Setup-2026.12.23.exe) and run it.
 2. **Pick your ISO**: *Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)*, disc ID **SCES-53285**. Other regions are not supported yet.
 3. **Pick an empty folder** and press **Install**. Setup checks the image and copies it into the game folder.
 4. Press **Close and Play**, or start **Ratchet꞉ Gladiator** from the desktop shortcut later.
 
-**New in v2026.12.22:**
+**New in v2026.12.23:**
 
-- **The game picks a working graphics mode by itself.** It tests the GPU at start, falls back to another mode if a check fails, and restarts itself in the next mode if the world stays black during play. A report is saved on your PC.
-- **Faster multiplayer and co-op:** four-player split screen on Ghost Station went from 14–16 to a steady 30 FPS on the recommended PC, and a recorded co-op stretch from about 45 to 58 FPS.
-- **Cleaner picture:** fixed cutscene edges on wide screens, menus and the map, and the prerecorded movie on Shaar.
+- **Interface fixed on wide screens:** the maps stay whole, and the vendor, equipment screens and subtitles are no longer cut off or stretched, at 16:9 and 21:9.
+- **Split screen:** the same HUD for both players, a working big map in each view, and far less flicker of unfinished frames in the lower one.
 
-True widescreen, 60 Hz cutscenes and see-through glass arrived in v2026.12.21: see [docs/WIDESCREEN.md](docs/WIDESCREEN.md).
+The game has picked a working graphics mode by itself since v2026.12.22, which also made multiplayer and co-op faster. True widescreen, 60 Hz cutscenes and see-through glass arrived in v2026.12.21: see [docs/WIDESCREEN.md](docs/WIDESCREEN.md).
 
 <p align="center">
   <img src="docs/img/windows-installer.png" alt="Installer: ISO and installation folder selection" width="70%">
@@ -161,7 +160,7 @@ To try another build, install it into a fresh folder. Saves stay where they are.
 
 ## 🐞 Known issues
 
-- **Split-screen:** the lower Station view can lose geometry or HUD between frames; the P2 vendor prompt may show without text. Co-op beyond Station needs more testing.
+- **Split-screen:** the "challenge complete" screen does not show in co-op (you can still continue with the button); the P2 vendor prompt may show without text. Co-op beyond Station needs more testing.
 - **Performance:** busy scenes can drop below 60 FPS even on the recommended PC. Shaar is the heaviest place measured so far: the picture can drop to 25–35 FPS there, with brief dips in game speed.
 - **Sound:** short dropouts or crackle can be heard now and then.
 - **Menus and subtitles:** some overlay clipping and subtitle timing issues remain.
@@ -174,7 +173,7 @@ The plan is in the [roadmap](docs/ROADMAP.md); reproducible captures are listed 
 
 Please include:
 
-1. The release (for example `v2026.12.22`), your CPU, GPU and Windows version.
+1. The release (for example `v2026.12.23`), your CPU, GPU and Windows version.
 2. The planet or challenge, and what you did right before the problem.
 3. For stutter: the F10 counters or a short recording.
 4. For controllers: how each pad is connected and which player it is.
