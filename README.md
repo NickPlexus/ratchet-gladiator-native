@@ -112,6 +112,7 @@ Ultrawide, 21:9:
 | Start (pause) / Select | Enter or Esc / Tab | Start / Select |
 | Show FPS and game speed | F10 | — |
 | Release / recapture the mouse | F11 | — |
+| Debug menu (experimental; progress is not saved after a change until restart) | F7 | — |
 | Quit | Alt+F4 | — |
 
 <img src="docs/img/divider_dreadzone.png" width="100%" alt="">
