@@ -364,23 +364,12 @@ fn run() {
             let hr = hwseq.as_mut().unwrap();
             if let Some(asset) = hero_asset.as_ref() {
                 if !hero_textures_set {
-                    let tx: Vec<(u32, u32, Vec<u8>)> = asset.textures.iter().map(|t| (t.w, t.h, t.rgba.clone())).collect();
-                    hr.set_hero_textures(&tx);
+                    let tx: Vec<_> = asset.textures.iter().zip(&asset.mats).map(|(t, m)| ((t.w, t.h, t.levels.clone()), m.as_ref().map(|m| (m.w, m.h, m.levels.clone())))).collect();
+                    hr.set_hero_textures(0, &tx);
                     hero_textures_set = true;
                 }
-                // the EE state at this vblank is the picture this callback rasterizes (field n + 1)
-                hr.hero = hero_skin::snapshot(&cpu.mem.ram).map(|pose| hw::hero_pass::HeroFrame {
-                    subs: asset
-                        .subs
-                        .iter()
-                        .map(|sub| {
-                            let vs = hero_skin::project(sub, &pose).iter().map(|v| [v.x, v.y, v.z, v.w, v.uv[0], v.uv[1], v.shade]).collect();
-                            (sub.tex, vs, sub.idx.clone())
-                        })
-                        .collect(),
-                    ofx: 1792.0,
-                    ofy: 1824.0,
-                });
+                // the EE state at this vblank is the picture this callback rasterizes (field n + 1); station addresses
+                hr.hero = hero_skin::snapshot(&cpu.mem.ram, &hero_skin::Addrs::STATION).map(|pose| hero_skin::frame(&asset.subs, &pose, &hero_skin::Look::default(), 0));
             }
             let tg = hw::Target { fbp: hfbp, fbw: hfbw, w: hw_w, h: hw_h };
             let init = if hwseq_first { Some(&seq_init[..]) } else { None };

@@ -647,6 +647,24 @@ pub fn boot(iso_path: &str, stubs_path: &str, extra_hooks: Option<&str>) -> Resu
 /// from the interpreter and from the dispatcher in front of compiled code). True: the pc was handled (no instruction runs).
 pub fn stub(c: &mut Cpu, pc: u32) -> bool {
     let Some(mut k) = c.cold.take() else { return false };
+    if crate::pc_menu_host::is_hook(pc) {
+        // GAME SETTINGS (pc_menu_host): the game's own calls need the kernel in place
+        c.cold = Some(k);
+        if crate::pc_menu_host::on_hook(c, pc) {
+            return true;
+        }
+        let Some(back) = c.cold.take() else { return false };
+        k = back;
+    }
+    if crate::skin_menu::is_hook(pc) {
+        // Extra - Skins (skin_menu): our items, texts and armour loads
+        c.cold = Some(k);
+        if crate::skin_menu::on_hook(c, pc) {
+            return true;
+        }
+        let Some(back) = c.cold.take() else { return false };
+        k = back;
+    }
     if let Some(hp) = horplus_begin(c, &mut k, pc) {
         // Run the camera function with the widened horizontal FOV. DL_WIDEVIEW=0: give the game its own value back after it.
         k.horplus_busy = true;
@@ -1241,6 +1259,12 @@ pub fn install(c: &mut Cpu, full: bool) {
             idx.extend(GRID.iter().map(|&(_, _, fill, _)| (fill >> 2) as usize));
         }
         c.mem.rearm_tick(0);
+    }
+    if crate::pc_menu_host::enabled() {
+        idx.extend(crate::pc_menu_host::hook_pcs().iter().map(|&p| ((p & 0x01ff_ffff) >> 2) as usize));
+    }
+    if crate::skin_menu::enabled() {
+        idx.extend(crate::skin_menu::hook_pcs().iter().map(|&p| ((p & 0x01ff_ffff) >> 2) as usize));
     }
     for i in idx {
         c.stub_bits[i >> 6] |= 1 << (i & 63);

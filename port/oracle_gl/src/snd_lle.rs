@@ -58,6 +58,55 @@ static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// Bytes of the stream-channel read (cmd 56) the driver has still to DMA to the EE: (first EE address, end address, bytes left)
 static STREAM: Mutex<Option<(u32, u32, i64)>> = Mutex::new(None);
 
+// Sound ahead of a slow game (idea from Tools/ratchet3-pc-remaster port/uya/src/audio.rs `mix`, GPL-3.0-or-later): when the EE
+// has not posted a field for a while and the device queue runs low, the sound thread runs the IOP on in short steps so the
+// device keeps playing. The fields that follow still get their full time (no debt), so repeated sounds keep their rhythm.
+// The steps' SIF DMA writes stay in the kernel's queue and reach the EE with the next job (RPC or field), in their order.
+// Live play only: play.rs turns it on with an audio device and no replay; dl-shot and replays never do (determinism).
+static AHEAD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A movie plays its own sound into `SAMPLES`: no steps meanwhile.
+static AHEAD_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Short steps run so far (dl-play.log prints them with the underruns).
+pub static AHEAD_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The sound thread looks at the queue this often while no job comes.
+const AHEAD_WAKE: std::time::Duration = std::time::Duration::from_millis(2);
+/// Frames (48 kHz): start below ~33 ms of queued sound, stop at ~67 ms. The decision is by queue level, not by how late
+/// the field is: 17-25 ms fields are never "overdue" yet drain the queue (crackle at 35-55 FPS, 24.12). At a steady 60 FPS
+/// the queue stays near play.rs TARGET_QUEUE (3200) minus one field, above the start level, so no steps run. The stop level
+/// equals TARGET_QUEUE, so a device that ran dry restarts after the steps instead of waiting for the next field.
+const AHEAD_LOW: usize = 1600;
+const AHEAD_TARGET: usize = 3200;
+/// IOP time of one step: an RPC that arrives meanwhile waits at most this long (plus its own run).
+const AHEAD_STEP_US: u64 = 2000;
+
+/// Live play with an audio device and no replay: lets the sound thread run ahead of slow fields. DL_SND_AHEAD=0 keeps it off.
+pub fn set_ahead(on: bool) {
+    let on = on && !std::env::var_os("DL_SND_AHEAD").is_some_and(|v| v == "0");
+    AHEAD_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// True while a movie owns the audio queue.
+pub fn hold_ahead(hold: bool) {
+    AHEAD_HOLD.store(hold, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the sound thread should run one more short step: the queue is low (below `AHEAD_LOW` to start, below
+/// `AHEAD_TARGET` to go on once started).
+fn ahead_wanted(topping: bool, queued: usize) -> bool {
+    queued < if topping { AHEAD_TARGET } else { AHEAD_LOW }
+}
+
+/// The SPU2 frames made so far go to the device queue.
+fn push_out(l: &mut Lle) {
+    if !l.k.spu.out.is_empty() {
+        let mut q = SAMPLES.lock().unwrap();
+        q.extend(l.k.spu.out.drain(..));
+        while q.len() > MAX_QUEUED {
+            q.pop_front();
+        }
+    }
+}
+
 /// An EE -> IOP DMA (the game's sceSifSetDma): the bytes land in the real driver's IOP RAM.
 pub fn iop_write(dst: u32, bytes: &[u8]) {
     if let Some(w) = WORKER.lock().unwrap().as_ref() {
@@ -234,7 +283,32 @@ fn apply_writes(writes: Writes, ee: &mut [u8]) {
 
 /// The sound thread: owns the IOP, runs the jobs in the order they were posted.
 fn worker_main(mut l: Lle, rx: std::sync::mpsc::Receiver<Msg>, field_tx: std::sync::mpsc::Sender<Writes>, rpc_tx: std::sync::mpsc::Sender<RpcOut>) {
-    while let Ok(m) = rx.recv() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::mpsc::RecvTimeoutError;
+    // no steps before the first field (boot, loading)
+    let mut last_field: Option<std::time::Instant> = None;
+    let mut topping = false;
+    loop {
+        let m = match last_field {
+            Some(_) if AHEAD_ON.load(Relaxed) => match rx.recv_timeout(if topping { std::time::Duration::ZERO } else { AHEAD_WAKE }) {
+                Ok(m) => m,
+                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Timeout) => {
+                    let queued = SAMPLES.lock().unwrap().len();
+                    topping = !AHEAD_HOLD.load(Relaxed) && ahead_wanted(topping, queued);
+                    if topping {
+                        let _ = l.k.audio_field(&mut l.cpu, AHEAD_STEP_US, 3_000_000);
+                        push_out(&mut l);
+                        AHEAD_STEPS.fetch_add(1, Relaxed);
+                    }
+                    continue;
+                }
+            },
+            _ => match rx.recv() {
+                Ok(m) => m,
+                Err(_) => return,
+            },
+        };
         match m {
             Msg::IopWrite(dst, bytes) => {
                 if l.k.log {
@@ -268,13 +342,8 @@ fn worker_main(mut l: Lle, rx: std::sync::mpsc::Receiver<Msg>, field_tx: std::sy
                 let _ = l.k.audio_field(&mut l.cpu, us, 20_000_000);
                 let writes = std::mem::take(&mut l.k.ee_writes);
                 debug_wav(&l);
-                if !l.k.spu.out.is_empty() {
-                    let mut q = SAMPLES.lock().unwrap();
-                    q.extend(l.k.spu.out.drain(..));
-                    while q.len() > MAX_QUEUED {
-                        q.pop_front();
-                    }
-                }
+                push_out(&mut l);
+                (last_field, topping) = (Some(std::time::Instant::now()), false);
                 if field_tx.send(writes).is_err() {
                     return;
                 }
@@ -498,6 +567,64 @@ pub fn record_field() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The device pulls `chunk` frames every chunk/48 ms and, like play.rs, (re)starts only with TARGET_QUEUE (3200) frames
+    /// queued; a field brings one 60 Hz field of frames every `field_ms`; the sound thread checks every AHEAD_WAKE and adds
+    /// AHEAD_STEP_US of frames per step while `ahead_wanted`. Returns (underruns, steps).
+    fn simulate(field_ms: f64, chunk: f64, ahead: bool) -> (u32, u32) {
+        let (mut queue, mut started, mut underruns, mut steps) = (3200.0f64, false, 0, 0);
+        let (step_frames, field_frames) = (AHEAD_STEP_US as f64 * 0.048, 800.0);
+        let (mut next_field, mut next_pull, mut topping) = (field_ms, 0.0f64, false);
+        for t in 0..60_000u32 {
+            let t = t as f64 * 0.25;
+            if t >= next_field {
+                next_field += field_ms;
+                queue += field_frames;
+                topping = false;
+            }
+            if ahead && t % AHEAD_WAKE.as_millis() as f64 == 0.0 {
+                topping = ahead_wanted(topping, queue as usize);
+                while topping {
+                    queue += step_frames;
+                    steps += 1;
+                    topping = ahead_wanted(topping, queue as usize);
+                }
+            }
+            if t >= next_pull {
+                next_pull += chunk / 48.0;
+                if !started && queue >= 3200.0 {
+                    started = true;
+                }
+                if started {
+                    if queue < chunk {
+                        (queue, started) = (0.0, false);
+                        underruns += 1;
+                    } else {
+                        queue -= chunk;
+                    }
+                }
+            }
+        }
+        (underruns, steps)
+    }
+
+    #[test]
+    fn ahead_feeds_slow_fields_only() {
+        for chunk in [48.0, 480.0] {
+            // 40 ms fields: starved without the steps
+            assert!(simulate(40.0, chunk, false).0 > 10);
+            // 35-60 FPS and slower: no underrun with the steps
+            for ms in [17.0, 18.0, 20.0, 22.0, 24.0, 25.0, 27.0, 33.0, 40.0] {
+                let (underruns, steps) = simulate(ms, chunk, true);
+                assert_eq!(underruns, 0, "{ms} ms fields, {chunk} frame pulls");
+                // no debt: the steps make up the missing sound, not much more (15 s run, 96 frames a step)
+                let missing = 15_000.0 * 48.0 * (1.0 - 1000.0 / 60.0 / ms);
+                assert!((steps as f64 * 96.0) < missing + 3200.0, "{ms} ms: {steps} steps");
+            }
+            // steady 60 FPS: never a step
+            assert_eq!(simulate(1000.0 / 60.0, chunk, true), (0, 0));
+        }
+    }
 
     fn batch(commands: &[(u16, &[u8])]) -> Vec<u8> {
         let mut data = (commands.len() as u32).to_le_bytes().to_vec();

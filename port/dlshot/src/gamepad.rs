@@ -121,7 +121,13 @@ impl Gamepads {
         use sdl2::event::Event;
         match event {
             Event::ControllerButtonDown { which, button, .. } => {
-                let mask = BUTTONS.iter().find(|(b, _)| *b == button).map_or(0, |&(_, mask)| mask);
+                let mask = match crate::settings_ui::pad_map() {
+                    Some(m) => {
+                        let name = button.string();
+                        m.buttons(|n| n == name)
+                    }
+                    None => BUTTONS.iter().find(|(b, _)| *b == button).map_or(0, |&(_, mask)| mask),
+                };
                 if let Some(slot) = self.slots.iter_mut().find(|slot| slot.holds(which)) {
                     slot.taps |= mask;
                 }
@@ -173,7 +179,28 @@ impl Gamepads {
     }
 }
 
+/// P1's physical inputs held now, by input_map::PAD_INPUTS name (binding capture and the settings list's own keys).
+pub fn p1_inputs() -> Vec<&'static str> {
+    GAMEPAD.with_borrow(|pads| {
+        let Some(pad) = pads.as_ref().and_then(|p| p.slots[0].pad.as_ref()) else { return Vec::new() };
+        crate::input_map::PAD_INPUTS.iter().map(|p| p.0).filter(|n| input_down(pad, n)).collect()
+    })
+}
+
+fn input_down(pad: &GameController, name: &str) -> bool {
+    match name {
+        "lefttrigger" => pad.axis(Axis::TriggerLeft) >= 4096,
+        "righttrigger" => pad.axis(Axis::TriggerRight) >= 4096,
+        _ => Button::from_string(name).is_some_and(|b| pad.button(b)),
+    }
+}
+
 fn read(pad: &GameController) -> State {
+    if let Some(m) = crate::settings_ui::pad_map() {
+        let right = stick(pad.axis(Axis::RightX), pad.axis(Axis::RightY));
+        let left = stick(pad.axis(Axis::LeftX), pad.axis(Axis::LeftY));
+        return State { buttons: m.buttons(|n| input_down(pad, n)), sticks: m.sticks([right[0], right[1], left[0], left[1]]) };
+    }
     let mut buttons = 0;
     for (button, mask) in BUTTONS {
         if pad.button(button) {

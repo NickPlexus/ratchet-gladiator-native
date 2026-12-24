@@ -10,6 +10,7 @@ use wgpu::util::DeviceExt;
 
 mod shadow_rov;
 mod hd_textures;
+mod pipe_cache;
 use shadow_rov::ShadowRov;
 
 /// Diagnostics line for dl-play.log (written by the GPU thread, read by the log).
@@ -87,6 +88,88 @@ impl Key {
     fn reads_blend_dst(self) -> bool {
         shader_blend(self.blend)
     }
+}
+
+/// The pipeline of fixed-function state `k` (on the render thread, or on the warm-up thread: pipe_cache.rs).
+fn build_pipeline(b: &pipe_cache::Builder, k: Key) -> wgpu::RenderPipeline {
+    use wgpu::{BlendComponent as BC, BlendFactor as F, BlendOperation as O};
+    let blend = k.blend.filter(|_| !k.reads_blend_dst()).map(|(a, b, c, d)| {
+        let cf = match c {
+            0 => F::SrcAlpha,
+            1 => F::DstAlpha,
+            _ => F::Constant,
+        };
+        let icf = match c {
+            0 => F::OneMinusSrcAlpha,
+            1 => F::OneMinusDstAlpha,
+            _ => F::OneMinusConstant,
+        };
+        // (A - B) * C + D with A, B, D in {Cs 0, Cd 1, 0 2}
+        let (s, dd, op) = match (a, b, d) {
+            (0, 1, 1) => (cf, icf, O::Add),
+            (0, 2, 1) => (cf, F::One, O::Add),
+            (0, 2, 2) => (cf, F::Zero, O::Add),
+            (2, 0, 1) => (cf, F::One, O::ReverseSubtract),
+            (1, 0, 0) => (icf, cf, O::Add),
+            (1, 2, 0) => (F::One, cf, O::Add),
+            (1, 2, 2) => (F::Zero, cf, O::Add),
+            (0, 1, 2) => (cf, cf, O::Subtract),
+            (2, 1, 0) => (F::One, cf, O::Subtract),
+            (2, 1, 1) => (F::Zero, icf, O::Add),
+            (_, _, 1) if a == b => (F::Zero, F::One, O::Add),
+            (_, _, 0) if a == b => (F::One, F::Zero, O::Add),
+            _ => (F::One, F::Zero, O::Add),
+        };
+        wgpu::BlendState { color: BC { src_factor: s, dst_factor: dd, operation: op }, alpha: BC { src_factor: F::One, dst_factor: if k.shadow_count { F::One } else { F::Zero }, operation: O::Add } }
+    });
+    let mut wm = wgpu::ColorWrites::empty();
+    for (i, w) in [wgpu::ColorWrites::RED, wgpu::ColorWrites::GREEN, wgpu::ColorWrites::BLUE, wgpu::ColorWrites::ALPHA].into_iter().enumerate() {
+        if k.mask & (1 << i) != 0 {
+            wm |= w;
+        }
+    }
+    let cmp = match k.ztst {
+        0 => wgpu::CompareFunction::Never,
+        2 => wgpu::CompareFunction::GreaterEqual,
+        3 => wgpu::CompareFunction::Greater,
+        _ => wgpu::CompareFunction::Always,
+    };
+    let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Uint8x4, 4 => Float32x3, 5 => Uint32];
+    b.dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("hw gs"),
+        layout: Some(&b.layout),
+        vertex: wgpu::VertexState {
+            module: &b.module,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<V>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &b.module,
+            entry_point: Some(if k.shadow_count { "fs_shadow_count" } else { "fs" }),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &[("gs_anisotropy", b.anisotropy)],
+                ..Default::default()
+            },
+            targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba16Float, blend, write_mask: wm })],
+        }),
+        primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth24PlusStencil8,
+            depth_write_enabled: Some(k.zw),
+            depth_compare: Some(cmp),
+            stencil: if k.date != 0 {
+                let f = wgpu::StencilFaceState { compare: wgpu::CompareFunction::Equal, fail_op: wgpu::StencilOperation::Keep, depth_fail_op: wgpu::StencilOperation::Keep, pass_op: wgpu::StencilOperation::Keep };
+                wgpu::StencilState { front: f, back: f, read_mask: 0xff, write_mask: 0 }
+            } else {
+                Default::default()
+            },
+            bias: Default::default(),
+        }),
+        multisample: wgpu::MultisampleState { count: k.samples, ..Default::default() },
+        multiview_mask: None,
+        cache: b.cache.as_ref(),
+    })
 }
 
 /// GS blends (A - B) * C + D with no fixed-function form, done in the shader from the destination color: for example
@@ -1709,7 +1792,8 @@ pub struct Hw {
     /// The F7 menu picture (osd::CENTER) is blended over the frame: its pipeline for the window format.
     osd_blend: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     pub hero: Option<hero_pass::HeroFrame>,
-    hero_pass: Option<hero_pass::HeroPass>,
+    /// one per uploaded hero asset (set_hero_textures)
+    hero_pass: Vec<Option<hero_pass::HeroPass>>,
     anisotropy: f64,
     samples: u32,
     dev: wgpu::Device,
@@ -1724,6 +1808,8 @@ pub struct Hw {
     readback_pack_failed: bool,
     ms_date_layout: wgpu::BindGroupLayout,
     pipes: HashMap<Key, wgpu::RenderPipeline>,
+    /// DL_PIPE_CACHE: the list of states met and their background warm-up (windowed play only).
+    pipe_warm: Option<pipe_cache::Warm>,
     /// The window's surface and its configuration + blit pipeline for that format (made at the first present).
     surface: SharedSurface,
     /// DL_FPS: the presenter thread's shared state (`start_repeat`) and the copy of the last presented field it shows
@@ -2094,6 +2180,9 @@ impl Hw {
         if rov_formats.clone().next().is_some() {
             required_features |= wgpu::Features::PASSTHROUGH_SHADERS;
         }
+        if windowed && pipe_cache::wants_driver_cache(&ad) {
+            required_features |= wgpu::Features::PIPELINE_CACHE;
+        }
         eprintln!("hw: MSAA {samples}x (requested {requested}x)");
         let (dev, q) = pollster::block_on(ad.request_device(&wgpu::DeviceDescriptor { label: Some("hw gs"), required_features, ..Default::default() })).map_err(|e| format!("device: {e}"))?;
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2184,7 +2273,11 @@ impl Hw {
             }],
         });
         let anisotropy = std::env::var("DL_ANISO").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if windowed && !adapter_is_integrated() { 4 } else { 1 }).clamp(1, 16) as f64;
-        let mut hw = Hw { failed, failure_wake, movie: None, movie_active: false, movie_pipe: None, osd: None, osd_tex: None, osd_show: false, osd_blend: None, hero: None, hero_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, readback_pack_failed: false, ms_date_layout, instance: inst, window_handle, surface_recovery_attempted: false, surface: Arc::new(std::sync::Mutex::new(surface.map(|s| (s, None)))), repeat: None, field_camera: None, rp_field: 0, rp_mask: [0; 8], rp_hz: 59.94, rp: None, retained: None, adapter: ad, pipes: HashMap::new(), texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), hd_async: std::env::var_os("DL_HD_ASYNC").is_some_and(|v| v == "1").then(hd_textures::AsyncLoader::new), hd_pending: HashSet::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() };
+        let mut hw = Hw { failed, failure_wake, movie: None, movie_active: false, movie_pipe: None, osd: None, osd_tex: None, osd_show: false, osd_blend: None, hero: None, hero_pass: Vec::new(), anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, readback_pack_failed: false, ms_date_layout, instance: inst, window_handle, surface_recovery_attempted: false, surface: Arc::new(std::sync::Mutex::new(surface.map(|s| (s, None)))), repeat: None, field_camera: None, rp_field: 0, rp_mask: [0; 8], rp_hz: 59.94, rp: None, retained: None, adapter: ad, pipes: HashMap::new(), pipe_warm: None, texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), hd_async: std::env::var_os("DL_HD_ASYNC").is_some_and(|v| v == "1").then(hd_textures::AsyncLoader::new), hd_pending: HashSet::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() };
+        if windowed && pipe_cache::enabled() {
+            let b = pipe_cache::Builder { dev: hw.dev.clone(), layout: hw.layout.clone(), module: hw.module.clone(), anisotropy: hw.anisotropy, cache: None };
+            hw.pipe_warm = Some(pipe_cache::Warm::start(&hw.dev, &hw.adapter, samples, b, build_pipeline));
+        }
         hw.ensure_pipeline(Key { blend: None, shadow_count: false, ztst: 1, zw: true, mask: 15, date: 0, samples });
         hw.ensure_blit();
         let surface_result = hw.configure_window(640, 448);
@@ -2199,87 +2292,12 @@ impl Hw {
         if !self.pipes.contains_key(&k) {
             let compile = std::env::var_os("DL_HW_PSO_LOG").is_some_and(|v| v != "0");
             let started = compile.then(std::time::Instant::now);
-            use wgpu::{BlendComponent as BC, BlendFactor as F, BlendOperation as O};
-            let blend = k.blend.filter(|_| !k.reads_blend_dst()).map(|(a, b, c, d)| {
-                let cf = match c {
-                    0 => F::SrcAlpha,
-                    1 => F::DstAlpha,
-                    _ => F::Constant,
-                };
-                let icf = match c {
-                    0 => F::OneMinusSrcAlpha,
-                    1 => F::OneMinusDstAlpha,
-                    _ => F::OneMinusConstant,
-                };
-                // (A - B) * C + D with A, B, D in {Cs 0, Cd 1, 0 2}
-                let (s, dd, op) = match (a, b, d) {
-                    (0, 1, 1) => (cf, icf, O::Add),
-                    (0, 2, 1) => (cf, F::One, O::Add),
-                    (0, 2, 2) => (cf, F::Zero, O::Add),
-                    (2, 0, 1) => (cf, F::One, O::ReverseSubtract),
-                    (1, 0, 0) => (icf, cf, O::Add),
-                    (1, 2, 0) => (F::One, cf, O::Add),
-                    (1, 2, 2) => (F::Zero, cf, O::Add),
-                    (0, 1, 2) => (cf, cf, O::Subtract),
-                    (2, 1, 0) => (F::One, cf, O::Subtract),
-                    (2, 1, 1) => (F::Zero, icf, O::Add),
-                    (_, _, 1) if a == b => (F::Zero, F::One, O::Add),
-                    (_, _, 0) if a == b => (F::One, F::Zero, O::Add),
-                    _ => (F::One, F::Zero, O::Add),
-                };
-                wgpu::BlendState { color: BC { src_factor: s, dst_factor: dd, operation: op }, alpha: BC { src_factor: F::One, dst_factor: if k.shadow_count { F::One } else { F::Zero }, operation: O::Add } }
-            });
-            let mut wm = wgpu::ColorWrites::empty();
-            for (i, w) in [wgpu::ColorWrites::RED, wgpu::ColorWrites::GREEN, wgpu::ColorWrites::BLUE, wgpu::ColorWrites::ALPHA].into_iter().enumerate() {
-                if k.mask & (1 << i) != 0 {
-                    wm |= w;
-                }
-            }
-            let cmp = match k.ztst {
-                0 => wgpu::CompareFunction::Never,
-                2 => wgpu::CompareFunction::GreaterEqual,
-                3 => wgpu::CompareFunction::Greater,
-                _ => wgpu::CompareFunction::Always,
-            };
-            let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Uint8x4, 4 => Float32x3, 5 => Uint32];
-            let p = self.dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("hw gs"),
-                layout: Some(&self.layout),
-                vertex: wgpu::VertexState {
-                    module: &self.module,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<V>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &self.module,
-                    entry_point: Some(if k.shadow_count { "fs_shadow_count" } else { "fs" }),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &[("gs_anisotropy", self.anisotropy)],
-                        ..Default::default()
-                    },
-                    targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba16Float, blend, write_mask: wm })],
-                }),
-                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: wgpu::TextureFormat::Depth24PlusStencil8,
-                    depth_write_enabled: Some(k.zw),
-                    depth_compare: Some(cmp),
-                    stencil: if k.date != 0 {
-                        let f = wgpu::StencilFaceState { compare: wgpu::CompareFunction::Equal, fail_op: wgpu::StencilOperation::Keep, depth_fail_op: wgpu::StencilOperation::Keep, pass_op: wgpu::StencilOperation::Keep };
-                        wgpu::StencilState { front: f, back: f, read_mask: 0xff, write_mask: 0 }
-                    } else {
-                        Default::default()
-                    },
-                    bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState { count: k.samples, ..Default::default() },
-                multiview_mask: None,
-                cache: None,
-            });
+            let b = pipe_cache::Builder { dev: self.dev.clone(), layout: self.layout.clone(), module: self.module.clone(), anisotropy: self.anisotropy, cache: self.pipe_warm.as_ref().and_then(|w| w.cache().cloned()) };
+            let p = build_pipeline(&b, k);
             if let Some(started) = started {
                 eprintln!("hw pipeline: render {} {:?} {:.2} ms", self.frame, k, started.elapsed().as_secs_f64() * 1000.0);
             }
+            if let Some(w) = &mut self.pipe_warm { w.met(k); }
             self.pipes.insert(k, p);
         }
     }
@@ -2876,6 +2894,10 @@ impl Hw {
         let mut has_hd = false;
         let t1 = std::time::Instant::now();
         self.frame += 1;
+        if let Some(w) = &mut self.pipe_warm {
+            let pipes = &mut self.pipes;
+            w.poll(|k, p| { pipes.entry(k).or_insert(p); });
+        }
         if let Some(loader) = &mut self.hd_async { loader.begin_frame(self.frame); }
         for d in &draws {
             let index = d.tex as usize;
@@ -3270,6 +3292,18 @@ impl Hw {
             }
             last
         }).map(|k| k + 1);
+        // the hero lands in the GS context of the scene it is drawn into: its XYOFFSET, as the game set it this field
+        // (1824 at the station's arena, 1840 on planet 6; not a constant)
+        if let (Some(h), Some(k)) = (hero.as_mut(), hero_at) {
+            let st = &cap.states[(verts[draws[k - 1].first as usize].st / 2) as usize];
+            let xyo = reg(st, 0x18 + ((st[0] >> 9) & 1) as usize);
+            // 12.4 fixed point (station 0x7000 / 0x7200, planet 6 0x7000 / 0x7300)
+            (h.ofx, h.ofy) = ((xyo & 0xffff) as f32 / 16.0, ((xyo >> 32) & 0xffff) as f32 / 16.0);
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 300 == 0 {
+                eprintln!("hero pass: XYOFFSET {} {} (draw {} of {})", h.ofx, h.ofy, k - 1, draws.len());
+            }
+        }
         while i < draws.len() || bi < barriers.len() {
             // an upload into the main target (a barrier at this draw): what was recorded so far runs first
             while bi < barriers.len() && barriers[bi].0 <= i {
@@ -3482,7 +3516,9 @@ impl Hw {
                 }
             }
             if hero_at.is_some_and(|k| i >= k) {
-                if let (Some(h), Some(hp), Some(tg)) = (hero.take(), self.hero_pass.as_ref(), self.targets.get(&t.fbp)) {
+                if let Some(h) = hero.take() {
+                    let Some(hp) = self.hero_pass.get(h.asset).and_then(Option::as_ref) else { continue };
+                    let Some(tg) = self.targets.get(&t.fbp) else { continue };
                     hp.draw(&self.dev, &mut enc, tg, ts(t.fbp), &h);
                     depth_copies.clear();
                     resolved_snapshot = None; // the hero pass resolved into color: later frame reads copy from there
@@ -3557,15 +3593,23 @@ impl Hw {
     }
 
     /// Size (scaled pixels) of the GPU target at `fbp` (debug).
-    /// Uploads the replacement hero's textures (hero_pass.rs); `(width, height, RGBA8)` per texture index.
-    pub fn set_hero_textures(&mut self, textures: &[(u32, u32, Vec<u8>)]) {
+    /// Uploads one replacement hero asset's textures (hero_pass.rs): per texture index the colour map and its mat map, with
+    /// mip chains. False: the upload failed (the hero is then not drawn).
+    pub fn set_hero_textures(&mut self, asset: usize, textures: &[(hero_pass::MipTex, Option<hero_pass::MipTex>)]) -> bool {
         let scopes = gpu_scopes(&self.dev);
         let pass = hero_pass::HeroPass::new(&self.dev, &self.q, self.samples, textures);
+        if self.hero_pass.len() <= asset {
+            self.hero_pass.resize_with(asset + 1, || None);
+        }
         if let Some(e) = finish_gpu_scopes(scopes) {
             eprintln!("hw: optional hero initialization failed: {e}; keeping GS draws");
-            self.hero_pass = None;
+            self.hero_pass[asset] = None;
+            false
         } else if !self.failed.load(std::sync::atomic::Ordering::Relaxed) {
-            self.hero_pass = Some(pass);
+            self.hero_pass[asset] = Some(pass);
+            true
+        } else {
+            false
         }
     }
 

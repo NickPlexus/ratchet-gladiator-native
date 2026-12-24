@@ -2,12 +2,17 @@
 //! The `ee-oracle` binary diffs a run against a second savestate; `Machine`
 //! is the per-frame driver rac-rs uses to play from a savestate.
 
+/// Disc byte patches (dl-play's ra_skin.rs swaps an armour class with them).
+pub use iop989::disc_patch;
 pub mod isolvl;
 #[allow(dead_code)]
 mod wad;
 pub mod clock;
 pub mod ru_font;
 pub mod cold;
+pub mod pc_menu;
+pub mod pc_menu_host;
+pub mod skin_menu;
 pub mod ver;
 pub mod presentation;
 pub mod cpu;

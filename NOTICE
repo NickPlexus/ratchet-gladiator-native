@@ -1,0 +1,7 @@
+Third-party code in this port
+
+- port/oracle_gl/src/snd_lle.rs (sound running ahead of slow fields) and port/dlshot/src/pipe_cache.rs (the Vulkan pipeline
+  cache file handling) follow code of ratchet3-pc-remaster by sneid1, https://github.com/sneid1/ratchet3-pc-remaster,
+  GPL-3.0-or-later.
+- port/dlshot/vendor/wgpu-core and port/dlshot/vendor/wgpu-hal: wgpu 30.0.1 (MIT OR Apache-2.0) with two changes taken from
+  ratchet3-pc-remaster's vendor copies (see port/dlshot/vendor/README_PORT.txt).

@@ -14,6 +14,9 @@ mod prof;
 mod cutscene_hold;
 mod audio_rate;
 mod dbg_menu;
+mod input_map;
+mod settings_ui;
+mod user_settings;
 
 use ee_oracle::cpu::Cpu;
 use gsfull::crtc::Crtc;
@@ -164,7 +167,7 @@ fn coop_wide_split(cpu: &mut Cpu) {
 
 fn mouse_axis(d: f32) -> f32 {
     static SENS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
-    let s = *SENS.get_or_init(|| std::env::var("DL_MOUSE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0));
+    let s = settings_ui::mouse().map_or_else(|| *SENS.get_or_init(|| std::env::var("DL_MOUSE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0)), |m| m.0);
     let v = d * s / MOUSE_FULL;
     if v.abs() < 1e-3 {
         0.0
@@ -389,7 +392,10 @@ fn start_audio() -> Option<cpal::Stream> {
 }
 
 mod hero_skin;
+mod level_light;
 mod movie;
+mod ra_skin;
+mod skins;
 
 /// DL_HERO_SKIN: hero poses snapshotted on the game thread, keyed by the field's EE-ready instant (FieldTiming::ee_ready), for the GPU thread.
 /// DL_REPROJECT: each field's camera (world -> clip), keyed like HERO_POSES.
@@ -413,21 +419,24 @@ fn reproject_on() -> bool {
     reproject_requested() && (30.0..=480.0).contains(&output) && (output / game - 1.0).abs() > 0.01
 }
 
-static HERO_POSES: std::sync::Mutex<std::collections::VecDeque<(Instant, hero_skin::Pose)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+/// (field's EE-ready instant, asset index, pose)
+static HERO_POSES: std::sync::Mutex<std::collections::VecDeque<(Instant, usize, hero_skin::Pose)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 
-fn prepare_hero(subs: &[hero_skin::Sub], cap: &gsfull::gs::Capture) -> Option<hw::hero_pass::HeroFrame> {
+/// SKIN-RA-1 (ra_skin.rs): the hero of the field this capture shows.
+fn prepare_hero(cap: &gsfull::gs::Capture) -> Option<hw::hero_pass::HeroFrame> {
     let ready = cap.field_timing?.ee_ready;
-    let pose = {
+    let (asset, pose) = {
         let poses = HERO_POSES.lock().ok()?;
-        poses.iter().find(|(at, _)| *at == ready)?.1.clone()
+        let k = poses.iter().position(|(at, _, _)| *at == ready)?;
+        // the pose (with its camera) runs one field ahead of the picture (RA-FIT, 24.12): the previous field's entry, when
+        // it is the field just before (no gap of more than ~1.5 fields), else this one
+        let p = match k.checked_sub(1).map(|j| &poses[j]) {
+            Some(prev) if ready.saturating_duration_since(prev.0) <= Duration::from_millis(26) => prev,
+            _ => &poses[k],
+        };
+        (p.1, p.2.clone())
     };
-    let subs = subs.iter().map(|sub| {
-        let vertices = hero_skin::project(sub, &pose).into_iter()
-            .map(|v| [v.x, v.y, v.z, v.w, v.uv[0], v.uv[1], v.shade])
-            .collect();
-        (sub.tex, vertices, sub.idx.clone())
-    }).collect();
-    Some(hw::hero_pass::HeroFrame { subs, ofx: 1792.0, ofy: 1824.0 })
+    ra_skin::frame(asset, &pose)
 }
 
 fn main() -> std::process::ExitCode {
@@ -570,13 +579,39 @@ fn cursor_delta(win: &mut Window, captured: bool) -> (f32, f32) {
     (dz(d.0), dz(d.1))
 }
 
-fn read_input(win: &mut Window, captured: bool, wheel_frames: &mut u32, smooth: &mut (f32, f32)) -> Input {
+fn read_input(win: &mut Window, captured: bool, wheel_frames: &mut [u32; 2], smooth: &mut (f32, f32)) -> Input {
     let (rx, ry) = cursor_delta(win, captured);
     // light smoothing: the game samples the pad once per frame, the mouse moves in bursts
     smooth.0 = smooth.0 * 0.5 + rx * 0.5;
     smooth.1 = smooth.1 * 0.5 + ry * 0.5;
     let (dx, dy) = *smooth;
+    let act = win.is_active();
     let win: &Window = win;
+    let dy = if settings_ui::mouse().is_some_and(|m| m.1) { -dy } else { dy };
+    if let Some(km) = settings_ui::keymap() {
+        // settings.ini bindings (DL_USER_SETTINGS=1); the defaults give the same bits as the fixed layout below
+        let down = |v: u8| {
+            act && match v {
+                0x01 => win.get_mouse_down(MouseButton::Left),
+                0x02 => win.get_mouse_down(MouseButton::Right),
+                0x04 => win.get_mouse_down(MouseButton::Middle),
+                _ => settings_ui::vk_down(v),
+            }
+        };
+        let w = win.get_scroll_wheel().map_or(0.0, |(_, y)| y);
+        if w > 0.0 {
+            wheel_frames[0] = 6;
+        } else if w < 0.0 {
+            wheel_frames[1] = 6;
+        }
+        let (wu, wd) = (wheel_frames[0] > 0, wheel_frames[1] > 0);
+        wheel_frames[0] = wheel_frames[0].saturating_sub(1);
+        wheel_frames[1] = wheel_frames[1].saturating_sub(1);
+        let b = km.buttons(down, captured, wu, wd);
+        let (mx, my) = km.movement(down);
+        let sticks = [stick(mouse_axis(dx)), stick(mouse_axis(dy)), axis(mx < 0, mx > 0), axis(my < 0, my > 0)];
+        return Input { buttons: b, sticks, quit: false };
+    }
     let k = |key| win.is_key_down(key);
     let mut b = 0u16;
     let mut set = |on: bool, bit: u16| {
@@ -600,10 +635,10 @@ fn read_input(win: &mut Window, captured: bool, wheel_frames: &mut u32, smooth: 
     set(k(Key::Down), 0x4000);
     set(k(Key::Left), 0x8000);
     if win.get_scroll_wheel().is_some_and(|(_, y)| y != 0.0) {
-        *wheel_frames = 6; // hold R3 for a few frames so the game sees the press
+        wheel_frames[0] = 6; // hold R3 for a few frames so the game sees the press
     }
-    if *wheel_frames > 0 {
-        *wheel_frames -= 1;
+    if wheel_frames[0] > 0 {
+        wheel_frames[0] -= 1;
         b |= 0x400; // R3
     }
     let sticks = [
@@ -619,6 +654,16 @@ fn read_input(win: &mut Window, captured: bool, wheel_frames: &mut u32, smooth: 
 /// is gone from the window's key state by the next read. The left button counts only while the mouse is captured.
 fn taps_since_last(lmb: bool) -> u16 {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    if let Some(km) = settings_ui::keymap() {
+        // each key read once: GetAsyncKeyState clears its low bit
+        let mut t = [false; 256];
+        for k in km.keys.iter().flatten().flatten() {
+            if let input_map::Key::Vk(v) = *k {
+                t[v as usize] |= unsafe { GetAsyncKeyState(v as i32) } & 1 != 0;
+            }
+        }
+        return km.taps(|v| t[v as usize], lmb);
+    }
     const MAP: [(i32, u16); 17] = [
         (0x01, 0x8), (0x02, 0x10), (0x51, 0x10), (0x20, 0x40), (0x45, 0x80), (0x43, 0x20), (0xa0, 0x4), (0xa2, 0x1),
         (0x46, 0x2), (0x52, 0x200), (0x0d, 0x800), (0x1b, 0x800), (0x09, 0x100), (0x26, 0x1000), (0x27, 0x2000),
@@ -790,6 +835,8 @@ fn game_thread_cycles() -> u64 {
 }
 
 fn run() -> std::process::ExitCode {
+    // settings.ini (DL_USER_SETTINGS=1): its variables are set before anything below reads them
+    let mut settings = settings_ui::start();
     static MAX_PRESENT_GAP_NS: AtomicU64 = AtomicU64::new(0);
     static LONG_PRESENT_GAPS: AtomicU64 = AtomicU64::new(0);
     let state = std::env::args().nth(1).unwrap_or_else(|| "states/s01".into());
@@ -810,6 +857,9 @@ fn run() -> std::process::ExitCode {
             std::env::set_var("DL_SND_ZERO", "76");
         }
     }
+    // SKINS-MENU (skins.rs): our skins in the game's Skins list, before the disc is first read and the hooks go in;
+    // player 1's choice from settings.ini (DL_SKIN=<key> without settings.ini)
+    skins::start(&settings.as_ref().map_or_else(|| std::env::var("DL_SKIN").unwrap_or_default(), |u| u.skin().to_string()));
     let mut cpu: Cpu = if cold {
         let (mut c, k) = ee_oracle::cold::boot(&state, "stubs.txt", std::env::var("COLD_HOOKS").ok().as_deref()).expect("cold boot");
         // Existing input recordings can select the audio backend they were captured with.
@@ -921,6 +971,8 @@ fn run() -> std::process::ExitCode {
         h.wake_on_failure(move || owner.stop_render());
     }
     let _audio = start_audio();
+    // sound runs ahead of slow fields only in live play with a device (replays stay deterministic)
+    ee_oracle::snd_lle::set_ahead(_audio.is_some() && std::env::var_os("DL_PADLOG").is_none());
     let mut buf = vec![0u32; W * H];
     let mut wbuf = vec![0u32; DW * H];
     // Target resolution is independent of the window's output resolution.
@@ -955,6 +1007,7 @@ fn run() -> std::process::ExitCode {
         };
         let _ = ee_oracle::MOVIE_HOOK.set(Box::new(move |iso, lba, length, track| {
             AUDIO_MOVIE.store(true, Relaxed);
+            ee_oracle::snd_lle::hold_ahead(true);
             let track = override_track.unwrap_or(track);
             eprintln!("movie: LBA {lba:#x}, {length} bytes, audio stream {track}");
             ee_oracle::snd_lle::SAMPLES.lock().unwrap().clear();
@@ -1005,6 +1058,7 @@ fn run() -> std::process::ExitCode {
                 &mut || movie_gpu_failed.as_ref().is_some_and(|failed| failed.load(Relaxed)) || movie_skip(hwnd, live_input, &mut skip_armed),
             );
             AUDIO_MOVIE.store(false, Relaxed);
+            ee_oracle::snd_lle::hold_ahead(false);
             if skipped {
                 ee_oracle::snd_lle::SAMPLES.lock().unwrap().clear();
             }
@@ -1046,25 +1100,13 @@ fn run() -> std::process::ExitCode {
             .spawn(move || {
                 let mut render_end = RenderExit { full: full.clone(), failed: h.failure_flag(), stopping, last_presented: 0 };
                 eprintln!("gpu: ready");
-                let hero_subs = std::env::var("DL_HERO_SKIN").ok().and_then(|d| match hero_skin::Asset::load(std::path::Path::new(&d)) {
-                    Ok(a) => {
-                        let tx: Vec<_> = a.textures.into_iter().map(|t| (t.w, t.h, t.rgba)).collect();
-                        h.set_hero_textures(&tx);
-                        eprintln!("hero skin: {} submeshes from {d}", a.subs.len());
-                        Some(std::sync::Arc::<[hero_skin::Sub]>::from(a.subs))
-                    }
-                    Err(e) => {
-                        eprintln!("hero skin: {e}");
-                        None
-                    }
-                });
+                let mut ra_gpu = ra_skin::Gpu::default();
                 let trace_slow_present = std::env::var_os("DL_TRACE_SLOW_PRESENT").is_some_and(|v| v != "0");
                 let split_prepare = std::env::var_os("DL_GPU_PREPARE").is_some_and(|v| v != "0");
                 let prepared = split_prepare.then(|| {
                     let (tx, rx) = std::sync::mpsc::sync_channel(0);
                     let capture = full.clone();
                     let samples = h.sample_count();
-                    let hero_subs = hero_subs.clone();
                     std::thread::Builder::new()
                         .name("gpu-prepare".into())
                         .spawn(move || {
@@ -1085,7 +1127,7 @@ fn run() -> std::process::ExitCode {
                                 let tg = capture_target(&cap);
                                 let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
                                     hw::Hw::prepare(&cap, tg, render_scale, samples))).ok();
-                                let hero = hero_subs.as_deref().and_then(|subs| prepare_hero(subs, &cap));
+                                let hero = prepare_hero(&cap);
                                 let prepared_at = started.map(|started| (started, Instant::now()));
                                 if tx.send(Ok((cap, frame, hero, prepared_at))).is_err() {
                                     break;
@@ -1191,10 +1233,11 @@ fn run() -> std::process::ExitCode {
                         cap.seq, &cutscene_hold::inspect(&cap), Instant::now());
                     let torn = !first && torn_capture(&cap, CUR_LEVEL.load(Relaxed));
                     let suppress_present = (cap.suppress_present && !first) || hold_present || torn;
+                    ra_gpu.tick(&mut h);
                     h.hero = if prepared.is_some() {
                         hero
                     } else {
-                        hero_subs.as_deref().and_then(|subs| prepare_hero(subs, &cap))
+                        prepare_hero(&cap)
                     };
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let init = init.as_deref().filter(|px| px.len() == (tg.w * tg.h) as usize);
@@ -1359,7 +1402,7 @@ fn run() -> std::process::ExitCode {
     // itself reads the pad at its frame rate, 30 Hz in places); 0 turns it off
     let min_press: u64 = std::env::var("DL_MIN_PRESS_FIELDS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
     let (mut press_prev, mut hold_until) = (0u16, [0u64; 16]);
-    let (mut captured, mut f11_was, mut wheel, mut smooth) = (true, false, 0u32, (0f32, 0f32));
+    let (mut captured, mut f11_was, mut wheel, mut smooth) = (true, false, [0u32; 2], (0f32, 0f32));
     let mut f10_was = false;
     if std::env::var("DL_OSD").is_ok_and(|v| v == "0") {
         OSD_ON.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1450,7 +1493,7 @@ fn run() -> std::process::ExitCode {
     // F7 menu game speed (dbg_menu.rs): fields paced at hz * speed; PSS movies keep their own clock
     let mut speed = 1.0f64;
     let trace_fields = use_gpu && std::env::var_os("DL_TRACE_SLOW_PRESENT").is_some_and(|v| v != "0");
-    let hero_skin_on = use_gpu && std::env::var_os("DL_HERO_SKIN").is_some();
+    let hero_skin_on = use_gpu && ra_skin::available();
     let reproject_cams = use_gpu && reproject_requested();
     let mut ee_cycles = if trace_fields { game_thread_cycles() } else { 0 };
     let mut ee_icount = cpu.icount;
@@ -1530,10 +1573,12 @@ fn run() -> std::process::ExitCode {
                 }
             }
         }
-        if hero_skin_on {
-            if let Some(pose) = hero_skin::snapshot(&cpu.mem.ram) {
+        let hero_on = hero_skin_on && ra_skin::active();
+        if hero_on {
+            let at = dbg_menu::hero_addrs(&cpu.mem.ram);
+            if let Some((asset, pose)) = ra_skin::field(&mut cpu.mem.ram, at) {
                 if let Ok(mut q) = HERO_POSES.lock() {
-                    q.push_back((ts, pose));
+                    q.push_back((ts, asset, pose));
                     while q.len() > 8 {
                         q.pop_front();
                     }
@@ -1552,7 +1597,7 @@ fn run() -> std::process::ExitCode {
         let _ = ftx.send(FieldIn {
             suppress_present: ee_oracle::presentation::pal_vox_loader_wait(cpu),
             jobs, crtc: Crtc::from_regs(&cpu.mem.gs), main_fbp: gsfull::video_main_fbp(), ui: ee_oracle::cold::ui_state(&cpu.mem.ram),
-            ee_timing: (trace_fields || hero_skin_on || reproject_cams).then_some((cb_end, ts)),
+            ee_timing: (trace_fields || hero_on || reproject_cams).then_some((cb_end, ts)),
         });
         w_send += ts.elapsed().as_secs_f64();
         if ee_slow {
@@ -1681,6 +1726,20 @@ fn run() -> std::process::ExitCode {
                 }
             }
             inp.buttons = now | held;
+        }
+        // GAME SETTINGS list (DL_USER_SETTINGS=1): applies and saves changes; a binding waiting for its key gives the game a
+        // neutral pad; arrows / Enter / Esc and d-pad / A / Start / B always work in the list
+        if let Some(ui) = settings.as_mut() {
+            let live = win.is_active() && pad_replay.is_none();
+            let names = if pad_replay.is_none() { gamepad::p1_inputs() } else { Vec::new() };
+            let w = win.get_scroll_wheel().map_or(0.0, |(_, y)| y);
+            ui.tick(live, &names, w, &OSD_ON);
+            if settings_ui::hold_input() {
+                inp.buttons = 0;
+                inp.sticks = [0x80; 4];
+            } else {
+                ui.nav_fix(live, &names, &mut inp.buttons);
+            }
         }
         // F7 debug menu (DL_DBG_MENU=1): while open it takes the keys and the game gets a neutral pad
         let menu_open = pad_replay.is_none() && dbg_menu::input(win.is_key_down(Key::F7), &mut inp.buttons, &mut inp.sticks);
@@ -1814,7 +1873,7 @@ fn run() -> std::process::ExitCode {
                     static PREV: std::sync::Mutex<(u64, u64, u64)> = std::sync::Mutex::new((0, 0, 0));
                     let (ri, ist, rns) = (ee_oracle::REC_INSNS.load(R), ee_oracle::INTERP_STEPS.load(R), ee_oracle::REC_NS.load(R));
                     let mut p = PREV.lock().unwrap();
-                    let _ = writeln!(log, "snd-ee: {:.2} ms/field in the sound calls, audio underruns {}", ee_oracle::snd_lle::EE_NS.swap(0, R) as f64 / 60e6, AUDIO_UNDERRUNS.load(R));
+                    let _ = writeln!(log, "snd-ee: {:.2} ms/field in the sound calls, audio underruns {}, ahead steps {}", ee_oracle::snd_lle::EE_NS.swap(0, R) as f64 / 60e6, AUDIO_UNDERRUNS.load(R), ee_oracle::snd_lle::AHEAD_STEPS.load(R));
                     if std::env::var_os("DL_AUDIO_DIAG").is_some_and(|v| v == "1") {
                         let d = AUDIO_DIAG.each_ref().map(|v| v.swap(0, R));
                         let _ = writeln!(log, "audio-diag: interval {:.3}s arrivals_est {} consumed {} queue_max {} callback_late_max {:.3}ms callbacks {} queue_shrinks {} queue_below_800 {}", window_s, d[0], d[1], d[2], d[3] as f64 / 1000.0, d[4], d[5], d[6]);

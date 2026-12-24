@@ -35,6 +35,12 @@ path = "src/play.rs"
 [workspace]
 members = [".", "core", "hw"]
 
+# wgpu-core / wgpu-hal 30.0.1 with two small changes (vendor/README_PORT.txt): a
+# two-thread poll race in Device::maintain and no IDXGIFactoryMedia on DX12 (ReShade crash). Cargo reads [patch] only here.
+[patch.crates-io]
+wgpu-core = { path = "vendor/wgpu-core" }
+wgpu-hal = { path = "vendor/wgpu-hal" }
+
 [profile.release]
 # symbols for the sampling profiler (src/prof.rs, DL_SAMPLE=1); no effect on the code
 debug = "line-tables-only"

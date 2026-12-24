@@ -164,6 +164,11 @@ const LEVELS: &[Lv] = &[
     Lv { level: 74, hero: 0x347aa0, next: 0x222700, exit: 0x21e6fc, desc: 0x399b20, alt: 0x21e714, mods: 0x3984a8, dec_hp: 0x5d5380 },
 ];
 
+/// SKIN-RA-1: the hero addresses of the level in RAM now (None in the front end or while a level loads).
+pub fn hero_addrs(ram: &[u8]) -> Option<crate::hero_skin::Addrs> {
+    level(ram).filter(|lv| lv.level != 255).map(|lv| crate::hero_skin::Addrs { hero: lv.hero, next: lv.next })
+}
+
 /// The row for what is in RAM now, or None while a level loads.
 fn level(ram: &[u8]) -> Option<&'static Lv> {
     let b = ram[LEVEL_BYTE];
@@ -960,6 +965,13 @@ fn hold_max_hp(ram: &mut [u8], lv: &Lv, n: u32, heal_now: bool) -> bool {
     let hs = heroes(ram, lv);
     for &h in &hs {
         ram[h + HP_MAX..h + HP_MAX + 4].copy_from_slice(&(n as f32).to_bits().to_le_bytes());
+        // a lower max takes health down with it (999 -> 500 showed 993/500)
+        if f32_at(ram, h + HP) > n as f32 {
+            ram[h + HP..h + HP + 4].copy_from_slice(&(n as f32).to_bits().to_le_bytes());
+            if let Some(b) = hp_copy(ram, h) {
+                ram[b..b + 4].copy_from_slice(&(n as f32).to_bits().to_le_bytes());
+            }
+        }
         if heal_now {
             heal(ram, h);
         }
