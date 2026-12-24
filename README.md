@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/download/v2026.12.23/GladiatorPC-Setup-2026.12.23.exe"><b>⬇ Download the installer (v2026.12.23)</b></a>
+  <a href="../../releases/download/v2026.12.24/GladiatorPC-Setup-2026.12.24.exe"><b>⬇ Download the installer (v2026.12.24)</b></a>
   &nbsp;·&nbsp; <a href="#-system-requirements">Requirements</a>
   &nbsp;·&nbsp; <a href="#-gallery">Gallery</a>
   &nbsp;·&nbsp; <a href="#-known-issues">Known issues</a>
@@ -21,12 +21,14 @@
 
 > You only need this section to play.
 
-1. **Download** [GladiatorPC-Setup-2026.12.23.exe](../../releases/download/v2026.12.23/GladiatorPC-Setup-2026.12.23.exe) and run it.
+1. **Download** [GladiatorPC-Setup-2026.12.24.exe](../../releases/download/v2026.12.24/GladiatorPC-Setup-2026.12.24.exe) and run it.
 2. **Pick your ISO**: *Ratchet: Gladiator (Europe, Australia) (En,Fr,De,Es,It)*, disc ID **SCES-53285**. Other regions are not supported yet.
 3. **Pick an empty folder** and press **Install**. Setup checks the image and copies it into the game folder.
 4. Press **Close and Play**, or start **Ratchet꞉ Gladiator** from the desktop shortcut later.
 
-**New in v2026.12.23:**
+**New in v2026.12.24:** a GAME SETTINGS page inside the game's own options menu (window, monitor, anti-aliasing, render scale, brightness, mouse, bindings), and a fix for sound crackling when the frame rate drops.
+
+**Earlier, in v2026.12.23:**
 
 - **Interface fixed on wide screens:** the maps stay whole, and the vendor, equipment screens and subtitles are no longer cut off or stretched, at 16:9 and 21:9.
 - **Split screen:** the same HUD for both players, a working big map in each view, and far less flicker of unfinished frames in the lower one.
@@ -174,7 +176,7 @@ The plan is in the [roadmap](docs/ROADMAP.md); reproducible captures are listed 
 
 Please include:
 
-1. The release (for example `v2026.12.23`), your CPU, GPU and Windows version.
+1. The release (for example `v2026.12.24`), your CPU, GPU and Windows version.
 2. The planet or challenge, and what you did right before the problem.
 3. For stutter: the F10 counters or a short recording.
 4. For controllers: how each pad is connected and which player it is.
