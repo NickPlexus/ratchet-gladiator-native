@@ -155,7 +155,6 @@ To try another build, install it into a fresh folder. Saves stay where they are.
 | Short freezes the first time a scene or effect appears | The GPU is preparing shaders on the fly. A shader cache is being worked on. |
 | The world is black, only the HUD is visible | The game should restart itself in another graphics mode. If it does not help, [open an issue](../../issues) and attach the newest folder from `%APPDATA%\Gladiator\report`. |
 | Low FPS or stutter | Press **F10**. If *speed* is below 100 %, the CPU cannot keep up; if only *FPS* is low, lower `DL_RENDER_SCALE` or `DL_MSAA`. |
-| Sound crackles or drops out | Happens during long slow stretches; it recovers once the game is back to full speed. |
 | The mouse is stuck in the window | Press **F11**. |
 | Anything else | Copy `dl-play.log` and `dl-play.err` **before** starting the game again and [open an issue](../../issues). |
 
@@ -164,9 +163,7 @@ To try another build, install it into a fresh folder. Saves stay where they are.
 ## 🐞 Known issues
 
 - **Split-screen:** the "challenge complete" screen does not show in co-op (you can still continue with the button); the P2 vendor prompt may show without text. Co-op beyond Station needs more testing.
-- **Performance:** busy scenes can drop below 60 FPS even on the recommended PC. Shaar is the heaviest place measured so far: the picture can drop to 25–35 FPS there, with brief dips in game speed.
-- **Sound:** short dropouts or crackle can be heard now and then.
-- **Menus and subtitles:** some overlay clipping and subtitle timing issues remain.
+- **Performance:** busy scenes can drop below 60 FPS even on the recommended PC.
 
 The plan is in the [roadmap](docs/ROADMAP.md); reproducible captures are listed in [rendering notes](docs/preview-2026.12.16/RENDERING.md).
 
