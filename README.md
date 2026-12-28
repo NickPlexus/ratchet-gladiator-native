@@ -224,4 +224,4 @@ Thanks to rac-rs for the runtime foundation, OpenRAC and rac4-decomp for tooling
 
 <img src="docs/img/divider_dreadzone.png" width="100%" alt="">
 
-<p align="center"><sub>Unofficial fan project, not affiliated with Sony Interactive Entertainment or Insomniac Games. Ratchet &amp; Clank and Ratchet: Gladiator belong to their respective rights holders. No game data is included: you need your own disc. Code licensed under <a href="LICENSE">GPL-3.0</a>.</sub></p>
+<p align="center"><sub>Unofficial fan project, not affiliated with Sony Interactive Entertainment or Insomniac Games. Ratchet &amp; Clank and Ratchet: Gladiator belong to their respective rights holders. The game itself is not included: you need your own disc. The installer does include extra character skins, whose models belong to their respective rights holders. Code licensed under <a href="LICENSE">GPL-3.0</a>.</sub></p>
