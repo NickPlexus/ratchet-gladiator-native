@@ -9,7 +9,7 @@ For a ready-to-play Windows installation, follow the [EXE installer instructions
 ## 1. Tools
 
 - Windows 10/11 x64.
-- **Visual Studio Build Tools** with "Desktop development with C++" (the MSVC linker and the Windows SDK).
+- **Visual Studio Build Tools** with "Desktop development with C++" (the MSVC linker and the Windows SDK). Build from its "Developer PowerShell", so that the SDK's `rc.exe` (the program icon) is on `PATH`.
 - **Rust** via [rustup](https://rustup.rs): the stable MSVC toolchain. Tested with Rust 1.98.1.
 - **CMake** for the bundled SDL2 gamepad library. With CMake 4, set `$env:CMAKE_POLICY_VERSION_MINIMUM = '3.5'` before building.
 - About 30 GB free for the build directory.

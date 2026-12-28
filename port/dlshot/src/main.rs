@@ -371,6 +371,9 @@ fn run() {
                 // the EE state at this vblank is the picture this callback rasterizes (field n + 1); station addresses
                 hr.hero = hero_skin::snapshot(&cpu.mem.ram, &hero_skin::Addrs::STATION).map(|pose| hero_skin::frame(&asset.subs, &pose, &hero_skin::Look::default(), 0));
             }
+            // RELIGHT-1 (DL_RELIGHT=1/2): this field's camera for the soft shadows
+            let st = hero_skin::Addrs::STATION;
+            hr.relight = (hw::relight::mode() != 0).then(|| hw::relight::camera(&cpu.mem.ram, st.menu_flag(), st.view_proj())).flatten();
             let tg = hw::Target { fbp: hfbp, fbw: hfbw, w: hw_w, h: hw_h };
             let init = if hwseq_first { Some(&seq_init[..]) } else { None };
             let th = std::time::Instant::now();

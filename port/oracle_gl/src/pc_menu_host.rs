@@ -234,6 +234,8 @@ struct Shared {
     menus: [Option<Menu>; 2],
     /// canvas layer of the second panel, per canvas
     layers: [Option<u32>; 2],
+    /// the screen's Init did not come back to the host: its list is built at the first HandleInput, per canvas
+    late: [bool; 2],
     /// a "restart" value changed in this run (the footer says so on later visits too)
     restart: bool,
     logged: bool,
@@ -482,17 +484,85 @@ fn rows() -> usize {
     std::env::var("DL_PC_MENU_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(8)
 }
 
+/// Builds and draws the list on the screen the game's Init made (`x.canvas` set). None: a call into the game failed.
+fn build(x: &mut Ctx, pc: u32) -> Option<Menu> {
+    let a = x.a.clone();
+    let lang = x.lang;
+    let (keys, pad, values, binds, first, restart) = with(|s| {
+        let first = !s.logged;
+        s.logged = true;
+        (s.keys.clone(), s.pad.clone(), s.values.clone(), s.bind_text.clone(), first, s.restart)
+    });
+    if first {
+        let z = (0..BUF_CANVAS * 2 / 4).filter(|i| x.c.mem.rd32(BUF_BASE + i * 4) != 0).count();
+        if z != 0 {
+            eprintln!("pc-menu: WARNING {z} non-zero words in the buffer area {BUF_BASE:x}");
+        }
+    }
+    let mut m = Menu::new(lang, rows(), &keys, &pad);
+    m.restart_pending = restart;
+    for (k, v) in values {
+        m.set_value(k, v);
+    }
+    for (p, i, t) in binds {
+        m.set_bind_text(p, i, t);
+    }
+    BUSY.store(true, Ordering::Relaxed);
+    // a panel of an earlier visit to this screen that nobody cleared
+    if let Some(old) = with(|s| s.layers[x.canvas as usize].take()) {
+        if let Some(clear) = clear_canvas_layer(x.c, &a) {
+            x.call(clear, &[old], &[]);
+        }
+    }
+    if std::env::var("DL_PC_MENU_PANEL2").map_or(true, |v| v != "0") {
+        if let Some(layer) = x.second_panel() {
+            with(|s| s.layers[x.canvas as usize] = Some(layer));
+            for (k, &id) in PANEL2_TEXT.iter().enumerate() {
+                let home = m.elems.home.iter().find(|h| h.0 == id).map(|h| h.1).unwrap_or(k);
+                m.elems.spare.push(id | PANEL2_BIT);
+                m.elems.home.push((id | PANEL2_BIT, home));
+            }
+            eprintln!("pc-menu: second panel on layer {layer:x}");
+        }
+    }
+    m.capture_layout(&mut *x);
+    if first || std::env::var_os("DL_PC_MENU_PROBE").is_some() {
+        // stage B check: where the game put every element of the panel (0x25 of them), the 8th row and spares included
+        let pos: Vec<String> = (0..0x25).map(|id| { let (px, py) = x.position(id); format!("{id:x}:{px:.3},{py:.3}") }).collect();
+        eprintln!("pc-menu: init {pc:x} canvas {} lang {lang:?} elements {}", x.canvas, pos.join(" "));
+    }
+    m.render(&mut *x);
+    BUSY.store(false, Ordering::Relaxed);
+    x.ok.then_some(m)
+}
+
 /// Init: the game builds the screen, then the host takes it over.
 pub fn on_init(c: &mut Cpu, pc: u32) -> bool {
     if !enabled() || BUSY.load(Ordering::Relaxed) {
         return false;
     }
     let Some(a) = addrs_at(c, pc) else { return false };
+    // the canvas this screen opens on: a list left there by an earlier visit must not drive the new one
+    let mut canvas = 0usize;
+    hosted(c, pc, |c, ra| {
+        let mut x = Ctx { c, a: &a, ra, canvas: 0, lang: Lang::En, ok: true };
+        let f = a.get_current_canvas;
+        canvas = (x.call(f, &[], &[]) & 1) as usize;
+        false
+    });
+    with(|s| {
+        s.menus[canvas] = None;
+        s.late[canvas] = false;
+    });
     let ra = c.g(31) as u32;
     BUSY.store(true, Ordering::Relaxed);
     let back = crate::hs::call(c, pc, ra);
     BUSY.store(false, Ordering::Relaxed);
     if !back {
+        // the game's Init was cut short (a vblank unwound the call): it finishes later on its own, so the list is built at
+        // the screen's first HandleInput instead
+        with(|s| s.late[canvas] = true);
+        eprintln!("pc-menu: init {pc:x} canvas {canvas} did not come back: list built at the first HandleInput");
         return true;
     }
     hosted(c, pc, |c, ra| {
@@ -500,53 +570,16 @@ pub fn on_init(c: &mut Cpu, pc: u32) -> bool {
         let mut x = Ctx { c, a: &a, ra, canvas: 0, lang, ok: true };
         let f = a.get_current_canvas;
         x.canvas = x.call(f, &[], &[]) & 1;
-        let (keys, pad, values, binds, first, restart) = with(|s| {
-            let first = !s.logged;
-            s.logged = true;
-            (s.keys.clone(), s.pad.clone(), s.values.clone(), s.bind_text.clone(), first, s.restart)
+        let m = build(&mut x, pc);
+        let canvas = x.canvas as usize;
+        if m.is_none() {
+            // one of our calls into the game was unwound (vblank): the list is not there, try again at HandleInput
+            eprintln!("pc-menu: init {pc:x} canvas {canvas}: building the list was cut short, retried at HandleInput");
+        }
+        with(|s| {
+            s.late[canvas] = m.is_none();
+            s.menus[canvas] = m;
         });
-        if first {
-            let z = (0..BUF_CANVAS * 2 / 4).filter(|i| x.c.mem.rd32(BUF_BASE + i * 4) != 0).count();
-            if z != 0 {
-                eprintln!("pc-menu: WARNING {z} non-zero words in the buffer area {BUF_BASE:x}");
-            }
-        }
-        let mut m = Menu::new(lang, rows(), &keys, &pad);
-        m.restart_pending = restart;
-        for (k, v) in values {
-            m.set_value(k, v);
-        }
-        for (p, i, t) in binds {
-            m.set_bind_text(p, i, t);
-        }
-        BUSY.store(true, Ordering::Relaxed);
-        // a panel of an earlier visit to this screen that nobody cleared
-        if let Some(old) = with(|s| s.layers[x.canvas as usize].take()) {
-            if let Some(clear) = clear_canvas_layer(x.c, &a) {
-                x.call(clear, &[old], &[]);
-            }
-        }
-        if std::env::var("DL_PC_MENU_PANEL2").map_or(true, |v| v != "0") {
-            if let Some(layer) = x.second_panel() {
-                with(|s| s.layers[x.canvas as usize] = Some(layer));
-                for (k, &id) in PANEL2_TEXT.iter().enumerate() {
-                    let home = m.elems.home.iter().find(|h| h.0 == id).map(|h| h.1).unwrap_or(k);
-                    m.elems.spare.push(id | PANEL2_BIT);
-                    m.elems.home.push((id | PANEL2_BIT, home));
-                }
-                eprintln!("pc-menu: second panel on layer {layer:x}");
-            }
-        }
-        m.capture_layout(&mut x);
-        if first || std::env::var_os("DL_PC_MENU_PROBE").is_some() {
-            // stage B check: where the game put every element of the panel (0x25 of them), the 8th row and spares included
-            let pos: Vec<String> = (0..0x25).map(|id| { let (px, py) = x.position(id); format!("{id:x}:{px:.3},{py:.3}") }).collect();
-            eprintln!("pc-menu: init {pc:x} canvas {} lang {lang:?} elements {}", x.canvas, pos.join(" "));
-        }
-        m.render(&mut x);
-        BUSY.store(false, Ordering::Relaxed);
-        let (ok, canvas) = (x.ok, x.canvas as usize);
-        with(|s| s.menus[canvas] = ok.then_some(m));
         // the game's Init has run either way: back to its caller
         true
     });
@@ -564,7 +597,8 @@ pub fn on_handle_input(c: &mut Cpu, pc: u32) -> bool {
     if c.mem.rd8(gp.wrapping_sub(0x6085)) != 0 {
         return false;
     }
-    if !active() {
+    // no list anywhere, and none waiting for its late build: the game's own screen
+    if !active() && !with(|s| s.late.iter().any(|&l| l)) {
         return false;
     }
     INPUTS.fetch_add(1, Ordering::Relaxed);
@@ -574,8 +608,25 @@ pub fn on_handle_input(c: &mut Cpu, pc: u32) -> bool {
         let f = a.get_current_canvas;
         let canvas = (x.call(f, &[], &[]) & 1) as usize;
         x.canvas = canvas as u32;
-        // no list on this canvas (its Init ran without the host): the game's own HandleInput
-        let Some(mut m) = with(|s| s.menus[canvas].take()) else { return false };
+        let Some(mut m) = with(|s| s.menus[canvas].take()) else {
+            // Init was cut short: the game finished it since, so the list is built now (this input is not read)
+            if with(|s| s.late[canvas]) {
+                let m = build(&mut x, pc);
+                // one retry only: if it is cut short again the game's own list stays (never a screen without input)
+                if m.is_some() {
+                    eprintln!("pc-menu: list built late at HandleInput {pc:x} canvas {canvas}");
+                } else {
+                    eprintln!("pc-menu: late build at {pc:x} canvas {canvas} cut short too: the game's own list stays");
+                }
+                with(|s| {
+                    s.late[canvas] = false;
+                    s.menus[canvas] = m;
+                });
+                return true;
+            }
+            // no list on this canvas (its Init ran without the host): the game's own HandleInput
+            return false;
+        };
         BUSY.store(true, Ordering::Relaxed);
         // PC side first: capture over, keys released, new values
         let (end, rel, dirty) = with(|s| (s.capture_end.take(), std::mem::take(&mut s.released), std::mem::take(&mut s.dirty)));

@@ -217,6 +217,8 @@ enum Kind {
     Difficulty,
     /// On/off: the HUD not drawn over the 3D world (port side, hw.rs).
     Hud,
+    /// RELIGHT-1 soft shadows: off / low (8 points) / high (16 points), dlhw relight.rs.
+    Relight,
     /// Left/right = game speed step; apply = back to 100 %.
     Speed,
     /// One byte 0..states (the game's own cheats: byte 0x21deb8 + cheat index, their functions only set it).
@@ -262,6 +264,7 @@ const ITEMS: &[Item] = &[
     Item { en: "Hero XP", ru: "Опыт героя", key: "xp", kind: Kind::Value { addr: HERO_XP, step: 1_000, big: 10_000, max: 9_999_999 } },
     Item { en: "Hide HUD", ru: "Скрыть HUD", key: "hud", kind: Kind::Hud },
     Item { en: "Game speed", ru: "Скорость игры", key: "speed", kind: Kind::Speed },
+    Item { en: "Lighting", ru: "Освещение", key: "relight", kind: Kind::Relight },
     // the cheat table of main.elf (0x3d9630..): index -> name -> byte 0x21deb8 + index. HUD colour (2, 3) and weather
     // (9) are left out: their functions do more than set the byte.
     Item { en: "Exterminator robot heads", ru: "Головы роботов-ликвидаторов", key: "heads", kind: Kind::Flag { addr: 0x21deb8, states: 4 } },
@@ -405,6 +408,10 @@ impl State {
                     Kind::WeaponLevel => format!("< {} >{}", self.wlevel, if self.wl_hold.is_some() { " *" } else { "" }),
                     Kind::Difficulty => DIFFICULTIES.get(self.vals[i] as usize).map_or_else(|| self.vals[i].to_string(), |d| format!("< {} >", if ru { d.1 } else { d.0 })),
                     Kind::Hud => onoff(self.hud_off),
+                    Kind::Relight => {
+                        let m = dlhw::relight::mode() as usize;
+                        format!("< {} >", if ru { ["Выкл", "Низко", "Высоко"][m] } else { ["Off", "Low", "High"][m] })
+                    }
                     Kind::Speed => format!("< {}% >", SPEEDS[self.speed]),
                     Kind::Flag { states: 2, .. } => onoff(self.vals[i] != 0),
                     Kind::Flag { .. } => format!("< {} >", self.vals[i]),
@@ -719,6 +726,17 @@ impl State {
                 };
                 dlhw::HIDE_HUD.store(self.hud_off, std::sync::atomic::Ordering::Relaxed);
                 eprintln!("dbg-menu: hide hud {} at field {}", self.hud_off, self.field);
+            }
+            (Kind::Relight, op) => {
+                let m = dlhw::relight::mode();
+                let new = match op {
+                    Op::Dec => m.saturating_sub(1),
+                    Op::Inc => (m + 1).min(2),
+                    Op::Apply => (m + 1) % 3,
+                    Op::Set(v) => v.min(2),
+                };
+                dlhw::relight::set_mode(new);
+                eprintln!("dbg-menu: lighting {new} at field {}", self.field);
             }
             (Kind::Speed, op) => {
                 self.speed = match op {

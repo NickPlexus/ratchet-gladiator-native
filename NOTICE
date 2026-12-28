@@ -5,3 +5,5 @@ Third-party code in this port
   GPL-3.0-or-later.
 - port/dlshot/vendor/wgpu-core and port/dlshot/vendor/wgpu-hal: wgpu 30.0.1 (MIT OR Apache-2.0) with two changes taken from
   ratchet3-pc-remaster's vendor copies (see port/dlshot/vendor/README_PORT.txt).
+- port/dlshot/src/relight.rs and relight.wgsl (soft shadows, off by default) follow fs_ao in port/uya/src/ao.rs of
+  ratchet3-pc-remaster, GPL-3.0-or-later.

@@ -10,11 +10,15 @@
 //! - `Vendor_PurchaseItem` with our id: nothing is bought or written to the save; player 1's choice becomes ours
 //!   (dl-play keeps it in settings.ini). A game skin chosen on the skin screen by player 1 clears ours.
 //! - `LoadArmor` for player 1 with our id, or with any id outside the skin screen's preview while ours is chosen
-//!   (level load, leaving the menu, equipment): slot 0 is loaded with the disc patched to our class, and the current
-//!   armour word gets our id (so `SwitchArmor` reloads when the list moves to a game skin). Player 2 always gets the
-//!   game's armour (our ids become 0).
-//! - `SwitchArmor` (player 1): compares with what the buffer really holds (the game's word says 0 while ours is in it);
-//!   called by the skin screen's UpdateCurrentItem it marks a preview load (a game skin under the cursor shows that skin).
+//!   (level load, leaving the menu, equipment): slot 0 is loaded with the disc patched to our class (`model`, `tex`),
+//!   `loaded_p1` = our index. Player 2 always gets the game's armour (our ids become 0).
+//! - A skin with `preview` (the Marauder: its game class has no geometry, ra_skin.rs draws it): while dl-play's check
+//!   (`set_port_preview`: ra_skin.rs knows this overlay's hud_moby_draw) says yes, it loads its game class under the
+//!   cursor too and dl-play draws the preview. Otherwise it shows the full class `preview[helmet off]` under the cursor;
+//!   `loaded_p1` is then None (ra_skin draws nothing). Leaving the menu or any other load puts the game class back.
+//! - `SwitchArmor` (player 1): compares with what the buffer really holds (`LOGICAL_P1`: the game's word says 0 while
+//!   ours is in it); called by the skin screen's UpdateCurrentItem it marks a preview load (a game skin under the cursor
+//!   shows that skin). A preview in the buffer is never "already worn": outside the preview it is reloaded.
 //! No hook calls the game's LoadArmor itself: its disc read waits for the IOP, which a nested call never lets run.
 //! Nothing of ours is written to the save: it keeps the last game skin.
 
@@ -25,11 +29,19 @@ use std::sync::OnceLock;
 const TSV: &str = include_str!("../../../docs/skin_menu_levels.tsv");
 /// Our armour ids (the game's are 0..=21; the list holds at most 64 items).
 pub const FIRST_ID: u32 = 64;
+/// What player 1's buffer holds while a preview class is in it: PREVIEW_ID + 2 i + helmet off (above our ids).
+const PREVIEW_ID: u32 = 0x100;
+/// Byte: the helmet is off (the game's own option, as ra_skin.rs).
+const HELMET_OFF: u32 = 0x21dec5;
 /// Our message ids: name = MSG_BASE + 2 i, description = MSG_BASE + 2 i + 1 (the game's ids stay below 0x4000).
 const MSG_BASE: u32 = 0x7e00;
 /// Text buffers for our strings in the kernel area the HLE leaves unused (pc_menu_host 0x10000..0x12100, ru_font 0x20000..).
+/// 0x140 per string: a Russian description takes up to two bytes a letter (skin_texts.tsv: 123 letters). 25 skins x 2
+/// strings end at 0x1de80; nothing of the HLE or the game uses 0x1a000..0x20000 (oracle_gl constants; on_hook's first
+/// call checks the words are zero), STR_END bounds it.
 const STR_BASE: u32 = 0x1_a000;
-const STR_LEN: u32 = 0x80;
+const STR_LEN: u32 = 0x140;
+const STR_END: u32 = 0x2_0000;
 /// Settings byte: the game's language (6 = Russian of the translation), as pc_menu_host.
 const LANG_BYTE: u32 = 0x171e75;
 const ITEM_SIZE: u32 = 0x24;
@@ -37,12 +49,153 @@ const ITEM_SIZE: u32 = 0x24;
 pub struct Skin {
     /// settings.ini value
     pub key: String,
-    /// [English, Russian]
-    pub name: [String; 2],
-    pub desc: [String; 2],
+    /// [English, French, German, Spanish, Italian, Russian] (`lang_index`)
+    pub name: [String; 6],
+    pub desc: [String; 6],
     /// armour class for slot 0 (the model sectors, padded to the slot), and its textures (None: the slot's own)
     pub model: Vec<u8>,
     pub tex: Option<Vec<u8>>,
+    /// classes for the skin screen's preview, [helmet, cap] (model, textures), padded like `model` (None: `model`)
+    pub preview: Option<[(Vec<u8>, Vec<u8>); 2]>,
+    /// the body's glow colour (moby + 0x60) held white while player 1 wears it (`white_glow`): the lamps keep their colour
+    pub white_glow: bool,
+}
+
+/// Index into `Skin::name` / `desc` for the language byte: 0 US / 1 UK English, 2 French, 3 German, 4 Spanish, 5 Italian
+/// (cold.rs picks the movie audio and subtitles by the same 2..=5; HANDOFF_TRANSLATION_EU.md), 6 Russian of the
+/// translation; anything else English.
+fn lang_index(b: u8) -> usize {
+    match b {
+        2..=6 => b as usize - 1,
+        _ => 0,
+    }
+}
+
+/// `text` in the game's bytes, cut to `max` bytes between letters (a 0x80 xx pair is never split).
+fn str_bytes(text: &str, lang: crate::pc_menu::Lang, max: usize) -> Vec<u8> {
+    let mut b = Vec::new();
+    let mut buf = [0u8; 4];
+    for ch in text.chars() {
+        let one = crate::pc_menu::game_bytes(ch.encode_utf8(&mut buf), lang);
+        if b.len() + one.len() > max {
+            break;
+        }
+        b.extend_from_slice(&one);
+    }
+    b
+}
+
+/// hero_update_health_light per overlay (port/tools/pal_name.py hero_update_health_light: levels 0 1 2 4 5 6 7 8 10 11
+/// 13 14 15 41). It writes the pulsing orange to +0x60 of the moby at hero + 0x23e4 every frame; a white-glow skin of
+/// player 1 gets 0x80808080 there after it.
+const HEALTH_LIGHT: [u32; 14] =
+    [0x6b0a90, 0x66eec8, 0x61e878, 0x61e588, 0x644f58, 0x616a88, 0x609850, 0x6217a0, 0x62c098, 0x618ec0, 0x632788, 0x62c3d8, 0x63cba8, 0x5d5d08];
+/// hud_moby_draw (the menus' previews) per overlay and main.elf, as hero_skin.rs HUD_MOBY_DRAW.
+const HUD_MOBY_DRAW: [u32; 15] =
+    [0x5e1b00, 0x58d2b0, 0x53f3b0, 0x53f5f0, 0x563cf0, 0x536f70, 0x528558, 0x5405f0, 0x54b370, 0x538050, 0x551ab0, 0x54a770, 0x55c290, 0x4fcc78, 0x46e140];
+const WHITE: u32 = 0x8080_8080;
+const F7: &str = include_str!("../../../docs/f7_level_table.tsv");
+
+/// `hero` is player 1's hero struct of the loaded level (docs/f7_level_table.tsv, the row picked by its fn_dec_hp code).
+fn player1_hero(c: &mut Cpu, hero: u32) -> bool {
+    F7.lines().skip(1).any(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        let hex = |s: &str| u32::from_str_radix(s.trim(), 16).ok();
+        let (Some(h), Some(dec)) = (f.get(1).and_then(|s| hex(s)), f.get(8).and_then(|s| hex(s))) else { return false };
+        let sig: Vec<u32> = f.get(9).map_or(Vec::new(), |s| s.split_whitespace().filter_map(hex).collect());
+        h == hero && sig.len() == 4 && sig.iter().enumerate().all(|(i, &w)| c.mem.rd32(dec + 4 * i as u32) == w)
+    })
+}
+
+/// The code at `pc` is hero_update_health_light: `lw rt, 0x23e4(a0)` near its start.
+fn is_health_light(c: &mut Cpu, pc: u32) -> bool {
+    (0..24).any(|i| {
+        let w = c.mem.fetch(pc + 4 * i);
+        w >> 26 == 0x23 && (w >> 21) & 31 == 4 && w & 0xffff == 0x23e4
+    })
+}
+
+fn moby_ok(c: &Cpu, m: u32) -> bool {
+    (0x10_0000..c.mem.ram.len() as u32 - 0x100).contains(&m)
+}
+
+/// The preview mobys' glow colours we replaced: (moby, the game's value).
+static PREVIEW_GLOW: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// hud_moby_draw's state (8 moby slots, ...), from its `lui v0, hi / addiu s3, v0, lo` (hero_skin.rs hud_moby_state):
+/// while a white-glow skin of ours is in player 1's buffer its armour previews (107 joints) are drawn with a white glow,
+/// otherwise the game's colour is put back.
+fn preview_glow(c: &mut Cpu, r: &Reg, pc: u32) {
+    let w: [u32; 8] = std::array::from_fn(|i| c.mem.rd32(pc + 4 * i as u32));
+    let (Some(hi), Some(lo)) = (w.iter().find(|&&x| x >> 16 == 0x3c02), w.iter().find(|&&x| x >> 16 == 0x2453)) else { return };
+    let state = ((hi & 0xffff) << 16).wrapping_add(*lo as u16 as i16 as i32 as u32);
+    if !moby_ok(c, state) {
+        return;
+    }
+    let have = LOGICAL_P1.load(Relaxed);
+    let white = have >= FIRST_ID && r.skins.get((have - FIRST_ID) as usize).is_some_and(|s| s.white_glow);
+    let Ok(mut saved) = PREVIEW_GLOW.lock() else { return };
+    for k in 0..8 {
+        let m = c.mem.rd32(state + 4 * k) & 0x01ff_ffff;
+        if !moby_ok(c, m) || c.mem.rd8(m + 0x57) != 107 {
+            continue;
+        }
+        let cur = c.mem.rd32(m + 0x60);
+        if white {
+            if cur != WHITE {
+                saved.retain(|s| s.0 != m);
+                saved.push((m, cur));
+                c.mem.wr32(m + 0x60, WHITE);
+            }
+        } else if let Some(i) = saved.iter().position(|s| s.0 == m) {
+            if cur == WHITE {
+                c.mem.wr32(m + 0x60, saved[i].1);
+            }
+            saved.remove(i);
+        }
+    }
+}
+
+/// What one LoadArmor of player 1 puts in the buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Plan {
+    /// our skin and its preview variant (None: the game class), or None: the game's armour
+    skin: Option<(u32, Option<u32>)>,
+    logical: u32,
+    loaded: i32,
+}
+
+/// The preview variant for skin `i` (Some only under the cursor, for a skin with a preview).
+fn preview_variant(i: u32, hover: bool, has_preview: bool, cap: bool) -> Option<u32> {
+    (hover && has_preview).then_some(cap as u32).map(|v| PREVIEW_ID + 2 * i + v)
+}
+
+/// LoadArmor(a0) of player 1: what to load (`n` skins, `has_preview(i)`, `cap`: helmet off).
+fn plan_load(a0: u32, hover: bool, selected: Option<u32>, n: u32, has_preview: impl Fn(u32) -> bool, cap: bool) -> Plan {
+    let want = if a0 >= FIRST_ID {
+        Some(a0 - FIRST_ID).filter(|&i| i < n)
+    } else if !hover {
+        selected
+    } else {
+        None
+    };
+    match want {
+        None => Plan { skin: None, logical: if a0 >= FIRST_ID { 0 } else { a0 }, loaded: -1 },
+        Some(i) => match preview_variant(i, hover, has_preview(i), cap) {
+            Some(p) => Plan { skin: Some((i, Some(p & 1))), logical: p, loaded: -1 },
+            None => Plan { skin: Some((i, None)), logical: FIRST_ID + i, loaded: i as i32 },
+        },
+    }
+}
+
+/// SwitchArmor(a0) of player 1: true when the buffer (`have`) already holds what this call wants (no load).
+fn switch_keeps(a0: u32, have: u32, hover: bool, selected: Option<u32>, n: u32, has_preview: impl Fn(u32) -> bool, cap: bool) -> bool {
+    let ours = Some(a0.wrapping_sub(FIRST_ID)).filter(|&i| a0 >= FIRST_ID && i < n);
+    let same = match ours.and_then(|i| preview_variant(i, hover, has_preview(i), cap)) {
+        Some(p) => have == p,
+        None => a0 == have,
+    };
+    same || (!hover && selected.is_some_and(|i| have == FIRST_ID + i))
 }
 
 struct Reg {
@@ -64,6 +217,19 @@ static HOVER: AtomicBool = AtomicBool::new(false);
 /// What player 1's armour buffer holds: a game id, or ours (FIRST_ID + i); u32::MAX unknown.
 static LOGICAL_P1: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 static LOGGED: AtomicBool = AtomicBool::new(false);
+/// dl-play draws the skin screen's preview of skins with `preview` itself when this check of EE RAM says so (ra_skin.rs:
+/// the loaded overlay's hud_moby_draw is known): under the cursor they then load their game class as everywhere else.
+/// No check, or false: the preview classes (the fallback).
+static PORT_PREVIEW: OnceLock<fn(&[u8]) -> bool> = OnceLock::new();
+
+pub fn set_port_preview(check: fn(&[u8]) -> bool) {
+    let _ = PORT_PREVIEW.set(check);
+}
+
+/// The skin screen shows `s.preview` under the cursor.
+fn shows_preview(s: &Skin, ram: &[u8]) -> bool {
+    s.preview.is_some() && !PORT_PREVIEW.get().is_some_and(|f| f(ram))
+}
 
 /// Once, before `cold::install`: the disc's slot 0 (model and texture byte offsets) and our skins.
 pub fn register(model_at: u64, tex_at: u64, skins: Vec<Skin>, selected: Option<usize>) {
@@ -165,7 +331,7 @@ fn entries(a: &Addrs) -> [u32; 6] {
 
 /// The pcs to hook: every level's six entries, without repeats.
 pub fn hook_pcs() -> Vec<u32> {
-    let mut v: Vec<u32> = levels().iter().flat_map(entries).collect();
+    let mut v: Vec<u32> = levels().iter().flat_map(entries).chain(HEALTH_LIGHT).chain(HUD_MOBY_DRAW).collect();
     v.sort_unstable();
     v.dedup();
     v
@@ -216,6 +382,29 @@ pub fn on_hook(c: &mut Cpu, pc: u32) -> bool {
         return false;
     }
     let Some(r) = reg() else { return false };
+    if HUD_MOBY_DRAW.contains(&pc) && c.mem.rd32(pc) == 0x27bd_ff60 {
+        preview_glow(c, r, pc);
+        return false;
+    }
+    if HEALTH_LIGHT.contains(&pc) && is_health_light(c, pc) {
+        let hero = c.g(4) as u32;
+        if !loaded_p1().is_some_and(|i| r.skins[i].white_glow) || !player1_hero(c, hero) {
+            return false;
+        }
+        if !run(c, pc) {
+            return true;
+        }
+        let m = c.mem.rd32(hero + 0x23e4) & 0x01ff_ffff;
+        if moby_ok(c, m) {
+            static ONCE: AtomicBool = AtomicBool::new(false);
+            if !ONCE.swap(true, Relaxed) {
+                let body = c.mem.rd32(hero + 0x2ef0) & 0x01ff_ffff;
+                eprintln!("skin menu: white glow on moby {m:x} (hero moby {body:x}), was {:08x}, +0x34 {:04x}", c.mem.rd32(m + 0x60), c.mem.rd16(m + 0x34));
+            }
+            c.mem.wr32(m + 0x60, WHITE);
+        }
+        return true;
+    }
     let Some(a) = addrs_at(c, pc) else { return false };
     if !LOGGED.swap(true, Relaxed) {
         let z = (0..(2 * r.skins.len() as u32 * STR_LEN) / 4).filter(|i| c.mem.rd32(STR_BASE + i * 4) != 0).count();
@@ -230,13 +419,15 @@ pub fn on_hook(c: &mut Cpu, pc: u32) -> bool {
         }
         let k = a0 - MSG_BASE;
         let s = &r.skins[(k / 2) as usize];
-        let ru = c.mem.rd8(LANG_BYTE) == 6;
-        let text = if k & 1 == 0 { &s.name } else { &s.desc }[ru as usize].as_str();
-        let lang = if ru { crate::pc_menu::Lang::Ru } else { crate::pc_menu::Lang::En };
-        let mut b = crate::pc_menu::game_bytes(text, lang);
-        b.truncate(STR_LEN as usize - 1);
-        b.push(0);
+        let li = lang_index(c.mem.rd8(LANG_BYTE));
+        let text = if k & 1 == 0 { &s.name } else { &s.desc }[li].as_str();
+        let lang = if li == 5 { crate::pc_menu::Lang::Ru } else { crate::pc_menu::Lang::En };
         let at = STR_BASE + k * STR_LEN;
+        if at + STR_LEN > STR_END {
+            return false;
+        }
+        let mut b = str_bytes(text, lang, STR_LEN as usize - 1);
+        b.push(0);
         for (i, &x) in b.iter().enumerate() {
             c.mem.wr8(at + i as u32, x);
         }
@@ -304,8 +495,10 @@ pub fn on_hook(c: &mut Cpu, pc: u32) -> bool {
         let hover = ra == a.update_current_item + 0x174 || ra == a.update_current_item + 0x194;
         HOVER.store(hover, Relaxed);
         let have = LOGICAL_P1.load(Relaxed);
-        let keep = selected().is_some_and(|i| have == FIRST_ID + i as u32) && !hover;
-        if a0 == have || keep {
+        let cap = c.mem.rd8(HELMET_OFF) != 0;
+        let sel = selected().map(|i| i as u32);
+        let port = |i: u32| shows_preview(&r.skins[i as usize], &c.mem.ram);
+        if switch_keeps(a0, have, hover, sel, n, port, cap) {
             HOVER.store(false, Relaxed);
             return ret(c, 0);
         }
@@ -323,17 +516,13 @@ pub fn on_hook(c: &mut Cpu, pc: u32) -> bool {
             }
             return false;
         }
-        let want = if a0 >= FIRST_ID {
-            Some(a0 - FIRST_ID).filter(|&i| i < n)
-        } else if !hover {
-            selected().map(|i| i as u32)
-        } else {
-            None
-        };
-        eprintln!("skin menu: LoadArmor({a0}) ra {ra:x}{} -> {}", if hover { " preview" } else { "" }, want.map_or("the game's", |i| r.skins[i as usize].key.as_str()));
-        let Some(i) = want else {
-            LOADED_P1.store(-1, Relaxed);
-            LOGICAL_P1.store(if a0 >= FIRST_ID { 0 } else { a0 }, Relaxed);
+        let cap = c.mem.rd8(HELMET_OFF) != 0;
+        let p = plan_load(a0, hover, selected().map(|i| i as u32), n, |i| shows_preview(&r.skins[i as usize], &c.mem.ram), cap);
+        eprintln!("skin menu: LoadArmor({a0}) ra {ra:x}{} -> {}{}", if hover { " preview" } else { "" },
+            p.skin.map_or("the game's", |(i, _)| r.skins[i as usize].key.as_str()), match p.skin { Some((_, Some(0))) => " (helmet preview)", Some((_, Some(_))) => " (cap preview)", _ => "" });
+        LOGICAL_P1.store(p.logical, Relaxed);
+        LOADED_P1.store(p.loaded, Relaxed);
+        let Some((i, variant)) = p.skin else {
             if a0 >= FIRST_ID {
                 c.s(4, 0);
             }
@@ -341,13 +530,19 @@ pub fn on_hook(c: &mut Cpu, pc: u32) -> bool {
         };
         // the game's LoadArmor reads slot 0 now, from the patched sectors (they go at the next LoadArmor)
         let s = &r.skins[i as usize];
-        crate::disc_patch::add(r.model_at, &s.model);
-        if let Some(t) = &s.tex {
-            crate::disc_patch::add(r.tex_at, t);
+        match (variant, &s.preview) {
+            (Some(v), Some(pv)) => {
+                crate::disc_patch::add(r.model_at, &pv[v as usize].0);
+                crate::disc_patch::add(r.tex_at, &pv[v as usize].1);
+            }
+            _ => {
+                crate::disc_patch::add(r.model_at, &s.model);
+                if let Some(t) = &s.tex {
+                    crate::disc_patch::add(r.tex_at, t);
+                }
+            }
         }
         c.s(4, 0);
-        LOGICAL_P1.store(FIRST_ID + i, Relaxed);
-        LOADED_P1.store(i as i32, Relaxed);
         return false;
     }
     false
@@ -358,5 +553,123 @@ fn clear_leftover() {
     if let Some(r) = reg() {
         crate::disc_patch::remove(r.model_at);
         crate::disc_patch::remove(r.tex_at);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const N: u32 = 3;
+    /// skin 0 has a preview (the Marauder), the others do not
+    fn pv(i: u32) -> bool {
+        i == 0
+    }
+
+    /// The skin screen and the hooks as one state: what LOGICAL_P1 / LOADED_P1 become.
+    struct Menu {
+        have: u32,
+        loaded: i32,
+        selected: Option<u32>,
+        loads: u32,
+    }
+
+    impl Menu {
+        /// SwitchArmor(a0); when it loads, LoadArmor(a0) from it.
+        fn switch(&mut self, a0: u32, hover: bool, cap: bool) {
+            if switch_keeps(a0, self.have, hover, self.selected, N, pv, cap) {
+                return;
+            }
+            let p = plan_load(a0, hover, self.selected, N, pv, cap);
+            self.have = p.logical;
+            self.loaded = p.loaded;
+            self.loads += 1;
+        }
+    }
+
+    #[test]
+    fn marauder_preview_select_leave() {
+        let ra = FIRST_ID;
+        // worn in the game: the game class, ra_skin draws it
+        let mut m = Menu { have: u32::MAX, loaded: -1, selected: Some(0), loads: 0 };
+        m.switch(3, false, false);
+        assert_eq!((m.have, m.loaded, m.loads), (ra, 0, 1));
+        // under the cursor with the helmet: the helmet preview, nothing for ra_skin
+        m.switch(ra, true, false);
+        assert_eq!((m.have, m.loaded, m.loads), (PREVIEW_ID, -1, 2));
+        // the next frames: no disc read
+        m.switch(ra, true, false);
+        m.switch(ra, true, false);
+        assert_eq!(m.loads, 2);
+        // the helmet goes off in the menu: the cap preview, once
+        m.switch(ra, true, true);
+        m.switch(ra, true, true);
+        assert_eq!((m.have, m.loaded, m.loads), (PREVIEW_ID + 1, -1, 3));
+        // chosen, still under the cursor: stays
+        m.selected = Some(0);
+        m.switch(ra, true, true);
+        assert_eq!(m.loads, 3);
+        // leaving the menu (the save's game skin, not a preview): the game class again
+        m.switch(5, false, true);
+        assert_eq!((m.have, m.loaded, m.loads), (ra, 0, 4));
+        m.switch(5, false, true);
+        assert_eq!(m.loads, 4);
+        // back under the cursor: the preview again
+        m.switch(ra, true, true);
+        assert_eq!((m.have, m.loaded, m.loads), (PREVIEW_ID + 1, -1, 5));
+    }
+
+    #[test]
+    fn hover_then_game_skin_and_others_unchanged() {
+        let mut m = Menu { have: 0, loaded: -1, selected: None, loads: 0 };
+        m.switch(FIRST_ID, true, false);
+        assert_eq!((m.have, m.loaded), (PREVIEW_ID, -1));
+        // a game skin under the cursor
+        m.switch(7, true, false);
+        assert_eq!((m.have, m.loaded), (7, -1));
+        // a skin without a preview: its class at once, as before
+        m.switch(FIRST_ID + 1, true, false);
+        assert_eq!((m.have, m.loaded), (FIRST_ID + 1, 1));
+        m.switch(FIRST_ID + 1, true, false);
+        assert_eq!(m.loads, 3);
+        // nothing chosen, menu left with the preview of the Marauder in: the game's skin
+        m.switch(FIRST_ID, true, true);
+        m.switch(7, false, true);
+        assert_eq!((m.have, m.loaded), (7, -1));
+        // preview ids stay apart from the game's and ours
+        assert!(PREVIEW_ID > FIRST_ID + 64 && PREVIEW_ID + 1 < u32::MAX);
+    }
+
+    /// Every letter of skin_texts.tsv has a glyph in its language; the longest text fits; a cut never splits 0x80 xx.
+    #[test]
+    fn texts_encode_and_fit() {
+        use crate::pc_menu::{game_bytes, Lang};
+        let langs = ["en", "fr", "de", "es", "it", "ru"];
+        let mut longest = 0;
+        for l in include_str!("../../../docs/skin_texts.tsv").lines().skip(1) {
+            let f: Vec<&str> = l.split('\t').collect();
+            let li = langs.iter().position(|x| *x == f[1]).unwrap();
+            let lang = if li == 5 { Lang::Ru } else { Lang::En };
+            for ch in f[2].chars().chain(f[3].chars()).filter(|&c| c != '?') {
+                assert_ne!(game_bytes(&ch.to_string(), lang), b"?", "{} {ch}", f[1]);
+            }
+            longest = longest.max(game_bytes(f[3], lang).len());
+        }
+        assert!(longest < STR_LEN as usize, "{longest}");
+        assert_eq!(str_bytes("aЖ", Lang::Ru, 2), b"a");
+        assert_eq!(lang_index(6), 5);
+        assert_eq!(lang_index(2), 1);
+        assert_eq!(lang_index(0), 0);
+        assert_eq!(lang_index(7), 0);
+    }
+
+    #[test]
+    fn level_load_wears_the_game_class() {
+        // LoadArmor(saved game skin) outside the menu with the Marauder chosen
+        let p = plan_load(4, false, Some(0), N, pv, true);
+        assert_eq!(p, Plan { skin: Some((0, None)), logical: FIRST_ID, loaded: 0 });
+        // an id of ours that is not registered: the game's 0
+        let p = plan_load(FIRST_ID + N, false, None, N, pv, false);
+        assert_eq!(p, Plan { skin: None, logical: 0, loaded: -1 });
     }
 }

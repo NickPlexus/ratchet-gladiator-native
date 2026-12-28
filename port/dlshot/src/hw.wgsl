@@ -3,6 +3,9 @@
 // fixed-function blending with C = source alpha, destination alpha or the blend constant (FIX / 128).
 
 override gs_anisotropy: f32 = 1.0;
+// Mip level choice: 0 from the real screen footprint (default), 1 the game's Q/K choice (DL_MIP_GAME=1),
+// 2 / 3 = 1 / 0 tinted by level (DL_MIP_VIEW=game / DL_MIP_VIEW=1).
+override gs_mip_mode: f32 = 1.0; // TODO SETTINGS-2: 0 once hw.rs passes the constant and frames are checked
 
 struct St {
     // w0 flags: 0 tme, 1 fst, 2 fge, 3 tcc, 4-5 tfx, 6 ate, 7-9 atst, 10-17 aref, 18 invert alpha test (fail ok),
@@ -252,7 +255,7 @@ fn fs_shadow_count(i: VOut) -> @location(0) vec4<f32> {
 fn fs(i: VOut) -> @location(0) vec4<f32> {
     var stq_dx = vec3<f32>(0.0);
     var stq_dy = vec3<f32>(0.0);
-    if gs_anisotropy > 1.0 {
+    if gs_anisotropy > 1.0 || gs_mip_mode == 0.0 || gs_mip_mode == 3.0 {
         stq_dx = dpdx(i.stq);
         stq_dy = dpdy(i.stq);
     }
@@ -277,6 +280,20 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         if ((fl >> 19u) & 1u) == 0u {
             lod = -log2(abs(i.stq.z)) * f32(1u << ((fl >> 20u) & 3u)) + k;
         }
+        // The game's Q/K level is tuned for 512x448: at a higher render scale it picks blurry copies right in front of
+        // the camera. Take the level from the texels per rendered pixel instead (never coarser than the game's) and
+        // blend neighbouring levels so no edge shows. Only perspective-mapped, Q-based (LCM 0) textures of the game.
+        var mm = mmin;
+        if (gs_mip_mode == 0.0 || gs_mip_mode == 3.0) && ((fl >> 19u) & 1u) == 0u && (fl & ((1u << 30u) | 2u)) == 0u &&
+                mxl > 0u && mmin >= 2u && mmin <= 5u && abs(i.stq.z) > 0.000001 {
+            let texsize = vec2<f32>(f32(s.a.z), f32(s.a.w));
+            let nuv = i.stq.xy / i.stq.z;
+            let ddx = (stq_dx.xy - nuv * stq_dx.z) * texsize / i.stq.z;
+            let ddy = (stq_dy.xy - nuv * stq_dy.z) * texsize / i.stq.z;
+            let footprint = sqrt(max(dot(ddx, ddx), dot(ddy, ddy)));
+            lod = min(lod, log2(max(footprint, 0.000001)));
+            mm = select(select(mmin, 5u, mmin == 4u), 3u, mmin == 2u);
+        }
         var t: vec4<f32>;
         let native_pixel = (i.pos.xy - vec2<f32>(0.5)) / view.z + vec2<f32>(0.5);
         if (s.c.w & (1u << 19u)) != 0u && all(abs(vec2<f32>(pu, pv) - native_pixel) <= vec2<f32>(0.125)) {
@@ -287,11 +304,11 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         } else if !(lod > 0.0) {
             t = sample_lv(s, pu, pv, 0u, mmag == 1u);
         } else {
-            let lin = mmin == 1u || mmin == 4u || mmin == 5u;
+            let lin = mm == 1u || mm == 4u || mm == 5u;
             let ld = min(lod, 16.0);
-            if mmin == 2u || mmin == 4u {
+            if mm == 2u || mm == 4u {
                 t = sample_lv(s, pu, pv, min(u32(ld + 0.5), mxl), lin);
-            } else if mmin == 3u || mmin == 5u {
+            } else if mm == 3u || mm == 5u {
                 let l0 = min(u32(ld), mxl);
                 var fr = 0.0;
                 if l0 < mxl {
@@ -309,12 +326,19 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
             }
         }
         if gs_anisotropy > 1.0 && (fl & ((1u << 30u) | (1u << 19u) | 2u)) == 0u &&
-                mxl > 0u && (mmin == 4u || mmin == 5u) && abs(i.stq.z) > 0.000001 {
+                mxl > 0u && (mm == 4u || mm == 5u) && abs(i.stq.z) > 0.000001 {
             let texsize = vec2<f32>(f32(s.a.z), f32(s.a.w));
             let normalized_uv = i.stq.xy / i.stq.z;
             let dx = (stq_dx.xy - normalized_uv * stq_dx.z) * texsize / i.stq.z;
             let dy = (stq_dy.xy - normalized_uv * stq_dy.z) * texsize / i.stq.z;
-            t = sample_aniso(s, vec2<f32>(pu, pv), dx, dy, mxl, mmin, lod, t);
+            t = sample_aniso(s, vec2<f32>(pu, pv), dx, dy, mxl, mm, lod, t);
+        }
+        if gs_mip_mode >= 2.0 && mxl > 0u && (fl & ((1u << 30u) | 2u)) == 0u {
+            // diagnostic: red 0, green 1, blue 2, yellow 3, magenta 4, cyan 5, white 6
+            let tint = array<vec3<f32>, 7>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0),
+                vec3<f32>(1.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 1.0), vec3<f32>(1.0, 1.0, 1.0));
+            let lv = min(u32(clamp(lod, 0.0, f32(mxl)) + select(0.5, 0.0, mm == 3u || mm == 5u)), 6u);
+            t = vec4<f32>(mix(t.rgb, tint[lv] * 128.0, 0.6), t.a);
         }
         let tfx = (fl >> 4u) & 3u;
         let tcc = (fl & 8u) != 0u;

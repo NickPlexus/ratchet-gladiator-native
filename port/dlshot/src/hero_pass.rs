@@ -33,9 +33,15 @@ pub struct HeroFrame {
     pub light_col: [f32; 3],
     /// fur shell layers this field (0: the fur is drawn as skin only)
     pub fur_layers: u32,
+    /// gradual shell reach from the first far-distance layer to the full close-up coat
+    pub fur_extent: f32,
     /// XYOFFSET of the main context in pixels (1792 / 1824 in this game).
     pub ofx: f32,
     pub ofy: f32,
+    /// emissive colour multiplier this field, r g b (hero_skin: the game's glow colour / 128, or the pulse)
+    pub glow: [f32; 3],
+    /// scissor in screen pixels (x0, y0, x1, y1; the game's Moby2d window in the menus), None = the whole target
+    pub clip: Option<[f32; 4]>,
 }
 
 /// A texture and its mip chain (RGBA8, level 0 first).
@@ -54,9 +60,9 @@ const SLOT: u64 = 256;
 const SHADER: &str = r#"
 struct P {
     vp0: vec4<f32>, vp1: vec4<f32>, vp2: vec4<f32>, vp3: vec4<f32>,
-    eye: vec4<f32>,
-    ldir: vec4<f32>,
-    lcol: vec4<f32>,
+    eye: vec4<f32>,   // camera position, emissive r multiplier
+    ldir: vec4<f32>,  // direction to the light, emissive g multiplier
+    lcol: vec4<f32>,  // light colour, emissive b multiplier
     view: vec4<f32>,   // ofx, ofy, pixel scale, z bias
     size: vec4<f32>,   // target w, h, fur layer h (0 = surface), kind
     ectr: vec4<f32>,   // eye centre, has mat map
@@ -86,13 +92,12 @@ struct VOut {
         p = p + (v.n * h * (1.0 - 0.3 * h) + lay) * v.fur.x;
     }
     let c = p.x * u.vp0 + p.y * u.vp1 + p.z * u.vp2 + u.vp3;
-    let gx = 2048.0 + 1024.0 * c.x / c.w;
-    let gy = 2048.0 + 832.0 * c.y / c.w;
-    let gz = 8388112.5 - 8388079.5 * c.z / c.w;
-    let px = (gx - u.view.x) * u.view.z + 0.5;
-    let py = (gy - u.view.y) * u.view.z + 0.5;
+    // Keep the projection in homogeneous coordinates: close camera cuts may cross c.w = 0.
+    let pxw = ((2048.0 - u.view.x) * u.view.z + 0.5) * c.w + 1024.0 * u.view.z * c.x;
+    let pyw = ((2048.0 - u.view.y) * u.view.z + 0.5) * c.w + 832.0 * u.view.z * c.y;
     var o: VOut;
-    o.pos = vec4<f32>((px * 2.0 / u.size.x - 1.0) * c.w, -(py * 2.0 / u.size.y - 1.0) * c.w, (gz + u.view.w) / 16777216.0 * c.w, c.w);
+    o.pos = vec4<f32>(pxw * 2.0 / u.size.x - c.w, c.w - pyw * 2.0 / u.size.y,
+        ((8388112.5 + u.view.w) * c.w - 8388079.5 * c.z) / 16777216.0, c.w);
     o.uv = v.uv;
     o.wp = p;
     o.n = v.n;
@@ -119,9 +124,10 @@ fn light_pbr(base: vec3<f32>, n: vec3<f32>, e: vec3<f32>, l: vec3<f32>, lc: vec3
     let F = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - sat(dot(e, hv)), 5.0);
     let r = 2.0 * dot(n, e) * n - e;
     let sky = sat(0.5 + 0.5 * dot(r, up));
-    let env = (0.10 + 0.75 * pow(sky, 1.0 + 5.0 * gloss)) * ao;
-    let Fe = f0 + (max(vec3<f32>(gloss), f0) - f0) * pow(1.0 - nv, 5.0);
-    let amb = (0.38 + 0.22 * dot(n, up)) * ao;
+    // RA-LIGHT (skinrender_light.py light2, LMODE=2): a weaker, darker sky so the paint keeps its colour, ao.bin occlusion
+    let env = (0.03 + 0.50 * pow(sky, 1.5 + 6.0 * gloss)) * ao * ao;
+    let Fe = f0 + (max(vec3<f32>(gloss * 0.45), f0) - f0) * pow(1.0 - nv, 5.0);
+    let amb = (0.26 + 0.22 * dot(n, up)) * ao;
     let soft = mix(vec3<f32>(1.0), lc, 0.5);
     return base * (1.0 - metal) * (amb * soft + nl * 0.95 * lc) + D * G * F * nl * 2.6 * lc + env * Fe * 1.1 * soft + base * metal * 0.12;
 }
@@ -169,6 +175,81 @@ fn light_eye(c0: vec3<f32>, p: vec3<f32>, n: vec3<f32>, e: vec3<f32>, l: vec3<f3
     let key = smoothstep(0.972, 0.982, dot(r, normalize(e * 1.9 + l)));
     let fr = 0.03 + 0.97 * pow(1.0 - sat(dot(n, e)), 5.0);
     return col + vec3<f32>(1.5 * key + 0.22 * fr * lid);
+}
+
+// RA-EYES (docs/TASK_RA_CUTSCENE_2026-12-27.md): the eye with depth, all per pixel. The iris (26 degrees of the ball, uv radius
+// 0.15 about the texture's middle, pupil 0.072) lies on a plane sunk 0.3 of its radius behind a refracting cornea (1 / 1.336):
+// the texture is read where the bent view ray meets that plane. The cornea bulges (its own, tighter normal for the
+// reflections); the iris is lit brighter opposite the light (caustic) and shaded under the lid; a dark ring at its edge; a
+// soft window reflection tied to the camera and the light (always somewhere on the ball) and a faint second one below,
+// fading under the upper lid; the white darker to its edges and under the lid, warmer in the corners.
+fn light_eye2(p: vec3<f32>, n: vec3<f32>, e: vec3<f32>, l: vec3<f32>, lc: vec3<f32>, up: vec3<f32>, ctr: vec3<f32>, fwd: vec3<f32>,
+              uv: vec2<f32>, du1: vec2<f32>, du2: vec2<f32>, dp1: vec3<f32>, dp2: vec3<f32>) -> vec3<f32> {
+    let iris = radians(26.0);
+    let si = sin(iris);
+    let rad = length(p - ctr);
+    let d = (p - ctr) / max(rad, 1e-9);
+    let ca = dot(d, fwd);
+    let side = degrees(acos(clamp(ca, -1.0, 1.0)));
+    let wi = 1.0 - smoothstep(23.0, 28.0, side);
+    // the cornea: a smaller sphere further forward
+    let nc = normalize(d - fwd * 0.45);
+    // 1. the view ray bent at the cornea onto the sunk iris plane; the shift (eye radii, in the plane) is held to 0.35 of
+    // the iris radius so the pupil stays inside from the side
+    let ri = refract(-e, nc, 1.0 / 1.336);
+    let rd = dot(ri, fwd);
+    let plane = cos(iris) - 0.3 * si;
+    let tt = select(0.0, (ca - plane) / max(-rd, 1e-3), rd < -1e-3);
+    let hit = d + ri * tt;
+    let q2 = d - fwd * ca;
+    var shift = (hit - fwd * dot(hit, fwd)) - q2;
+    shift = shift * min(1.0, 0.35 * si / max(length(shift), 1e-6)) * wi;
+    // into uv by the screen derivatives (least squares on dp1, dp2)
+    let sw = shift * rad;
+    let g11 = dot(dp1, dp1);
+    let g12 = dot(dp1, dp2);
+    let g22 = dot(dp2, dp2);
+    let gd = g11 * g22 - g12 * g12;
+    let a1 = dot(dp1, sw);
+    let a2 = dot(dp2, sw);
+    var duv = select(vec2<f32>(0.0), du1 * ((g22 * a1 - g12 * a2) / gd) + du2 * ((g11 * a2 - g12 * a1) / gd), gd > 1e-30);
+    duv = duv * min(1.0, 0.35 * 0.15 / max(length(duv), 1e-9));
+    let c0 = pow(textureSampleGrad(t, s, uv + duv, du1, du2).rgb, vec3<f32>(2.2));
+    // where in the iris (0 middle .. 1 edge) the ray lands, and its direction
+    let h2 = q2 + shift;
+    let rho = length(h2) / si;
+    let hd = h2 / max(length(h2), 1e-6);
+    let up2 = up - fwd * dot(up, fwd);
+    let up2n = up2 / max(length(up2), 1e-6);
+    let l2 = l - fwd * dot(l, fwd);
+    let l2n = l2 / max(length(l2), 1e-6);
+    // 3. the iris: caustic opposite the light, the lid's and the cornea rim's shadow from above, no step at its edge
+    let caustic = 1.0 + 0.6 * sat(-dot(hd, l2n)) * smoothstep(0.1, 0.8, rho) * sat(dot(l, fwd) * 0.5 + 0.6);
+    let shade = 1.0 - 0.4 * smoothstep(0.15, 0.95, dot(h2 / si, up2n));
+    // 4. a soft dark ring at the iris edge (the pupil keeps the texture's black)
+    let rr = (rho - 0.96) / 0.12;
+    let ring = 1.0 - 0.55 * exp(-rr * rr);
+    let nl = sat(dot(n, l) * 0.6 + 0.4);
+    let iris_col = c0 * 1.6 * caustic * shade * ring * (0.38 + 0.62 * sat(dot(fwd, l) * 0.5 + 0.55));
+    // 6. the white: darker to its edges and under the upper lid, warmer in the corners
+    let du = dot(d, up);
+    let lid = 1.0 - 0.62 * smoothstep(0.10, 0.62, du);
+    let edge = 1.0 - 0.55 * smoothstep(24.0, 62.0, side);
+    let corner = smoothstep(35.0, 65.0, side) * (1.0 - abs(dot(q2 / max(length(q2), 1e-6), up2n)));
+    let white = c0 * vec3<f32>(0.97, 0.93, 0.90) * mix(vec3<f32>(1.0), vec3<f32>(1.0, 0.86, 0.80), 0.55 * corner) * (0.42 + 0.72 * nl) * lid * edge;
+    let col = mix(white, iris_col * mix(1.0, lid, 0.5), wi);
+    // 5. reflections on the cornea (the ball's normal outside it)
+    let ns = normalize(mix(n, nc, wi));
+    let r = reflect(-e, ns);
+    let w1 = normalize(e * 1.9 + l + up * 0.5);
+    let w2 = normalize(e * 2.2 - up * 0.8 - l2n * 0.5);
+    let fade = 1.0 - smoothstep(0.30, 0.72, du);
+    let win = smoothstep(0.93, 0.985, dot(r, w1)) * 0.55 + smoothstep(0.984, 0.991, dot(r, w1)) * 1.3;
+    let low = smoothstep(0.955, 0.99, dot(r, w2)) * 0.22;
+    let fr = 0.01 + 0.9 * pow(1.0 - sat(dot(ns, e)), 5.0);
+    let sky = mix(vec3<f32>(0.03), vec3<f32>(0.32), sat(r.z * 0.5 + 0.5));
+    let lw = mix(vec3<f32>(1.0), lc, 0.5);
+    return col + ((win + low) * fade) * lw + sky * fr * lid;
 }
 
 @fragment fn fs(v: VOut) -> @location(0) vec4<f32> {
@@ -231,24 +312,60 @@ fn light_eye(c0: vec3<f32>, p: vec3<f32>, n: vec3<f32>, e: vec3<f32>, l: vec3<f3
                 gloss = sqrt(m.z) * 0.95;
                 metal = m.w;
             }
-            rgb = light_pbr(base, n, e, l, lc, up, gloss, metal, 1.0);
+            rgb = light_pbr(base, n, e, l, lc, up, gloss, metal, v.fur.y);
         } else {
             if (mapped) {
-                n = normalize(n + 1.6 * (tg * nm.x + bt * nm.y));
+                n = normalize(n + select(1.6, 0.35, kind == 2u) * (tg * nm.x + bt * nm.y));
             }
             if (kind == 1u) {
                 rgb = light_skin(base * grade, n, e, l, lc, up, 1.0);
             } else if (kind == 2u) {
-                rgb = light_skin(base * grade * 0.85, n, e, l, lc, up, 0.8);
+                let strand = normalize(n * 0.55 + v.comb);
+                let right = normalize(cross(up, e) + vec3<f32>(1e-6, 0.0, 0.0));
+                let back = normalize(-e * 0.8 + up * 0.5 - right * 0.5);
+                let roots = light_skin(base * grade * 0.85, n, e, l, lc, up, 0.8);
+                let hair = light_hair(base * grade, n, strand, e, l, lc, back, up, 0.35, 0.45 + 0.55 * v.fur.y, 0.5);
+                rgb = mix(roots, hair, smoothstep(0.0, 0.12, v.fur.x));
             } else if (kind == 3u) {
                 rgb = light_skin(base * 0.8, n, e, l, lc, up, 0.5);
             } else {
-                rgb = light_eye(base, v.wp, n, e, l, normalize(u.eup.xyz), u.ectr.xyz, normalize(u.efwd.xyz));
+                if (u.eup.w > 0.5) {
+                    rgb = light_eye2(v.wp, n, e, l, lc, normalize(u.eup.xyz), u.ectr.xyz, normalize(u.efwd.xyz), v.uv, du1, du2, dp1, dp2);
+                } else {
+                    rgb = light_eye(base, v.wp, n, e, l, normalize(u.eup.xyz), u.ectr.xyz, normalize(u.efwd.xyz));
+                }
             }
         }
         // texture alpha 0 = emissive (not shaded)
+        // the glow keeps the texture's pattern (its brightest channel as stored: flat patches = 1.0) and takes the game's
+        // pulsing glow colour (eye.w, ldir.w, lcol.w)
         let em = 1.0 - c.a;
-        rgb = rgb * (1.0 - em) + vec3<f32>(1.9, 0.50, 0.03) * em;
+        let glow = vec3<f32>(u.eye.w, u.ldir.w, u.lcol.w);
+        // red at 0.906 keeps R <= 212 after the tone curve, so DL_DISPLAY_GAIN 1.20 does not clip it to yellow: the colour
+        // is sized for the pulse's peak (1 + GLOW_AMP = 1.25) and anything brighter is scaled down keeping the hue
+        var ge = vec3<f32>(0.725, 0.19, 0.0115) * glow * (em * max(max(c.r, c.g), c.b));
+        ge = ge * min(1.0, 0.906 / max(ge.r, 1e-6));
+        rgb = rgb * (1.0 - em) + ge;
+    }
+    // DL_HERO_DEBUG (efwd.w, RA-CHIN): 1 the layer (shells red; surface armour grey, skin blue, fur base green, teeth
+    // yellow, eye white; texture alpha < 1 magenta), 2 the skin / fur highlight term alone, 3 the texture unlit, 4 normal map
+    // strength (r), mapped (g), fur length (b)
+    let dbg = u32(u.efwd.w + 0.5);
+    if (dbg > 0u) {
+        var o = vec3<f32>(0.0);
+        if (dbg == 1u) {
+            var kc = array<vec3<f32>, 5>(vec3<f32>(0.5), vec3<f32>(0.0, 0.3, 1.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 1.0, 0.0), vec3<f32>(1.0));
+            o = kc[min(kind, 4u)];
+            if (h <= 0.0 && c.a < 0.99) { o = vec3<f32>(1.0, 0.0, 1.0); }
+            if (h > 0.0) { o = vec3<f32>(1.0, 0.0, 0.0); }
+        } else if (dbg == 2u) {
+            o = vec3<f32>(0.30 * pow(sat(dot(n, normalize(l + e))), 38.0));
+        } else if (dbg == 3u) {
+            o = c.rgb;
+        } else {
+            o = vec3<f32>(0.5 * length(nm), select(0.0, 1.0, mapped), v.fur.x);
+        }
+        return vec4<f32>(clamp(o, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0, 1.0);
     }
     rgb = max(rgb, vec3<f32>(0.0));
     rgb = (rgb * (vec3<f32>(1.0) + rgb / 9.0)) / (vec3<f32>(1.0) + rgb * 0.55);
@@ -366,6 +483,12 @@ impl HeroPass {
         // DL_HERO_ZBIAS: GS Z units added to the hero's depth (bigger = nearer), a diagnostic for depth fights
         static ZBIAS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
         let zbias = *ZBIAS.get_or_init(|| std::env::var("DL_HERO_ZBIAS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0));
+        // DL_HERO_DEBUG=1..4: false colours (the shader's fs, RA-CHIN)
+        static DEBUG: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let debug = *DEBUG.get_or_init(|| std::env::var("DL_HERO_DEBUG").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0));
+        // RA-EYES: the eye with depth (light_eye2); DL_RA_EYES=0 the old flat one
+        static EYES: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        let eyes = *EYES.get_or_init(|| std::env::var("DL_RA_EYES").map_or(1.0, |v| (v.trim() != "0") as u32 as f32));
         let mut verts: Vec<f32> = Vec::new();
         let mut idx: Vec<u32> = Vec::new();
         // (texture, first index, end, kind, eye, fur sub)
@@ -392,7 +515,7 @@ impl HeroPass {
         let mut draws: Vec<(usize, u32, u32, f32)> = ranges.iter().enumerate().map(|(k, r)| (k, r.1, r.2, 0.0)).collect();
         for s in 1..=layers {
             for (k, r) in ranges.iter().enumerate().filter(|(_, r)| r.5) {
-                draws.push((k, r.1, r.2, s as f32 / layers as f32));
+                draws.push((k, r.1, r.2, (s as f32 / layers as f32) * frame.fur_extent));
             }
         }
         let mut params = vec![0u8; draws.len() * SLOT as usize];
@@ -403,14 +526,14 @@ impl HeroPass {
             let vp = &frame.vp;
             let p: [[f32; 4]; 12] = [
                 vp[0], vp[1], vp[2], vp[3],
-                [frame.eye[0], frame.eye[1], frame.eye[2], 0.0],
-                [frame.light_dir[0], frame.light_dir[1], frame.light_dir[2], 0.0],
-                [frame.light_col[0], frame.light_col[1], frame.light_col[2], 0.0],
+                [frame.eye[0], frame.eye[1], frame.eye[2], frame.glow[0]],
+                [frame.light_dir[0], frame.light_dir[1], frame.light_dir[2], frame.glow[1]],
+                [frame.light_col[0], frame.light_col[1], frame.light_col[2], frame.glow[2]],
                 [frame.ofx, frame.ofy, pscale as f32, zbias],
                 [tg.w as f32, tg.h as f32, h, r.3 as f32],
                 [e[0][0], e[0][1], e[0][2], has_mat as u32 as f32],
-                [e[1][0], e[1][1], e[1][2], 0.0],
-                [e[2][0], e[2][1], e[2][2], 0.0],
+                [e[1][0], e[1][1], e[1][2], debug],
+                [e[2][0], e[2][1], e[2][2], eyes],
             ];
             let at = d * SLOT as usize;
             params[at..at + 192].copy_from_slice(bytemuck::cast_slice(&p));
@@ -424,6 +547,18 @@ impl HeroPass {
             layout: &self.ubgl,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &ub, offset: 0, size: wgpu::BufferSize::new(192) }) }],
         });
+        let clip = match frame.clip {
+            Some([x0, y0, x1, y1]) => {
+                let s = pscale as f32;
+                let (cx0, cy0) = ((x0 * s).clamp(0.0, tg.w as f32) as u32, (y0 * s).clamp(0.0, tg.h as f32) as u32);
+                let (cx1, cy1) = ((x1 * s).clamp(0.0, tg.w as f32) as u32, (y1 * s).clamp(0.0, tg.h as f32) as u32);
+                if cx1 <= cx0 || cy1 <= cy0 {
+                    return;
+                }
+                Some((cx0, cy0, cx1 - cx0, cy1 - cy0))
+            }
+            None => None,
+        };
         let (view, resolve) = match (&tg.ms_color_view, self.samples > 1) {
             (Some(ms), true) => (ms, Some(&tg.color_view)),
             _ => (&tg.color_view, None),
@@ -441,6 +576,9 @@ impl HeroPass {
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipe);
+        if let Some((x, y, w, h)) = clip {
+            pass.set_scissor_rect(x, y, w, h);
+        }
         pass.set_vertex_buffer(0, vb.slice(..));
         pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
         for (d, &(k, a, b, _)) in draws.iter().enumerate() {

@@ -80,15 +80,32 @@ fn item(key: &'static str, en: &str, ru: &str, kind: Kind, restart: bool) -> Ite
 const AUTO: (&str, &str, &str) = ("auto", "AUTO", "АВТО");
 pub const MSAA: &[(&str, &str, &str)] = &[AUTO, ("1", "OFF", "ВЫКЛ"), ("2", "2X", "2X"), ("4", "4X", "4X"), ("8", "8X", "8X")];
 pub const ANISO: &[(&str, &str, &str)] = &[AUTO, ("1", "1X", "1X"), ("2", "2X", "2X"), ("4", "4X", "4X"), ("8", "8X", "8X"), ("16", "16X", "16X")];
-pub const SCALE: &[(&str, &str, &str)] = &[AUTO, ("1", "1X", "1X"), ("2", "2X", "2X"), ("3", "3X", "3X")];
+// render scale x the game's 448 lines (the scale stops at 3: no 4K promised)
+pub const SCALE: &[(&str, &str, &str)] = &[AUTO, ("1", "448P", "448P"), ("2", "896P", "896P"), ("3", "1344P", "1344P")];
 pub const DISPLAY: &[(&str, &str, &str)] = &[("borderless", "BORDERLESS", "БЕЗ РАМКИ"), ("window", "WINDOW", "ОКНО")];
-pub const MONITOR: &[(&str, &str, &str)] = &[AUTO, ("1", "1", "1"), ("2", "2", "2"), ("3", "3", "3"), ("4", "4", "4")];
+pub const MONITOR: &[(&str, &str, &str)] =
+    &[("auto", "MAIN", "ОСНОВНОЙ"), ("1", "SCREEN 1", "ЭКРАН 1"), ("2", "SCREEN 2", "ЭКРАН 2"), ("3", "SCREEN 3", "ЭКРАН 3"), ("4", "SCREEN 4", "ЭКРАН 4")];
+
+/// Screens the system has (the host sets it at start; 0 = unknown: every MONITOR value is listed).
+static MONITORS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub fn set_monitor_count(n: u32) {
+    MONITORS.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// MONITOR values that exist on this computer: with one screen the row is not shown at all.
+pub fn monitor_choices() -> &'static [(&'static str, &'static str, &'static str)] {
+    match MONITORS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => MONITOR,
+        n => &MONITOR[..(n as usize + 1).min(MONITOR.len())],
+    }
+}
 
 
 /// The main page: the game's rows without 16:9 (Help Text moves up), then ours. A frame-rate row goes first among ours
 /// once there is more than one honest value (only 60 works today), so it is not listed.
 pub fn main_items() -> Vec<Item> {
-    let v = vec![
+    let mut v = vec![
         item("", "", "", Kind::Native { row: 0, msg: 0x2347 }, false),
         item("", "", "", Kind::Native { row: 1, msg: 0x2348 }, false),
         item("", "", "", Kind::Native { row: 2, msg: 0x2349 }, false),
@@ -101,13 +118,15 @@ pub fn main_items() -> Vec<Item> {
         item("aniso", "TEXTURE FILTER", "ЧЁТКОСТЬ ТЕКСТУР", Kind::Choice(ANISO), true),
         item("scale", "RESOLUTION", "РАЗРЕШЕНИЕ", Kind::Choice(SCALE), true),
         item("display", "DISPLAY", "ЭКРАН", Kind::Choice(DISPLAY), true),
-        item("monitor", "MONITOR", "МОНИТОР", Kind::Choice(MONITOR), true),
-        item("mouse_sens", "MOUSE SPEED", "МЫШЬ", Kind::Range { min: 10, max: 500, step: 10 }, false),
-        item("mouse_invert_y", "MOUSE INVERT Y", "ИНВЕРСИЯ МЫШИ", Kind::Toggle, false),
+        item("monitor", "MONITOR", "МОНИТОР", Kind::Choice(monitor_choices()), true),
+        item("mouse_sens", "MOUSE SPEED", "СКОРОСТЬ МЫШИ", Kind::Range { min: 10, max: 500, step: 10 }, false),
         item("", "KEYBOARD", "КЛАВИАТУРА", Kind::Open(Page::Keyboard), false),
         item("", "GAMEPAD", "ГЕЙМПАД", Kind::Open(Page::Gamepad), false),
         item("debug_menu", "F7 MENU", "МЕНЮ F7", Kind::Toggle, true),
     ];
+    if monitor_choices().len() <= 2 {
+        v.retain(|i| i.key != "monitor");
+    }
     v
 }
 
@@ -413,7 +432,13 @@ impl Menu {
             Kind::Range { .. } => format!("{v}%"),
             Kind::Bind(b) => {
                 if self.mode == Mode::Capture(b) && self.sel == i {
-                    (if ru { "НАЖМИТЕ КЛАВИШУ" } else { "PRESS A KEY" }).into()
+                    match (self.page == Page::Gamepad, ru) {
+                        (true, true) => "НАЖМИТЕ КНОПКУ",
+                        (true, false) => "PRESS A BUTTON",
+                        (false, true) => "НАЖМИТЕ КЛАВИШУ",
+                        (false, false) => "PRESS A KEY",
+                    }
+                    .into()
                 } else {
                     let p = if self.page == Page::Gamepad { 1 } else { 0 };
                     self.bind_text[p].get(b).cloned().unwrap_or_default()
@@ -536,8 +561,17 @@ impl Menu {
 /// Bytes of §s§ for the game's SetText. EN: ASCII. RU (language 6 of the translation, LANG_BYTE 0x171e75 == 6): the
 /// translation's charmap (Translation/release/font/charmap.json, 17.11): Cyrillic letters and «»—… as one or two bytes,
 /// and the Latin capitals language 6 re-points to Cyrillic glyphs (D F G I J L N Q R S U W Z) as their two-byte clones.
-/// Anything else outside ASCII becomes '?'. No terminating NUL.
+/// Other languages: the EU font's accented letters as 0x80 xx (Translation/ru_new/xlang.py `dec`; È ì ë ï ù û read off the
+/// game's own French / Italian texts: 1ÈRE, così, Droïdes, più, coût, and Latin-1 order). Anything else outside ASCII
+/// becomes '?'. No terminating NUL.
 pub fn game_bytes(s: &str, lang: Lang) -> Vec<u8> {
+    const ACC: &[(char, u8)] = &[
+        ('¡', 0x02), ('¿', 0x0a), ('À', 0x0b), ('Á', 0x0c), ('Â', 0x0d), ('Ä', 0x0f), ('Ç', 0x12), ('È', 0x13), ('É', 0x14),
+        ('Ê', 0x15), ('Ì', 0x17), ('Í', 0x18), ('Î', 0x19), ('Ñ', 0x1b), ('Ó', 0x1d), ('Ô', 0x1e), ('Ö', 0x20), ('Ù', 0x22),
+        ('Ú', 0x23), ('Ü', 0x26), ('ß', 0x27), ('à', 0x28), ('á', 0x29), ('â', 0x2a), ('ä', 0x2c), ('ç', 0x2f), ('è', 0x30),
+        ('é', 0x31), ('ê', 0x32), ('ë', 0x33), ('ì', 0x34), ('í', 0x35), ('î', 0x36), ('ï', 0x37), ('ñ', 0x38), ('ò', 0x39),
+        ('ó', 0x3a), ('ô', 0x3b), ('ö', 0x3d), ('ù', 0x3f), ('ú', 0x40), ('û', 0x41), ('ü', 0x42), ('Œ', 0x44), ('œ', 0x45),
+    ];
     const CYR: &[(char, &[u8])] = &[
         ('Б', &[0x80, 0x51]), ('Г', &[0x80, 0x52]), ('Д', &[0x80, 0x53]), ('Ж', &[0x80, 0x54]), ('З', &[0x80, 0x55]),
         ('И', &[0x80, 0x56]), ('Й', &[0x80, 0x57]), ('Л', &[0x80, 0x58]), ('П', &[0x80, 0x59]), ('Ф', &[0x80, 0x5a]),
@@ -566,6 +600,9 @@ pub fn game_bytes(s: &str, lang: Lang) -> Vec<u8> {
                 out.extend_from_slice(&[0x80 | (c >> 8) as u8, c as u8]);
                 continue;
             }
+        } else if let Some(&(_, b)) = ACC.iter().find(|x| x.0 == ch) {
+            out.extend_from_slice(&[0x80, b]);
+            continue;
         }
         out.push(if ch.is_ascii() && ch != '\0' { ch as u8 } else { b'?' });
     }
@@ -662,7 +699,7 @@ mod tests {
     fn scroll_down_up_and_around() {
         let mut m = menu();
         let n = m.items().len();
-        assert_eq!(n, 18);
+        assert_eq!(n, 17);
         assert!(!m.more_up() && m.more_down());
         for _ in 0..7 {
             assert_eq!(m.nav(Nav::Down), Effect::Moved);
@@ -839,6 +876,7 @@ mod tests {
         assert_eq!(game_bytes("D", Lang::Ru), [0x80, 0x83]); // first clone right after the bolt icon 0x80 0x82
         assert_eq!(game_bytes("МЕНЮ F7", Lang::Ru), [b'M', b'E', b'H', 0x80, 0x63, b' ', 0x80, 0x84, b'7']);
         assert_eq!(game_bytes("Ж", Lang::En), b"?");
+        assert_eq!(game_bytes("DÉJÀ più", Lang::En), [b'D', 0x80, 0x14, b'J', 0x80, 0x0b, b' ', b'p', b'i', 0x80, 0x3f]);
     }
 
     #[test]
@@ -846,9 +884,9 @@ mod tests {
         let mut m = Menu::new(Lang::Ru, 7, &binds(20), &binds(16));
         let mut g = Fake::new();
         m.capture_layout(&mut g);
-        m.sel = 17;
+        m.sel = 16;
         m.fix_scroll();
-        assert_eq!(m.top, 11);
+        assert_eq!(m.top, 10);
         m.render(&mut g);
         assert!(!g.vis(0x23));
         // 7 text rows, 5 text elements: the last rows carry their value in the label

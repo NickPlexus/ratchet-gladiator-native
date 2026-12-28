@@ -401,6 +401,9 @@ mod skins;
 /// DL_REPROJECT: each field's camera (world -> clip), keyed like HERO_POSES.
 static FIELD_CAMS: std::sync::Mutex<std::collections::VecDeque<(Instant, [[f32; 4]; 4])>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 
+/// RELIGHT-1: each field's camera for the soft shadows (hw relight.rs), keyed like HERO_POSES.
+static RELIGHT_CAMS: std::sync::Mutex<std::collections::VecDeque<(Instant, hw::relight::Frame)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
 fn reproject_requested() -> bool {
     static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *REQUESTED.get_or_init(|| std::env::var_os("DL_REPROJECT").is_some_and(|v| v == "1") && std::env::var_os("DL_FPS").is_some())
@@ -431,7 +434,7 @@ fn prepare_hero(cap: &gsfull::gs::Capture) -> Option<hw::hero_pass::HeroFrame> {
         // the pose (with its camera) runs one field ahead of the picture (RA-FIT, 24.12): the previous field's entry, when
         // it is the field just before (no gap of more than ~1.5 fields), else this one
         let p = match k.checked_sub(1).map(|j| &poses[j]) {
-            Some(prev) if ready.saturating_duration_since(prev.0) <= Duration::from_millis(26) => prev,
+            Some(prev) if prev.1 == poses[k].1 && ready.saturating_duration_since(prev.0) <= Duration::from_millis(26) => prev,
             _ => &poses[k],
         };
         (p.1, p.2.clone())
@@ -1239,6 +1242,19 @@ fn run() -> std::process::ExitCode {
                     } else {
                         prepare_hero(&cap)
                     };
+                    h.relight = (hw::relight::mode() != 0)
+                        .then(|| {
+                            // this field's camera, else the last one before it (a field without its own entry): at most
+                            // ~9 fields old, so a menu (no entries pushed) turns the shadows off
+                            let ready = field_timing.map_or_else(Instant::now, |f| f.ee_ready);
+                            let q = RELIGHT_CAMS.lock().ok()?;
+                            q.iter().rev().find(|(at, _)| *at <= ready && ready.duration_since(*at) <= Duration::from_millis(150)).map(|c| c.1)
+                        })
+                        .flatten();
+                    if cap.gif_dump.is_some() && hw::relight::mode() != 0 {
+                        let q: Vec<_> = RELIGHT_CAMS.lock().map(|q| q.iter().map(|(at, _)| field_timing.map_or(0, |f| f.ee_ready.duration_since(*at).as_millis() as i64)).collect()).unwrap_or_default();
+                        eprintln!("relight: capture camera {:?} timing {} cams age ms {q:?}", h.relight.map(|r| r.focal), field_timing.is_some());
+                    }
                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let init = init.as_deref().filter(|px| px.len() == (tg.w * tg.h) as usize);
                         let init = if first { init } else { None };
@@ -1563,6 +1579,21 @@ fn run() -> std::process::ExitCode {
                 std::panic::resume_unwind(Box::new(Quit));
             }
         }
+        // RELIGHT-1: the soft shadows' camera from the level's addresses; split screen (co-op 21..35, multiplayer 41..74)
+        // has two cameras: none
+        let relight_cam = use_gpu && hw::relight::mode() != 0 && !(21..=74).contains(&level_now);
+        if relight_cam {
+            let ram = &cpu.mem.ram;
+            if let Some(rf) = dbg_menu::hero_addrs(ram).and_then(|a| hw::relight::camera(ram, a.menu_flag(), a.view_proj())) {
+                if let Ok(mut q) = RELIGHT_CAMS.lock() {
+                    q.push_back((ts, rf));
+                    // ~1 s: the GPU thread can lag many fields behind (a capture being written)
+                    while q.len() > 64 {
+                        q.pop_front();
+                    }
+                }
+            }
+        }
         if reproject_cams {
             if let Some(vp) = hero_skin::camera_snapshot(&cpu.mem.ram) {
                 if let Ok(mut q) = FIELD_CAMS.lock() {
@@ -1597,7 +1628,7 @@ fn run() -> std::process::ExitCode {
         let _ = ftx.send(FieldIn {
             suppress_present: ee_oracle::presentation::pal_vox_loader_wait(cpu),
             jobs, crtc: Crtc::from_regs(&cpu.mem.gs), main_fbp: gsfull::video_main_fbp(), ui: ee_oracle::cold::ui_state(&cpu.mem.ram),
-            ee_timing: (trace_fields || hero_on || reproject_cams).then_some((cb_end, ts)),
+            ee_timing: (trace_fields || hero_on || reproject_cams || relight_cam).then_some((cb_end, ts)),
         });
         w_send += ts.elapsed().as_secs_f64();
         if ee_slow {

@@ -95,9 +95,9 @@ fn values(s: &Settings) -> Vec<(&'static str, i32)> {
         ("aniso", idx(pc_menu::ANISO, auto(s.aniso))),
         ("scale", idx(pc_menu::SCALE, auto(s.scale))),
         ("display", idx(pc_menu::DISPLAY, if s.borderless { "borderless" } else { "window" }.into())),
-        ("monitor", idx(pc_menu::MONITOR, auto(s.monitor))),
+        // a screen number from the file that this computer does not have: the window opens on the main one
+        ("monitor", idx(pc_menu::monitor_choices(), auto(s.monitor))),
         ("mouse_sens", s.mouse_sens as i32),
-        ("mouse_invert_y", s.mouse_invert_y as i32),
         ("debug_menu", s.debug_menu as i32),
         ("pad_invert_y", s.pad.invert_y as i32),
         ("pad_swap_sticks", s.pad.swap_sticks as i32),
@@ -136,6 +136,9 @@ pub fn start() -> Option<Ui> {
         return None;
     }
     let path = file_path()?;
+    // SAFETY: plain system metric query
+    let screens = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows_sys::Win32::UI::WindowsAndMessaging::SM_CMONITORS) };
+    pc_menu::set_monitor_count(screens.max(1) as u32);
     let s = user_settings::load(&path);
     // dl-play restarted after LoadExecPS2 inherits what the file set last time: those are not the player's own variables,
     // so the file (maybe changed in the list since) decides again
@@ -153,7 +156,8 @@ pub fn start() -> Option<Ui> {
     // the variable that won (environment or file) is what runs now
     let pct = std::env::var("DL_MOUSE").ok().and_then(|v| v.parse::<f32>().ok()).map_or(s.mouse_sens, |f| (f * 100.0).round() as u32);
     MOUSE_PCT.store(pct, Relaxed);
-    MOUSE_INV.store(s.mouse_invert_y, Relaxed);
+    // the inversion row is gone: an old file's mouse_invert_y=1 must not stay on with no way to turn it off
+    MOUSE_INV.store(false, Relaxed);
     *MAPS.lock().unwrap() = Some((s.keys.clone(), s.pad.clone()));
     ON.store(true, Relaxed);
     host::configure(

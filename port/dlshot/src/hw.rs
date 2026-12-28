@@ -1770,6 +1770,8 @@ pub struct PreparedFrame {
 
 /// Hero skin swap pass (path B, Doc): hero_pass.rs.
 pub mod hero_pass;
+/// RELIGHT-1 soft shadows (ambient occlusion): relight.rs.
+pub mod relight;
 /// On-screen FPS and game speed counters (DL_OSD=0 off, F10 toggles).
 pub mod osd;
 pub mod gpu_check;
@@ -1794,6 +1796,9 @@ pub struct Hw {
     pub hero: Option<hero_pass::HeroFrame>,
     /// one per uploaded hero asset (set_hero_textures)
     hero_pass: Vec<Option<hero_pass::HeroPass>>,
+    /// RELIGHT-1: the camera of the next render (None: no soft shadows this field) and the pass, made on first use.
+    pub relight: Option<relight::Frame>,
+    relight_pass: Option<relight::RelightPass>,
     anisotropy: f64,
     samples: u32,
     dev: wgpu::Device,
@@ -2273,7 +2278,7 @@ impl Hw {
             }],
         });
         let anisotropy = std::env::var("DL_ANISO").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if windowed && !adapter_is_integrated() { 4 } else { 1 }).clamp(1, 16) as f64;
-        let mut hw = Hw { failed, failure_wake, movie: None, movie_active: false, movie_pipe: None, osd: None, osd_tex: None, osd_show: false, osd_blend: None, hero: None, hero_pass: Vec::new(), anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, readback_pack_failed: false, ms_date_layout, instance: inst, window_handle, surface_recovery_attempted: false, surface: Arc::new(std::sync::Mutex::new(surface.map(|s| (s, None)))), repeat: None, field_camera: None, rp_field: 0, rp_mask: [0; 8], rp_hz: 59.94, rp: None, retained: None, adapter: ad, pipes: HashMap::new(), pipe_warm: None, texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), hd_async: std::env::var_os("DL_HD_ASYNC").is_some_and(|v| v == "1").then(hd_textures::AsyncLoader::new), hd_pending: HashSet::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() };
+        let mut hw = Hw { failed, failure_wake, movie: None, movie_active: false, movie_pipe: None, osd: None, osd_tex: None, osd_show: false, osd_blend: None, hero: None, hero_pass: Vec::new(), relight: None, relight_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, readback_pack_failed: false, ms_date_layout, instance: inst, window_handle, surface_recovery_attempted: false, surface: Arc::new(std::sync::Mutex::new(surface.map(|s| (s, None)))), repeat: None, field_camera: None, rp_field: 0, rp_mask: [0; 8], rp_hz: 59.94, rp: None, retained: None, adapter: ad, pipes: HashMap::new(), pipe_warm: None, texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), hd_async: std::env::var_os("DL_HD_ASYNC").is_some_and(|v| v == "1").then(hd_textures::AsyncLoader::new), hd_pending: HashSet::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() };
         if windowed && pipe_cache::enabled() {
             let b = pipe_cache::Builder { dev: hw.dev.clone(), layout: hw.layout.clone(), module: hw.module.clone(), anisotropy: hw.anisotropy, cache: None };
             hw.pipe_warm = Some(pipe_cache::Warm::start(&hw.dev, &hw.adapter, samples, b, build_pipeline));
@@ -3274,9 +3279,14 @@ impl Hw {
         // hero skin (hero_pass.rs): drawn right after the last depth-tested, depth-writing draw into the main target
         // (the end of the 3D scene), so later effects and the HUD land on top; a field without one (menus) has no hero
         let mut hero = self.hero.take();
+        // RELIGHT-1 (relight.rs): the soft shadows' camera this field (None: off)
+        let relight = self.relight.take().filter(|_| relight::mode() != 0);
         // ...but a menu drawn over the world (shop, skins, pause with a 3D preview) ends the scene: the first large
         // untested overlay after the world cuts the search, so the hero stays under the menu like the game's own models
-        let hero_at = hero.as_ref().and_then(|_| {
+        // RA-LOAD-2: a menu preview (hero_pass HeroFrame::clip, hud_moby_draw's window) goes last, cut to its window, with
+        // the XYOFFSET hero_skin computed as the game does
+        let menu_hero = hero.as_ref().is_some_and(|h| h.clip.is_some());
+        let hero_at = if menu_hero { (!draws.is_empty()).then_some(draws.len()) } else { hero.as_ref().and_then(|_| {
             let is_world = |d: &Draw| d.fbp == t.fbp && d.key.zw && d.key.ztst != 1;
             let (mut world, mut last) = (0usize, None);
             let area = (t.w * t.h) as f32;
@@ -3291,10 +3301,10 @@ impl Hw {
                 }
             }
             last
-        }).map(|k| k + 1);
+        }).map(|k| k + 1) };
         // the hero lands in the GS context of the scene it is drawn into: its XYOFFSET, as the game set it this field
         // (1824 at the station's arena, 1840 on planet 6; not a constant)
-        if let (Some(h), Some(k)) = (hero.as_mut(), hero_at) {
+        if let (Some(h), Some(k), false) = (hero.as_mut(), hero_at, menu_hero) {
             let st = &cap.states[(verts[draws[k - 1].first as usize].st / 2) as usize];
             let xyo = reg(st, 0x18 + ((st[0] >> 9) & 1) as usize);
             // 12.4 fixed point (station 0x7000 / 0x7200, planet 6 0x7000 / 0x7300)
@@ -3304,6 +3314,30 @@ impl Hw {
                 eprintln!("hero pass: XYOFFSET {} {} (draw {} of {})", h.ofx, h.ofy, k - 1, draws.len());
             }
         }
+        // RELIGHT-1: right after the last depth-writing world draw before the first draw into another buffer (the glow
+        // pass, then effects and the HUD); no menu cut as above: a menu has no camera (play.rs), so no relight
+        let relight_at = relight.as_ref().and_then(|_| {
+            let (mut world, mut last) = (0usize, None);
+            for (k, d) in draws.iter().enumerate() {
+                if d.fbp != t.fbp {
+                    if world >= 50 {
+                        break;
+                    }
+                } else if d.key.zw && d.key.ztst != 1 {
+                    world += 1;
+                    last = Some(k);
+                }
+            }
+            last
+        }).map(|k| k + 1);
+        if cap.gif_dump.is_some() && relight::mode() != 0 {
+            eprintln!("relight: capture seq {} camera {} scene end {relight_at:?} of {} draws, target {:#x}", cap.seq, relight.is_some(), draws.len(), t.fbp);
+        }
+        let mut relight = relight.zip(relight_at).map(|(rl, k)| {
+            let st = &cap.states[(verts[draws[k - 1].first as usize].st / 2) as usize];
+            let xyo = reg(st, 0x18 + ((st[0] >> 9) & 1) as usize);
+            (rl, ((xyo & 0xffff) as f32 / 16.0, ((xyo >> 32) & 0xffff) as f32 / 16.0))
+        });
         while i < draws.len() || bi < barriers.len() {
             // an upload into the main target (a barrier at this draw): what was recorded so far runs first
             while bi < barriers.len() && barriers[bi].0 <= i {
@@ -3433,7 +3467,7 @@ impl Hw {
             }
             let cview = g.ms_color_view.as_ref().unwrap_or(&g.color_view);
             let mut end = run_end;
-            while end < limit && draws[end].fbp == fbp && !needs_snapshot(&draws[end]) && Some(end) != hero_at {
+            while end < limit && draws[end].fbp == fbp && !needs_snapshot(&draws[end]) && Some(end) != hero_at && Some(end) != relight_at {
                 end += 1;
             }
             // Resolve to alternating snapshots within one target's sequence of passes.
@@ -3517,11 +3551,20 @@ impl Hw {
             }
             if hero_at.is_some_and(|k| i >= k) {
                 if let Some(h) = hero.take() {
-                    let Some(hp) = self.hero_pass.get(h.asset).and_then(Option::as_ref) else { continue };
-                    let Some(tg) = self.targets.get(&t.fbp) else { continue };
-                    hp.draw(&self.dev, &mut enc, tg, ts(t.fbp), &h);
-                    depth_copies.clear();
-                    resolved_snapshot = None; // the hero pass resolved into color: later frame reads copy from there
+                    if let (Some(hp), Some(tg)) = (self.hero_pass.get(h.asset).and_then(Option::as_ref), self.targets.get(&t.fbp)) {
+                        hp.draw(&self.dev, &mut enc, tg, ts(t.fbp), &h);
+                        depth_copies.clear();
+                        resolved_snapshot = None; // the hero pass resolved into color: later frame reads copy from there
+                    }
+                }
+            }
+            // RELIGHT-1: soft shadows over the scene and the hero, under effects and the HUD
+            if relight_at.is_some_and(|k| i >= k) {
+                if let Some((rl, ofs)) = relight.take() {
+                    let mut flush = |q: &wgpu::Queue, e: wgpu::CommandEncoder| submit(q, e, pending.take());
+                    if self.relight_draw(&mut enc, &mut flush, t.fbp, ts(t.fbp), &rl, ofs, resolved_snapshot) {
+                        resolved_snapshot = None;
+                    }
                 }
             }
         }

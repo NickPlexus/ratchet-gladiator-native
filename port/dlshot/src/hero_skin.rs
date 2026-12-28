@@ -14,9 +14,13 @@
 //! dl-play (ra_skin.rs) turns it on from the port's settings (`ra_skin`), `DL_HERO_SKIN=<asset dir>` forces one asset (debug,
 //! dl-shot). The level's addresses come from `Addrs` (dbg_menu.rs level table). Since SKIN-RA-1 the vertices are skinned into
 //! world space here and projected by the GPU (hero_pass.rs), which also shades them (normal / gloss / metal maps, the level's
-//! light, eyes, shell fur). Local assets only (never published).
+//! light, eyes, shell fur). RA-LOAD-2: `hud_snapshot` gives the pose in the menus' preview window (hud_moby_draw: the
+//! camera at the origin, XYOFFSET moved to the window's centre, scissor = the window). Local assets only (never published).
 
 use std::path::Path;
+
+#[path = "ra_anim.rs"]
+pub mod ra_anim;
 
 pub const HERO_PTR: usize = 0x2305c0;
 pub const VIEW_PROJ: usize = 0x223670;
@@ -83,7 +87,55 @@ pub struct Rig {
     pub ik: Vec<[u32; 6]>,
     /// model joint names (joints.txt; empty when the asset has none)
     pub names: Vec<String>,
+    /// RA-ANIM: anim.bin (the RA walk and run; None without the file or with DL_RA_ANIM=0)
+    pub anim: Option<ra_anim::Clips>,
+    /// RA-CUTSCENE: sceneface.bin's points and shapes (None without the file)
+    pub sceneface: Option<SceneFace>,
 }
+
+/// RA-CUTSCENE sceneface.bin (port/run_watch/hero_b/scene_face.py, docs/TASK_RA_CUTSCENE_2026-12-27.md "Rot i brovi"): points
+/// on class 8554's face (joint, place in 8554 raw units), the scale of their shift into the RA model's units, and per shape the
+/// points' shift at full strength.
+pub struct SceneFace {
+    pub joint: Vec<u32>,
+    pub c: Vec<[f32; 3]>,
+    pub sc: [f32; 3],
+    pub a: Vec<Vec<[f32; 3]>>,
+}
+
+/// "HFAC" v1: u32 points, shapes, rows; u32 joint per point; f32 place per point; f32 sc[3]; f32 shift per shape and point;
+/// rows (u32 shape, submesh, vertex, f32 dp[3], dn[3]).
+fn read_sceneface(path: &Path) -> Option<(SceneFace, Vec<(u32, u32, u32, [f32; 3], [f32; 3])>)> {
+    let b = std::fs::read(path).ok()?;
+    if b.len() < 20 || &b[..4] != b"HFAC" || rd_u32(&b, 4) != 1 {
+        return None;
+    }
+    let (nl, ns, nr) = (rd_u32(&b, 8) as usize, rd_u32(&b, 12) as usize, rd_u32(&b, 16) as usize);
+    if nl == 0 || nl > 64 || ns == 0 || ns > SCENE_SHAPES {
+        return None;
+    }
+    let v3 = |o: usize| [rd_f32(&b, o), rd_f32(&b, o + 4), rd_f32(&b, o + 8)];
+    let mut o = 20;
+    mesh_end(&b, o, nl, 4).ok()?;
+    let joint: Vec<u32> = (0..nl).map(|i| rd_u32(&b, o + 4 * i)).collect();
+    o += 4 * nl;
+    mesh_end(&b, o, nl + 1 + ns * nl, 12).ok()?;
+    let c: Vec<[f32; 3]> = (0..nl).map(|i| v3(o + 12 * i)).collect();
+    o += 12 * nl;
+    let sc = v3(o);
+    o += 12;
+    let a: Vec<Vec<[f32; 3]>> = (0..ns).map(|s| (0..nl).map(|i| v3(o + 12 * (s * nl + i))).collect()).collect();
+    o += 12 * ns * nl;
+    mesh_end(&b, o, nr, 36).ok()?;
+    let rows = (0..nr).map(|k| {
+        let q = o + 36 * k;
+        (rd_u32(&b, q), rd_u32(&b, q + 4), rd_u32(&b, q + 8), v3(q + 12), v3(q + 24))
+    }).filter(|r| r.3.iter().chain(r.4.iter()).all(|v| v.is_finite())).collect();
+    joint.iter().all(|&j| (j as usize) < JOINTS).then_some((SceneFace { joint, c, sc, a }, rows))
+}
+
+/// Shapes a sceneface.bin may have (Look::scene).
+pub const SCENE_SHAPES: usize = 16;
 
 pub struct Sub {
     pub tex: u32,
@@ -96,8 +148,12 @@ pub struct Sub {
     /// blink.bin / face.bin rows of this submesh: (vertex, dp, dn) at full strength
     pub blink: Vec<(u32, [f32; 3], [f32; 3])>,
     pub face: Vec<(u32, [f32; 3], [f32; 3])>,
+    /// RA-CUTSCENE sceneface.bin rows of this submesh: (shape, vertex, dp, dn) at full strength
+    pub scene: Vec<(u32, u32, [f32; 3], [f32; 3])>,
     /// eyes: the vertex nearest the texture's middle (the iris: where the eye looks)
     pub iris: Option<u32>,
+    /// ao.bin rows of this submesh (0..1 per vertex; empty: no occlusion, 1.0); the armour's shading (RA-LIGHT)
+    pub ao: Vec<f32>,
 }
 
 /// A texture with its box-filtered mip chain (RGBA8 per level, level 0 first).
@@ -183,6 +239,34 @@ pub struct Pose {
     pub eye: [f32; 3],
     /// the level's main light (level_light.rs): direction to the light, colour; None = the old fixed light
     pub light: Option<([f32; 3], [f32; 3])>,
+    /// the game field the pose belongs to (the chest glow pulses on game time: pause and replays give the same picture)
+    pub field: u64,
+    /// the menus' Moby2d window (screen pixels x0, y0, x1, y1): the model is cut to it; None in play
+    pub clip: Option<[f32; 4]>,
+    /// the game's glow colour of the armour this field (moby +0x60 / 128, r g b); None = the GLOW_AMP / GLOW_PERIOD pulse
+    pub glow: Option<[f32; 3]>,
+    /// the menu preview's XYOFFSET in pixels (hud_moby_draw: the screen's origin minus the window centre's offset); None in
+    /// play (hw.rs takes it from the scene's draws)
+    pub xyoffset: Option<[f32; 2]>,
+    /// the hero moby's animation (+0x54) and its phase 0..1 (frame +0x44 over the sequence's frame count; NaN unknown)
+    pub anim: u8,
+    pub phase: f32,
+    /// RA-ANIM: the RA walk / run blend this field (ra_skin.rs sets it in play only; None = the game's own animation)
+    pub ra: Option<ra_anim::Mix>,
+    /// RA-CUTSCENE: the pose comes from the cutscene Marauder (class 8554, another bind scale): rig_pose brings its turns
+    /// back to the armour's scale
+    pub scene: bool,
+    /// RA-SCENE-2: the game squeezes the head (joints 12..50) under the scene's own helmet: 1 = helmet on, the head's joints
+    /// lose their scale (turn kept); 2 = just taken off, only where still squeezed (below SCENE_HEAD_MIN); 0 = left as is
+    pub scene_head: u8,
+}
+
+/// Chest glow pulse when the game gives no colour (Pose::glow): brightness 1 + GLOW_AMP sin(2 pi field / GLOW_PERIOD).
+pub const GLOW_AMP: f32 = 0.25;
+pub const GLOW_PERIOD: u64 = 120;
+
+pub fn glow(field: u64) -> f32 {
+    1.0 + GLOW_AMP * (std::f32::consts::TAU * (field % GLOW_PERIOD) as f32 / GLOW_PERIOD as f32).sin()
 }
 
 /// A projected vertex in GS window coordinates (X, Y in pixels before XYOFFSET, Z 24 bit as f32) with its UV and a
@@ -290,7 +374,9 @@ impl Asset {
         }
         let names: Vec<String> = std::fs::read_to_string(dir.join("joints.txt")).map(|t| t.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
         let names = if names.len() == nj { names } else { Vec::new() };
-        let rig = std::sync::Arc::new(Rig { joints, grow, blend, dl_s, dl_bind, ik, names });
+        let anim = if ra_anim::enabled() { ra_anim::load(dir, nj) } else { None };
+        let (sceneface, scene_rows) = read_sceneface(&dir.join("sceneface.bin")).map_or((None, Vec::new()), |(f, r)| (Some(f), r));
+        let rig = std::sync::Arc::new(Rig { joints, grow, blend, dl_s, dl_bind, ik, names, anim, sceneface });
         // parts.txt: "<texture index> <part>"; the part picks the material
         let parts: std::collections::HashMap<u32, String> = std::fs::read_to_string(dir.join("parts.txt"))
             .unwrap_or_default()
@@ -315,6 +401,13 @@ impl Asset {
             rows.iter().flatten().all(|v| v.is_finite()).then_some((s, rows))
         });
         let (blink, face) = (read_morph(&dir.join("blink.bin")), read_morph(&dir.join("face.bin")));
+        // ao.bin: "HAOC", u32 vertex count, then u8 per vertex in mesh.bin's order (all submeshes); another count: unused
+        let total: usize = subs.iter().map(|s| s.1.len()).sum();
+        let ao: Vec<f32> = std::fs::read(dir.join("ao.bin"))
+            .ok()
+            .filter(|b| b.len() >= 8 && &b[..4] == b"HAOC" && rd_u32(b, 4) as usize == total && b.len() >= 8 + total)
+            .map_or_else(Vec::new, |b| b[8..8 + total].iter().map(|&x| x as f32 / 255.0).collect());
+        let mut ao_at = 0;
         let subs = subs.into_iter().enumerate().map(|(si, (tex, verts, idx))| {
             let nv = verts.len() as u32;
             let rows = |m: &[(u32, u32, [f32; 3], [f32; 3])]| -> Vec<(u32, [f32; 3], [f32; 3])> { m.iter().filter(|r| r.0 as usize == si && r.1 < nv).map(|r| (r.1, r.2, r.3)).collect() };
@@ -324,7 +417,10 @@ impl Asset {
                 (0..verts.len()).min_by(|&a, &b| d(&verts[a]).total_cmp(&d(&verts[b]))).map(|i| i as u32)
             }).flatten();
             let fur = fur.as_ref().filter(|(s, rows)| *s == si && rows.len() == verts.len()).map(|(_, rows)| std::sync::Arc::new(rows.clone()));
-            Sub { tex, kind, blink: rows(&blink), face: rows(&face), iris, fur, verts, idx: std::sync::Arc::new(idx), rig: rig.clone() }
+            let ao = ao.get(ao_at..ao_at + verts.len()).map_or_else(Vec::new, <[f32]>::to_vec);
+            ao_at += verts.len();
+            let scene = scene_rows.iter().filter(|r| r.1 as usize == si && r.2 < nv).map(|r| (r.0, r.2, r.3, r.4)).collect();
+            Sub { tex, kind, blink: rows(&blink), face: rows(&face), scene, iris, fur, ao, verts, idx: std::sync::Arc::new(idx), rig: rig.clone() }
         }).collect();
         let mut textures = Vec::new();
         let mut mats = Vec::new();
@@ -359,11 +455,128 @@ pub fn snapshot_why(ram: &[u8], a: &Addrs) -> String {
 
 pub fn snapshot(ram: &[u8], a: &Addrs) -> Option<Pose> {
     // the game's menu flag (pause, skins, shop: 1; play, ledge hang, arena: 0); the menus draw their own previews and
-    // the hero must not be drawn over them
+    // the hero must not be drawn over them (hud_snapshot: the menus' own previews)
     if rd_u32(ram, a.menu_flag()) != 0 {
         return None;
     }
     let moby_word = rd_u32(ram, a.moby_ptr());
+    let mut vp = [[0f32; 4]; 4];
+    for (r, row) in vp.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
+            *v = rd_f32(ram, a.view_proj() + 16 * r + 4 * c);
+        }
+    }
+    let rec = camera_record(ram, moby_word);
+    let stored = vp;
+    let mut vp = camera_vp(ram, rec, vp);
+    // the stored matrix of this level's row can be another one (Kronos after a menu: not invertible): the world -> clip
+    // matrix camera_snapshot finds near it
+    if eye_of(&vp).is_none() {
+        if let Some(m) = camera_snapshot(ram) {
+            vp = camera_vp(ram, rec, m);
+        }
+    }
+    if std::env::var_os("DL_RA_CAM_LOG").is_some() {
+        let moby = moby_word as usize & 0x01ff_ffff;
+        if (0x100000..ram.len() - 0x20).contains(&moby) {
+            let h = [rd_f32(ram, moby + 0x10), rd_f32(ram, moby + 0x14), rd_f32(ram, moby + 0x18), 1.0];
+            let c: [f32; 4] = std::array::from_fn(|k| (0..4).map(|i| h[i] * vp[i][k]).sum());
+            eprintln!("ra cam: {} eye {:?} hero clip x/w {:.2} y/w {:.2} w {:.1}", if vp == stored { "stored" } else { "record+proj" }, eye_of(&vp), c[0] / c[3], c[1] / c[3], c[3]);
+        }
+    }
+    moby_pose(ram, moby_word, vp)
+}
+
+/// hud_moby_draw (the menus' 3D previews: skin screen, equipment) per overlay, from port/tools/pal_name.py hud_moby_draw
+/// (multiplayer menu, levels 1 2 4 5 6 7 8 10 11 13 14 15 41, main menu).
+const HUD_MOBY_DRAW: [usize; 15] =
+    [0x5e1b00, 0x58d2b0, 0x53f3b0, 0x53f5f0, 0x563cf0, 0x536f70, 0x528558, 0x5405f0, 0x54b370, 0x538050, 0x551ab0, 0x54a770, 0x55c290, 0x4fcc78, 0x46e140];
+
+/// The loaded overlay's hud_moby_state (rac4-decomp hud_moby_draw.c: 8 moby slots, active, window centre offset in 1/16
+/// pixels, left, right, top, bottom), read from hud_moby_draw's own `lui v0, hi / addiu s3, v0, lo` after its
+/// `addiu sp, sp, -0xa0`; None when no table address holds that code.
+pub fn hud_moby_state(ram: &[u8]) -> Option<usize> {
+    HUD_MOBY_DRAW.iter().find_map(|&f| {
+        let w: [u32; 8] = std::array::from_fn(|i| rd_u32(ram, f + 4 * i));
+        if w[0] != 0x27bd_ff60 {
+            return None;
+        }
+        let hi = w.iter().find(|&&x| x >> 16 == 0x3c02)?;
+        let lo = w.iter().find(|&&x| x >> 16 == 0x2453)?;
+        let at = ((hi & 0xffff) << 16).wrapping_add(*lo as u16 as i16 as i32 as u32) as usize;
+        (0x100000..ram.len().saturating_sub(0x40)).contains(&at).then_some(at)
+    })
+}
+
+/// The menus' preview of the hero (hud_moby_draw: the camera at the origin, the picture moved to the window's centre and
+/// cut to it): the pose of the slot moby that is drawn with the hero's class, the matrix the field was drawn with and the
+/// window. None while no preview of the hero is up.
+pub fn hud_snapshot(ram: &[u8], a: &Addrs, state: usize) -> Option<Pose> {
+    if rd_u32(ram, state + 0x20) == 0 {
+        return None;
+    }
+    let hero_word = rd_u32(ram, a.moby_ptr());
+    let joints = |m: usize| (0x100000..ram.len() - 0x100).contains(&m).then(|| ram[m + MOBY_JOINTS]);
+    if joints(hero_word as usize & 0x01ff_ffff) != Some(JOINTS as u8) {
+        return None;
+    }
+    let moby_word = (0..8).map(|k| rd_u32(ram, state + 4 * k)).find(|&w| w != 0 && joints(w as usize & 0x01ff_ffff) == Some(JOINTS as u8))?;
+    // hud_moby_draw draws with the camera at the origin, axes rotZ(-pi) (forward -x, right -y, up z) and the game's
+    // projection, but by the vblank the stored matrix is the world camera's again: the preview's matrix is that one
+    // applied after taking the point from the preview's camera frame into the world camera's (record rows forward,
+    // right, up, position; checked on a station dump: the preview lands in its window)
+    let rec = camera_record(ram, hero_word)?;
+    let raw: [[f32; 4]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| rd_f32(ram, a.view_proj() + 16 * r + 4 * c)));
+    let world = camera_vp(ram, Some(rec), raw);
+    let axis = |r: usize| -> [f32; 3] { std::array::from_fn(|c| rd_f32(ram, rec + 16 * r + 4 * c)) };
+    let t: [[f32; 4]; 4] = [
+        { let v = scale3(axis(0), -1.0); [v[0], v[1], v[2], 0.0] },
+        { let v = scale3(axis(1), -1.0); [v[0], v[1], v[2], 0.0] },
+        { let v = axis(2); [v[0], v[1], v[2], 0.0] },
+        [rd_f32(ram, rec + 0x30), rd_f32(ram, rec + 0x34), rd_f32(ram, rec + 0x38), 1.0],
+    ];
+    let vp: [[f32; 4]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| (0..4).map(|k| t[r][k] * world[k][c]).sum()));
+    let side: [f32; 4] = std::array::from_fn(|k| rd_u32(ram, state + 0x2c + 4 * k) as i32 as f32);
+    let mut pose = moby_pose(ram, moby_word, vp)?;
+    // hw.rs hud_edges: in a wide window a menu's 2D layer is narrowed by k toward the screen's centre and its 3D models are
+    // moved with their panel (not narrowed): the same for the window and this model
+    let k = menu_narrow();
+    let half = Some(rd_u32(ram, SCREEN_INFO) as i32 as f32).filter(|w| (256.0..=1024.0).contains(w)).map_or(256.0, |w| w / 2.0);
+    let narrow = |x: f32| half + (x - half) * k;
+    let moved = narrow((side[0] + side[1] + 1.0) / 2.0) - (side[0] + side[1] + 1.0) / 2.0;
+    pose.clip = Some([narrow(side[0]), side[2], narrow(side[1] + 1.0), side[3] + 1.0]);
+    // hud_moby_draw: XYOFFSET = screen_info's origin - the window centre's offset (1/16 pixels; 0x7000 / 0x7300 on the station)
+    let origin = |o: usize, d: f32| Some(rd_u32(ram, SCREEN_INFO + o) as i32 as f32).filter(|v| (0x6000 as f32..0x8000 as f32).contains(v)).map_or(d, |v| v / 16.0);
+    pose.xyoffset = Some([
+        origin(0x10, GS_OFX) - rd_u32(ram, state + 0x24) as i32 as f32 / 16.0 - moved,
+        origin(0x14, 1840.0) - rd_u32(ram, state + 0x28) as i32 as f32 / 16.0,
+    ]);
+    Some(pose)
+}
+
+/// hw.rs hud_edges' k for a menu (the 4:3 picture's width over the window's; 1: not narrowed), worked out as it does:
+/// the game's widescreen mode, DL_WINDOW_ASPECT or the window's aspect, DL_HUD_EDGES=0 / DL_MENU_MODELS=0 off.
+fn menu_narrow() -> f32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let off = |k: &str| std::env::var_os(k).is_some_and(|v| v == "0");
+    if off("DL_HUD_EDGES") || off("DL_MENU_MODELS") || !crate::hw::GAME_WIDESCREEN.load(Relaxed) {
+        return 1.0;
+    }
+    let forced = std::env::var("DL_WINDOW_ASPECT").ok().and_then(|v| match v.split_once(':') {
+        Some((a, b)) => Some(a.trim().parse::<f32>().ok()? / b.trim().parse::<f32>().ok()?),
+        None => v.trim().parse().ok(),
+    });
+    let aspect = forced.filter(|a| *a > 0.0).unwrap_or_else(|| f32::from_bits(crate::hw::WINDOW_ASPECT.load(Relaxed)));
+    let k = (4.0 / 3.0) / if aspect > 0.0 { aspect } else { 16.0 / 9.0 };
+    if k > 0.99 { 1.0 } else { k }
+}
+
+/// screen_info (resident: width, height, half sizes, then the GS origin x, y in 1/16 pixels; pal_name.py screen_info).
+const SCREEN_INFO: usize = 0x1d3fc0;
+/// Moby byte: its class's joint count (107 for the hero and the skin screen's preview of an armour; checked on dumps).
+const MOBY_JOINTS: usize = 0x57;
+
+fn moby_pose(ram: &[u8], moby_word: u32, vp: [[f32; 4]; 4]) -> Option<Pose> {
     let moby = moby_word as usize & 0x01ff_ffff;
     if moby < 0x100000 || moby + 0x100 > ram.len() {
         return None;
@@ -391,26 +604,16 @@ pub fn snapshot(ram: &[u8], a: &Addrs) -> Option<Pose> {
         }
     }
     let pos = [rd_f32(ram, moby + 0x10), rd_f32(ram, moby + 0x14), rd_f32(ram, moby + 0x18)];
-    let mut vp = [[0f32; 4]; 4];
-    for (r, row) in vp.iter_mut().enumerate() {
-        for (c, v) in row.iter_mut().enumerate() {
-            *v = rd_f32(ram, a.view_proj() + 16 * r + 4 * c);
-        }
-    }
-    let rec = camera_record(ram, moby_word);
-    let mut vp = camera_vp(ram, rec, vp);
-    // the stored matrix of this level's row can be another one (Kronos after a menu: not invertible): the world -> clip
-    // matrix camera_snapshot finds near it
-    if eye_of(&vp).is_none() {
-        if let Some(m) = camera_snapshot(ram) {
-            vp = camera_vp(ram, rec, m);
-        }
-    }
     if !joints.iter().flatten().flatten().chain(vp.iter().flatten()).all(|v| v.is_finite()) {
         return None;
     }
     let eye = eye_of(&vp)?;
-    Some(Pose { joints, rows, pos, scale, vp, eye, light: None })
+    // RA-ANIM: the animation (+0x54), its frame (+0x44) and its sequence's frame count (+0x40 -> +0x10)
+    let seq = rd_u32(ram, moby + 0x40) as usize & 0x01ff_ffff;
+    let count = if (0x100000..ram.len() - 0x20).contains(&seq) { ram[seq + 0x10] } else { 0 };
+    let phase = if count > 0 { rd_f32(ram, moby + 0x44) / count as f32 } else { f32::NAN };
+    let anim = ram[moby + 0x54];
+    Some(Pose { joints, rows, pos, scale, vp, eye, light: None, field: 0, clip: None, glow: None, xyoffset: None, anim, phase, ra: None, scene: false, scene_head: 0 })
 }
 
 /// The camera position of a world -> clip matrix (row vectors): the point with clip x = y = w = 0.
@@ -451,6 +654,11 @@ fn camera_record(ram: &[u8], moby_word: u32) -> Option<usize> {
 
 /// DL_REPROJECT: this field's world -> clip matrix (row vectors), None in the menus or when it is not finite.
 pub fn camera_snapshot(ram: &[u8]) -> Option<[[f32; 4]; 4]> {
+    world_clip(ram, false)
+}
+
+/// The stored world -> clip matrix near 0x223670 (raw: as stored, else through camera_vp).
+fn world_clip(ram: &[u8], raw: bool) -> Option<[[f32; 4]; 4]> {
     if rd_u32(ram, MENU_FLAG) != 0 {
         return None;
     }
@@ -473,6 +681,9 @@ pub fn camera_snapshot(ram: &[u8]) -> Option<[[f32; 4]; 4]> {
         at = (0x222000..0x225000).step_by(16).find(|&a| looks(&read(a)))?;
         AT.store(at, std::sync::atomic::Ordering::Relaxed);
         eprintln!("reproject: world -> clip matrix at {at:#x}");
+    }
+    if raw {
+        return Some(read(at));
     }
     let vp = camera_vp(ram, Some(CAM_AT.load(std::sync::atomic::Ordering::Relaxed)), read(at));
     vp.iter().flatten().all(|v| v.is_finite()).then_some(vp)
@@ -512,11 +723,20 @@ fn camera_vp(ram: &[u8], record: Option<usize>, stored: [[f32; 4]; 4]) -> [[f32;
     let p: [[f32; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|c| (0..4).map(|k| inv[i][k] * stored[k][c]).sum()));
     // a perspective projection of (forward, right, up): x from right, y from up, z and w from forward
     let small = |v: f32| v.abs() < 0.02 * p[0][3].abs().max(1.0);
+    // RA-ARRIVAL: and no shift (row 3): the record's camera and the stored matrix's camera are the same one (within half a
+    // unit). Without this a far camera turned like the record's (the arrival shot) was kept as a projection with its shift
+    // and the model went off screen.
+    let near = |v: f32, k: f32| v.abs() < 0.5 * k.abs();
     let valid = p[0][3].abs() > 1.0 && small(p[0][0]) && small(p[0][1]) && small(p[1][1]) && small(p[1][2]) && small(p[1][3])
-        && small(p[2][0]) && small(p[2][2]) && small(p[2][3]) && p[1][0].abs() > 1.0 && p[2][1].abs() > 1.0;
+        && small(p[2][0]) && small(p[2][2]) && small(p[2][3]) && p[1][0].abs() > 1.0 && p[2][1].abs() > 1.0
+        && near(p[3][0], p[1][0]) && near(p[3][1], p[2][1]) && near(p[3][3], p[0][3]);
     let mut keep = PROJ.lock().unwrap_or_else(|e| e.into_inner());
     if valid {
         *keep = Some(p);
+    }
+    if std::env::var_os("DL_RA_CAM_LOG").is_some() {
+        let eye = |m: &[[f32; 4]; 4]| eye_of(m).map(|e| e.map(|v| v.round()));
+        eprintln!("ra cam: record {:?} stored eye {:?} pair valid {valid} kept proj row3 {:?}", cam.map(|v| v.round()), eye(&stored), keep.map(|k| k[3]));
     }
     match *keep {
         Some(p) => std::array::from_fn(|i| std::array::from_fn(|c| (0..4).map(|k| view[i][k] * p[k][c]).sum())),
@@ -539,6 +759,21 @@ fn rig_pose(rig: &Rig, pose: &Pose) -> Vec<([f32; 3], [[f32; 3]; 3])> {
         })
         .collect();
     let mut d = d;
+    if pose.scene {
+        // RA-CUTSCENE: class 8554's bind has the armour's joint places and turns at another scale (its S determinant 2.08
+        // against 2.91), so its turns come out scaled; the median joint scale is taken out (the head keeps its own ratio)
+        let mut s: Vec<f32> = d.iter().map(|m| ra_anim_det(m).cbrt()).filter(|v| v.is_finite() && *v > 1e-3).collect();
+        s.sort_by(f32::total_cmp);
+        if let Some(&g) = s.get(s.len() / 2) {
+            for m in d.iter_mut() {
+                *m = m.map(|r| r.map(|x| x / g));
+            }
+        }
+        scene_unsqueeze(&mut d, pose.scene_head);
+    }
+    // RA-ANIM: the RA walk / run turns into d, its joint places into a copy of the pose
+    let ra = ra_anim::apply(rig, pose, &mut d);
+    let pose = ra.as_ref().map_or(pose, |r| &r.0);
     let first = place(rig, pose, &d);
     // arm IK: the model's arms are shorter and closer to the body than Gladiator's, and the game draws the weapon in the
     // Gladiator hand: turn the upper arm and forearm so the model's wrist reaches the Gladiator wrist, elbow towards the
@@ -597,7 +832,297 @@ fn rig_pose(rig: &Rig, pose: &Pose) -> Vec<([f32; 3], [[f32; 3]; 3])> {
             }
         }
     }
-    place(rig, pose, &d)
+    let mut out = place(rig, pose, &d);
+    if pose.scene {
+        scene_hands(rig, &mut out);
+    }
+    if let Some((_, ears, w)) = &ra {
+        ra_anim::ears(rig, &mut out, ears, *w);
+    }
+    out
+}
+
+fn ra_anim_det(m: &[[f32; 3]; 3]) -> f32 {
+    m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+}
+
+/// RA-CUTSCENE: the pose of another 107-joint moby (the cutscene Marauder, class 8554) seen with the stored world -> clip
+/// matrix: a scene has its own camera, not the player's camera record (camera_vp).
+pub fn scene_snapshot(ram: &[u8], a: &Addrs, moby: usize, fresh: bool) -> Option<Pose> {
+    if rd_u32(ram, a.menu_flag()) != 0 {
+        return None;
+    }
+    // the level row can be the menu's in the new game's station scene (its matrix stands still): the matrix that looks like
+    // this field's perspective one, as stored
+    let stored: [[f32; 4]; 4] = world_clip(ram, true)
+        .unwrap_or_else(|| std::array::from_fn(|r| std::array::from_fn(|c| rd_f32(ram, a.view_proj() + 16 * r + 4 * c))));
+    let vp = scene_camera(ram, stored, fresh).unwrap_or(stored);
+    let mut pose = moby_pose(ram, moby as u32, vp)?;
+    // its raw units are the armour's / 1.4 (pelvis 1862 against 2607; same turns): the places into armour units and the
+    // moby scale down by as much, so the RA model (armour units) stands as tall as class 8554
+    for m in pose.joints.iter_mut() {
+        for c in 0..3 {
+            m[3][c] *= SCENE_UNITS;
+        }
+    }
+    pose.scale /= SCENE_UNITS;
+    pose.scene = true;
+    Some(pose)
+}
+
+/// RA-CUTSCENE: the scene camera on the station (rows forward, right, up at 0x230710, place at 0x230770; found in the new
+/// game's scene dumps: with them the stored matrix's projection is the same in fields 4400, 5000, 5600, 6800). The stored
+/// matrix stands still while class 8554 is not drawn (the game writes it drawing him), so the projection is learnt while he
+/// still is (`fresh`) and the view is taken from this record every field.
+const SCENE_CAM_ROWS: usize = 0x230710;
+const SCENE_CAM_POS: usize = 0x230770;
+
+fn scene_camera(ram: &[u8], stored: [[f32; 4]; 4], fresh: bool) -> Option<[[f32; 4]; 4]> {
+    static PROJ: std::sync::Mutex<Option<[[f32; 4]; 4]>> = std::sync::Mutex::new(None);
+    let r: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|c| rd_f32(ram, SCENE_CAM_ROWS + 16 * i + 4 * c)));
+    let cam: [f32; 3] = std::array::from_fn(|c| rd_f32(ram, SCENE_CAM_POS + 4 * c));
+    if !r.iter().flatten().chain(cam.iter()).all(|v| v.is_finite()) || (0..3).any(|i| (dot3(r[i], r[i]) - 1.0).abs() > 0.05) {
+        return None;
+    }
+    let mut view = [[0f32; 4]; 4];
+    for i in 0..3 {
+        for c in 0..3 {
+            view[i][c] = r[c][i];
+        }
+        view[3][i] = -dot3(cam, r[i]);
+    }
+    view[3][3] = 1.0;
+    let mut keep = PROJ.lock().unwrap_or_else(|e| e.into_inner());
+    if fresh {
+        let inv: [[f32; 4]; 4] = std::array::from_fn(|i| if i < 3 { [r[i][0], r[i][1], r[i][2], 0.0] } else { [cam[0], cam[1], cam[2], 1.0] });
+        let p: [[f32; 4]; 4] = std::array::from_fn(|i| std::array::from_fn(|c| (0..4).map(|k| inv[i][k] * stored[k][c]).sum()));
+        // a projection only: no shift left (this record is the camera the stored matrix was made from)
+        let scale = p[0][3].abs().max(1e-3);
+        if p.iter().flatten().all(|v| v.is_finite()) && p[3][0].abs() < 0.01 * scale && p[3][1].abs() < 0.01 * scale && p[3][3].abs() < 0.01 * scale {
+            *keep = Some(p);
+        }
+    }
+    let p = (*keep)?;
+    Some(std::array::from_fn(|i| std::array::from_fn(|c| (0..4).map(|k| view[i][k] * p[k][c]).sum())))
+}
+
+/// Armour raw units per class 8554 raw unit.
+pub const SCENE_UNITS: f32 = 1.4;
+
+/// RA-CUTSCENE: how the scene's face moves (each point carried by its joint, seen from the head joint 12: inv(D_12) D_j c - c,
+/// times sc), turned into shape weights 0..1 (scene_face.py fit(): least squares with a small ridge, 40 rounds of
+/// coordinate descent). Joint turns as in rig_pose (the joint cache and the armour bind, scale taken out per joint), places in
+/// armour units (scene_snapshot), so c is taken to armour units and the shift back by 1.4 before sc (which has 1.4 in it).
+fn scene_weights(rig: &Rig, f: &SceneFace, pose: &Pose) -> [f32; SCENE_SHAPES] {
+    const HEAD: usize = 12;
+    let mut w = [0f32; SCENE_SHAPES];
+    let turn = |j: usize| -> Option<[[f32; 3]; 3]> {
+        let (m, s) = (&pose.joints[j], &rig.dl_s[j]);
+        let d: [[f32; 3]; 3] = std::array::from_fn(|a| std::array::from_fn(|b| m[0][a] * s[0][b] + m[1][a] * s[1][b] + m[2][a] * s[2][b]));
+        let k = ra_anim_det(&d).cbrt();
+        (k.is_finite() && k > 1e-6).then(|| d.map(|r| r.map(|x| x / k)))
+    };
+    let Some(rh) = turn(HEAD) else { return w };
+    let (oh, bh) = (xyz(pose.joints[HEAD][3]), rig.dl_bind[HEAD]);
+    let d: Vec<[f32; 3]> = f.joint.iter().zip(&f.c).map(|(&j, c)| {
+        let j = j as usize;
+        let Some(r) = turn(j) else { return [0.0; 3] };
+        let c = scale3(*c, SCENE_UNITS);
+        let x = add3(mul3(&r, sub3(c, rig.dl_bind[j])), xyz(pose.joints[j][3]));
+        let t: [[f32; 3]; 3] = std::array::from_fn(|a| std::array::from_fn(|b| rh[b][a]));
+        let y = add3(mul3(&t, sub3(x, oh)), bh);
+        std::array::from_fn(|k| (y[k] - c[k]) / SCENE_UNITS * f.sc[k])
+    }).collect();
+    let ns = f.a.len().min(SCENE_SHAPES);
+    let flat = |s: usize| f.a[s].iter().flatten().copied().collect::<Vec<f32>>();
+    let a: Vec<Vec<f32>> = (0..ns).map(flat).collect();
+    let dd: Vec<f32> = d.iter().flatten().copied().collect();
+    let dot = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(p, q)| p * q).sum::<f32>();
+    let h: Vec<Vec<f32>> = (0..ns).map(|i| (0..ns).map(|k| dot(&a[i], &a[k])).collect()).collect();
+    let g: Vec<f32> = (0..ns).map(|i| dot(&a[i], &dd)).collect();
+    let lam = 0.02 * (0..ns).map(|i| h[i][i]).fold(0f32, f32::max);
+    if !dd.iter().all(|v| v.is_finite()) {
+        return w;
+    }
+    for _ in 0..40 {
+        for k in 0..ns {
+            let hw: f32 = (0..ns).map(|i| h[k][i] * w[i]).sum();
+            w[k] = ((g[k] - hw + h[k][k] * w[k]) / (h[k][k] + lam).max(1e-12)).clamp(0.0, 1.0);
+        }
+    }
+    w
+}
+
+/// The rotation of a turn with scale (polar decomposition, Newton: R = (R + R^-T) / 2); None when singular or mirrored.
+fn polar(m: &[[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
+    if !(ra_anim_det(m) > 1e-9) {
+        return None;
+    }
+    let mut r = *m;
+    for _ in 0..12 {
+        let i = inv3(&r);
+        r = std::array::from_fn(|a| std::array::from_fn(|b| 0.5 * (r[a][b] + i[b][a])));
+    }
+    r.iter().flatten().all(|v| v.is_finite()).then_some(r)
+}
+
+/// The smallest scale of a turn whose rotation is r (diagonal of r^T m).
+fn min_scale(m: &[[f32; 3]; 3], r: &[[f32; 3]; 3]) -> f32 {
+    (0..3).map(|k| (0..3).map(|a| r[a][k] * m[a][k]).sum::<f32>()).fold(f32::INFINITY, f32::min)
+}
+
+/// Gladiator head joints the game squeezes under the scene's helmet (class 9383): the head 12 and everything on it.
+const SCENE_HEAD: std::ops::RangeInclusive<usize> = 12..=50;
+/// Just after the helmet comes off, a head joint still below this scale is taken at 1 (the game's own mimicry stretches
+/// above 1: 1.15 / 1.05 in field 5000).
+const SCENE_HEAD_MIN: f32 = 0.95;
+
+/// RA-SCENE-2 1: under the scene's helmet the game squeezes the head's joints (main scales 1.11 / 0.57 in field 4400, the
+/// head would stick out of class 9383), the RA head and its helmet are taken at the body's scale (median joint scale = 1
+/// here; the helmet's 1.38 * 0.2083 = 0.2875 against the class's 0.2917, so 1 within 1.5 %). place() puts the head's
+/// children from joint 12's place, so only the turns change.
+fn scene_unsqueeze(d: &mut [[[f32; 3]; 3]], head: u8) {
+    if head == 0 {
+        return;
+    }
+    for j in SCENE_HEAD {
+        let Some(r) = d.get(j).and_then(polar) else { continue };
+        if head == 1 || min_scale(&d[j], &r) < SCENE_HEAD_MIN {
+            d[j] = r;
+        }
+    }
+}
+
+/// RA-SCENE-2 3: the RA sleeve ends 0.55 of the way from the wrist to the knuckles (refit_ra.py WRIST) while the glove turns
+/// about the wrist, so a bent hand left the sleeve (about 590 raw units at 90 degrees). In scenes the hand (wrist and all
+/// under it) is moved so the sleeve's end point, carried by the forearm, is where the glove carries it. Not in play: the
+/// game draws held weapons at Gladiator's own hand.
+fn scene_hands(rig: &Rig, out: &mut [([f32; 3], [[f32; 3]; 3])]) {
+    const SLEEVE: f32 = 0.55;
+    let n = out.len();
+    let model = |g: u32| {
+        let name = format!("dl{g}");
+        rig.names.iter().position(|x| *x == name).or_else(|| rig.joints.iter().position(|j| j.1 == g)).filter(|&i| i < n)
+    };
+    // (forearm, wrist, knuckle) per arm: dl_skeleton.txt 55 56 61 and their mirror 77 78 83
+    for (fore, wrist, knuckle) in [(55, 56, 61), (77, 78, 83)] {
+        let (Some(f), Some(w), Some(k)) = (model(fore), model(wrist), model(knuckle)) else { continue };
+        let (bf, bw, bk) = (rig.joints[f].2, rig.joints[w].2, rig.joints[k].2);
+        let wr = add3(bw, scale3(sub3(bk, bw), SLEEVE));
+        let by_fore = add3(out[f].0, mul3(&out[f].1, sub3(wr, bf)));
+        let by_hand = add3(out[w].0, mul3(&out[w].1, sub3(wr, bw)));
+        let t = sub3(by_fore, by_hand);
+        if !t.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let mut kids = vec![false; out.len()];
+        kids[w] = true;
+        for i in w + 1..out.len() {
+            let p = rig.joints[i].0;
+            if p >= 0 && kids[p as usize] {
+                kids[i] = true;
+            }
+        }
+        for i in (0..out.len()).filter(|&i| kids[i]) {
+            out[i].0 = add3(out[i].0, t);
+        }
+    }
+}
+
+/// RA-SCENE-2 2: the class's eyeballs (Gladiator joints 45, 46, children of the head 12) turn in the scenes; their turn in
+/// the head (bind space, rotation only) is given to the RA eyes. While the scene's eyes stand still, small jumps of the gaze
+/// (1-3 degrees every 0.5-2 s) and our blink; the lids follow the class's (24, 47) and a lowered gaze (the returned blink
+/// weight; the flag: its eyes and lids stand still, our blink may add). DL_RA_EYE_LOG=1: one line per
+/// field (the scene's turns, the jump).
+fn scene_eyes(rig: &Rig, pose: &Pose) -> Option<([[[f32; 3]; 3]; 2], f32, bool)> {
+    const HEAD: usize = 12;
+    const EYES: [usize; 2] = [45, 46];
+    let turn = |j: usize| -> Option<[[f32; 3]; 3]> {
+        let (m, s) = (&pose.joints[j], &rig.dl_s[j]);
+        let d: [[f32; 3]; 3] = std::array::from_fn(|a| std::array::from_fn(|b| m[0][a] * s[0][b] + m[1][a] * s[1][b] + m[2][a] * s[2][b]));
+        polar(&d)
+    };
+    let h = turn(HEAD)?;
+    let ht: [[f32; 3]; 3] = std::array::from_fn(|a| std::array::from_fn(|b| h[b][a]));
+    let rel = EYES.map(|j| turn(j).map(|e| mul33(&ht, &e)));
+    // the opposite turn is the scene's gaze (checked on field 5016, rs2_flip: the iris stays in sight at the eye's front corner
+    // as on the class's own model; the turn as computed rolled it out of sight on the far side)
+    let rel = [rel[0]?, rel[1]?].map(|r| std::array::from_fn(|a| std::array::from_fn(|b| r[b][a])));
+    // the class's lids (upper 24 and 47: their pitch in the head -42.5 open .. +36.5 closed; rs2_flip log): 0 open .. 1 closed
+    let pitch = |t: &[[f32; 3]; 3]| (-t[2][0]).clamp(-1.0, 1.0).asin().to_degrees();
+    let shut = [24usize, 47].iter().filter_map(|&j| turn(j).map(|e| ((pitch(&mul33(&ht, &e)) + 42.5) / 79.0).clamp(0.0, 1.0))).fold(0f32, f32::max);
+    let angle = |m: &[[f32; 3]; 3]| ((m[0][0] + m[1][1] + m[2][2] - 1.0) * 0.5).clamp(-1.0, 1.0).acos().to_degrees();
+    struct Gaze {
+        field: u64,
+        last: [[[f32; 3]; 3]; 2],
+        shut: f32,
+        still: u32,
+        target: [f32; 2],
+        cur: [f32; 2],
+        next: u64,
+        seed: u64,
+    }
+    static GAZE: std::sync::Mutex<Gaze> = std::sync::Mutex::new(Gaze { field: u64::MAX, last: [[[0.0; 3]; 3]; 2], shut: 0.0, still: 0, target: [0.0; 2], cur: [0.0; 2], next: 0, seed: 0x9e37_79b9_7f4a_7c15 });
+    let mut g = GAZE.lock().unwrap_or_else(|e| e.into_inner());
+    if g.field != pose.field {
+        let moved = (0..2).map(|i| {
+            let lt: [[f32; 3]; 3] = std::array::from_fn(|a| std::array::from_fn(|b| g.last[i][b][a]));
+            angle(&mul33(&lt, &rel[i]))
+        }).fold(0f32, f32::max);
+        g.still = if moved > 0.05 || (shut - g.shut).abs() > 0.01 || g.field == u64::MAX { 0 } else { g.still.saturating_add(1) };
+        g.last = rel;
+        g.shut = shut;
+        g.field = pose.field;
+        // the jumps only while the scene's own eyes stand still (20 fields); otherwise back to the scene's gaze
+        if g.still >= 20 {
+            if pose.field >= g.next {
+                let mut rnd = || {
+                    g.seed ^= g.seed << 13;
+                    g.seed ^= g.seed >> 7;
+                    g.seed ^= g.seed << 17;
+                    (g.seed >> 40) as f32 / (1u64 << 24) as f32
+                };
+                let (a, r, wait) = (rnd() * std::f32::consts::TAU, 1.0 + 2.0 * rnd(), 30 + (rnd() * 90.0) as u64);
+                // around the middle: a jump goes back towards it when the gaze has drifted
+                let t = [g.target[0] + r * a.cos(), g.target[1] + 0.5 * r * a.sin()];
+                g.target = if t[0].hypot(t[1]) > 3.0 { [r * a.cos() * 0.5, 0.25 * r * a.sin()] } else { t };
+                g.next = pose.field + wait;
+            }
+        } else {
+            g.target = [0.0; 2];
+            g.next = pose.field + 30;
+        }
+        // a jump takes about 3 fields
+        let target = g.target;
+        for k in 0..2 {
+            g.cur[k] += (target[k] - g.cur[k]) * 0.6;
+        }
+    }
+    // yaw about the head's up (bind z), pitch about its side (bind y, + = down)
+    let jump = mul33(&rodrigues([0.0, 0.0, 1.0], g.cur[0]), &rodrigues([0.0, 1.0, 0.0], g.cur[1]));
+    let turns = rel.map(|r| mul33(&jump, &r));
+    // forward is bind x: its drop below the head's level, the lids lower with it (up to 0.35 of a blink at 15 degrees)
+    let down = turns.iter().map(|t| pitch(t)).sum::<f32>() * 0.5;
+    let lid = (((down - 2.0) / 13.0).clamp(0.0, 1.0) * 0.35).max(shut);
+    let own = g.still >= 20;
+    if std::env::var_os("DL_RA_EYE_LOG").is_some() {
+        let yaw = |t: &[[f32; 3]; 3]| t[1][0].atan2(t[0][0]).to_degrees();
+        // the lid joints (dl_skeleton.txt: 47 / 48 and 49 / 50 on the eye; 24, 28 on the other side): their turns in the head
+        let lids: Vec<String> = [24usize, 28, 47, 48, 49, 50].iter().map(|&j| turn(j).map_or("-".into(), |e| {
+            let r = mul33(&ht, &e);
+            format!("{j}:{:.1}/{:.1}", angle(&r), pitch(&r))
+        })).collect();
+        // which way the head's side (bind +y) and front (+x) face the camera (+1 towards it)
+        let at = xyz(pose.joints[HEAD][3]);
+        let world = |p: [f32; 3]| -> [f32; 3] { std::array::from_fn(|c| (p[0] * pose.rows[0][c] + p[1] * pose.rows[1][c] + p[2] * pose.rows[2][c]) * pose.scale / 1024.0 + pose.pos[c]) };
+        let wdir = |v: [f32; 3]| { let w = sub3(world(add3(at, v)), world(at)); scale3(w, 1.0 / len3(w).max(1e-9)) };
+        let cam = sub3(pose.eye, world(at));
+        let cam = scale3(cam, 1.0 / len3(cam).max(1e-9));
+        let (side, front) = (dot3(wdir(mul3(&h, [0.0, 1.0, 0.0])), cam), dot3(wdir(mul3(&h, [1.0, 0.0, 0.0])), cam));
+        eprintln!("ra eye f{} +y {side:.2} +x {front:.2} scene L {:.2} (yaw {:.2} pitch {:.2}) R {:.2} (yaw {:.2} pitch {:.2}) still {} jump {:.2} {:.2} lid {lid:.2} lids {}", pose.field,
+            angle(&rel[0]), yaw(&rel[0]), pitch(&rel[0]), angle(&rel[1]), yaw(&rel[1]), pitch(&rel[1]), g.still, g.cur[0], g.cur[1], lids.join(" "));
+    }
+    Some((turns, lid, own))
 }
 
 fn ik_distance(first: f32, second: f32, target: f32) -> Option<f32> {
@@ -714,6 +1239,10 @@ pub struct Look {
     pub smile: f32,
     /// ear turns in degrees (left, right; + = back)
     pub ears: [f32; 2],
+    /// RA-CUTSCENE: sceneface.bin shape weights 0..1 (skin_all fills them from the scene's face)
+    pub scene: [f32; SCENE_SHAPES],
+    /// RA-SCENE-2: the eyeballs' turns in the head (bind space; lateral < 0 = Gladiator joint 45, else 46), scenes only
+    pub eye_turn: Option<[[[f32; 3]; 3]; 2]>,
 }
 
 /// One skinned vertex for hero_pass.rs: world position, unit world normal, uv, fur comb (world, along the skin), fur length
@@ -767,12 +1296,66 @@ fn turn_ears(rig: &Rig, out: &mut [([f32; 3], [[f32; 3]; 3])], ears: [f32; 2]) {
     }
 }
 
+/// RA-LIGHT 6: the menus' preview pose holds the head (model joint 12) at scale 1.111 (0.92 in the levels) and 121 nearer
+/// the neck (dump raload2dump 10950). Head and its children (the ears) are brought to 0.92 about the head joint, then moved
+/// R11 (-130, 0, +180) (neck turn without its scale; forward, left, up; model units). neckview.py `ra`.
+fn menu_head(rig: &Rig, out: &mut [([f32; 3], [[f32; 3]; 3])]) {
+    const HEAD: usize = 12;
+    const NECK: usize = 11;
+    if out.len() <= HEAD || rig.names.get(HEAD).is_some_and(|n| n != "head") {
+        return;
+    }
+    let det = |m: &[[f32; 3]; 3]| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let (sh, sn) = (det(&out[HEAD].1).cbrt(), det(&out[NECK].1).cbrt());
+    if !(sh.is_finite() && sh > 1e-4 && sn.is_finite() && sn > 1e-4) {
+        return;
+    }
+    let f = 0.92 / sh;
+    let r11: [[f32; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|c| out[NECK].1[r][c] / sn));
+    let off = mul3(&r11, [-130.0, 0.0, 180.0]);
+    let mut kids = vec![false; out.len()];
+    kids[HEAD] = true;
+    for i in HEAD + 1..out.len() {
+        let p = rig.joints[i].0;
+        if p >= 0 && kids[p as usize] {
+            kids[i] = true;
+        }
+    }
+    let c = out[HEAD].0;
+    for i in (0..out.len()).filter(|&i| kids[i]) {
+        out[i].0 = add3(add3(c, scale3(sub3(out[i].0, c), f)), off);
+        out[i].1 = out[i].1.map(|row| row.map(|x| x * f));
+    }
+}
+
 /// Skins every submesh into world space (the rig is posed once for all of them). Also gives the posed joints.
 pub fn skin_all(subs: &[Sub], pose: &Pose, look: &Look) -> (Vec<Vec<WVert>>, Vec<([f32; 3], [[f32; 3]; 3])>) {
     let Some(first) = subs.first() else { return (Vec::new(), Vec::new()) };
+    let mut scene_look;
+    let look = if pose.scene {
+        // RA-CUTSCENE: the scene's mouth and brows instead of the idle smirk; the blink stays ours
+        scene_look = *look;
+        scene_look.smile = 0.0;
+        if let Some(f) = &first.rig.sceneface {
+            scene_look.scene = scene_weights(&first.rig, f, pose);
+        }
+        if let Some((turns, lid, own)) = scene_eyes(&first.rig, pose) {
+            // the class's lids; our blink only while its eyes and lids stand still
+            scene_look.eye_turn = Some(turns);
+            scene_look.blink = if own { scene_look.blink.max(lid) } else { lid };
+        }
+        &scene_look
+    } else {
+        look
+    };
     let mut rig = rig_pose(&first.rig, pose);
     if look.ears != [0.0; 2] {
         turn_ears(&first.rig, &mut rig, look.ears);
+    }
+    if pose.clip.is_some() {
+        menu_head(&first.rig, &mut rig);
     }
     let out = subs.iter().map(|s| skin(s, &rig, pose, look)).collect();
     (out, rig)
@@ -784,7 +1367,8 @@ fn skin(sub: &Sub, rig: &[([f32; 3], [[f32; 3]; 3])], pose: &Pose, look: &Look) 
     let r = &pose.rows;
     // morphs before skinning: blink, then the smirk (where both move a vertex the smirk gives way to the closing lid)
     let mut extra: Vec<([f32; 3], [f32; 3])> = Vec::new();
-    if (look.blink > 0.0 && !sub.blink.is_empty()) || (look.smile > 0.0 && !sub.face.is_empty()) {
+    let scene_on = !sub.scene.is_empty() && look.scene.iter().any(|&w| w > 0.0);
+    if (look.blink > 0.0 && !sub.blink.is_empty()) || (look.smile > 0.0 && !sub.face.is_empty()) || scene_on {
         extra = vec![([0.0; 3], [0.0; 3]); sub.verts.len()];
         let mut lid = vec![false; sub.verts.len()];
         for &(v, dp, dn) in &sub.blink {
@@ -799,13 +1383,32 @@ fn skin(sub: &Sub, rig: &[([f32; 3], [[f32; 3]; 3])], pose: &Pose, look: &Look) 
             e.0 = add3(e.0, scale3(dp, w));
             e.1 = add3(e.1, scale3(dn, w));
         }
+        for &(s, v, dp, dn) in &sub.scene {
+            let w = look.scene.get(s as usize).copied().unwrap_or(0.0);
+            if w > 0.0 {
+                let e = &mut extra[v as usize];
+                e.0 = add3(e.0, scale3(dp, w));
+                e.1 = add3(e.1, scale3(dn, w));
+            }
+        }
     }
     let world_dir = |n: [f32; 3]| -> [f32; 3] { std::array::from_fn(|c| n[0] * r[0][c] + n[1] * r[1][c] + n[2] * r[2][c]) };
+    // RA-SCENE-2: an eye (one submesh each, about 10 % of its vertices past the head's middle) turns about its centre, with
+    // the turn of the Gladiator eye on its side
+    let eye_turn = look.eye_turn.filter(|_| sub.kind == KIND_EYE && !sub.verts.is_empty()).map(|t| {
+        let n = sub.verts.len() as f32;
+        let ctr: [f32; 3] = std::array::from_fn(|c| sub.verts.iter().map(|v| v.p[c]).sum::<f32>() / n);
+        (t[(ctr[1] >= 0.0) as usize], ctr)
+    });
     sub.verts
         .iter()
         .enumerate()
         .map(|(vi, v)| {
             let (vp_, vn_) = extra.get(vi).map_or((v.p, v.n), |e| (add3(v.p, e.0), add3(v.n, e.1)));
+            let (vp_, vn_) = match eye_turn {
+                Some((t, c)) => (add3(c, mul3(&t, sub3(vp_, c))), mul3(&t, vn_)),
+                None => (vp_, vn_),
+            };
             let fur = sub.fur.as_ref().and_then(|f| f.get(vi));
             let (mut p, mut n, mut comb) = ([0f32; 3], [0f32; 3], [0f32; 3]);
             for i in 0..4 {
@@ -842,6 +1445,9 @@ fn skin(sub: &Sub, rig: &[([f32; 3], [[f32; 3]; 3])], pose: &Pose, look: &Look) 
                 o[8..11].copy_from_slice(&scale3(wc, 1.0 / s));
                 o[11] = f[0].clamp(0.0, 1.0) * FUR_LEN * k * s;
                 o[12] = f[4];
+            } else if sub.kind == KIND_ARMOR {
+                // the armour's ao (hero_pass light_pbr), 1.0 without ao.bin
+                o[12] = sub.ao.get(vi).copied().unwrap_or(1.0);
             }
             o
         })
@@ -853,25 +1459,25 @@ pub fn clip(vp: &[[f32; 4]; 4], w: [f32; 3]) -> [f32; 4] {
     std::array::from_fn(|col| w[0] * vp[0][col] + w[1] * vp[1][col] + w[2] * vp[2][col] + vp[3][col])
 }
 
-/// Shell layers for the fur this field: up to `max` when the head is large on screen, fewer further away, 0 far away.
-pub fn fur_layers_of(verts: &[WVert], vp: &[[f32; 4]; 4], max: u32) -> u32 {
+/// Shell count and reach for the fur this field. Keep a short shell at distance and grow it smoothly as pixels permit.
+pub fn fur_profile_of(verts: &[WVert], vp: &[[f32; 4]; 4], max: u32) -> (u32, f32) {
     if verts.is_empty() || max == 0 {
-        return 0;
+        return (0, 0.0);
     }
     let n = verts.len() as f32;
     let ctr: [f32; 3] = std::array::from_fn(|c| verts.iter().map(|v| v[c]).sum::<f32>() / n);
     let rad = verts.iter().map(|v| len3(sub3([v[0], v[1], v[2]], ctr))).fold(0f32, f32::max);
     let w = clip(vp, ctr)[3];
     if !(w > 1e-3) {
-        return 0;
+        return (0, 0.0);
     }
     // GS pixels across the head's radius (1024 px per unit of x / w)
     let px = rad * 1024.0 / w;
-    if px < 6.0 {
-        0
-    } else {
-        ((px * 0.8).round() as u32).clamp(2, max)
+    if px < 0.75 {
+        return (0, 0.0);
     }
+    let reach = (0.2 + 0.8 * ((px - 0.75) / 5.25).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    (((px * 0.8).round() as u32).clamp(1, max), reach)
 }
 
 /// The field's hero for hero_pass.rs: skinned subs, the eyes' centre / gaze / lid axis, fur layers and the light (the
@@ -887,7 +1493,7 @@ pub fn frame(subs: &[Sub], pose: &Pose, look: &Look, asset: usize) -> crate::hw:
         scale3(w, 1.0 / len3(w).max(1e-9))
     };
     let head_up = subs.first().and_then(|s| s.rig.names.iter().position(|n| n == "head")).and_then(|h| joints.get(h)).map(|(_, t)| world_dir([t[0][2], t[1][2], t[2][2]]));
-    let mut fur_layers = 0;
+    let (mut fur_layers, mut fur_extent) = (0, 0.0f32);
     let subs: Vec<HeroSub> = subs
         .iter()
         .zip(verts)
@@ -902,19 +1508,28 @@ pub fn frame(subs: &[Sub], pose: &Pose, look: &Look, asset: usize) -> crate::hw:
                 [ctr, fwd, head_up.unwrap_or([0.0, 0.0, 1.0])]
             });
             if s.fur.is_some() {
-                fur_layers = fur_layers.max(fur_layers_of(&v, &pose.vp, fur_max));
+                let (layers, extent) = fur_profile_of(&v, &pose.vp, fur_max);
+                fur_layers = fur_layers.max(layers);
+                fur_extent = fur_extent.max(extent);
             }
             HeroSub { tex: s.tex, kind: s.kind, verts: v, idx: s.idx.clone(), eye }
         })
         .collect();
     let (light_dir, light_col) = match pose.light {
+        // the menus' preview (forward -x, right -y, up z in its frame): a light from the camera, up and to the right
+        _ if pose.clip.is_some() => {
+            let to_eye = sub3(pose.eye, pose.pos);
+            let to_eye = if len3(to_eye) > 1e-3 { scale3(to_eye, 1.0 / len3(to_eye)) } else { [1.0, 0.0, 0.0] };
+            let l = add3(add3([0.0, -0.55, 0.0], [0.0, 0.0, 0.8]), scale3(to_eye, 0.55));
+            (scale3(l, 1.0 / len3(l)), [1.0; 3])
+        }
         Some((d, c)) if len3(d) > 0.5 => (scale3(d, 1.0 / len3(d)), c.map(|x| (x * 2.0).clamp(0.0, 1.6))),
         _ => {
             let l = [0.3f32, 0.5, 0.8];
             (scale3(l, 1.0 / len3(l)), [1.0; 3])
         }
     };
-    HeroFrame { asset, subs, vp: pose.vp, eye: pose.eye, light_dir, light_col, fur_layers, ofx: GS_OFX, ofy: GS_OFY }
+    HeroFrame { asset, subs, vp: pose.vp, eye: pose.eye, light_dir, light_col, fur_layers, fur_extent, ofx: pose.xyoffset.map_or(GS_OFX, |o| o[0]), ofy: pose.xyoffset.map_or(GS_OFY, |o| o[1]), glow: pose.glow.unwrap_or([glow(pose.field); 3]), clip: pose.clip }
 }
 
 /// XYOFFSET until the render thread takes the real one from the GS context the hero is drawn into (hw.rs).
@@ -968,6 +1583,8 @@ mod tests {
             dl_bind: vec![[0.0; 3]; JOINTS],
             ik: vec![[0, 1, 2, 3, 4, 0]],
             names: Vec::new(),
+            anim: None,
+            sceneface: None,
         };
         let mut pose = Pose {
             joints: vec![identity4; JOINTS],
@@ -977,6 +1594,15 @@ mod tests {
             vp: identity4,
             eye: [0.0; 3],
             light: None,
+            field: 0,
+            clip: None,
+            glow: None,
+            xyoffset: None,
+            anim: 0,
+            phase: 0.0,
+            ra: None,
+            scene: false,
+            scene_head: 0,
         };
         pose.joints[3][3][0] = 8.0;
         assert_eq!(rig_pose(&rig, &pose), vec![([0.0; 3], identity); 3]);
