@@ -10,11 +10,22 @@ struct Vertex {
     nointerpolation uint multiplier : MULTIPLIER;
 };
 
+// DL_TWEEN (hw.wgsl Tw): the volumes drawn for another camera; depth is interpolated on the screen, so it is z' / w'
+cbuffer Tween : register(b0) {
+    float4x4 tw_f;
+    float4 tw_on;
+};
+
 Vertex VS(Input v) {
     Vertex o;
     o.pos = float4(v.pos.x, -v.pos.y, v.depth, 1.0);
     o.depth = v.depth;
     o.multiplier = v.color.a;
+    if (tw_on.x != 0.0) {
+        float4 h = mul(tw_f, float4(v.pos.x, v.pos.y, v.depth, 1.0));
+        o.pos = float4(h.x, -h.y, h.w > 0.0 ? clamp(h.z, 0.0, h.w) : h.z, h.w);
+        o.depth = h.w > 0.0 ? saturate(h.z / h.w) : v.depth;
+    }
     return o;
 }
 
@@ -43,6 +54,10 @@ RasterizerOrderedTexture2D<ALPHA_VALUE> shadow : register(u0);
 RasterizerOrderedTexture2D<uint> touched : register(u1);
 Texture2DMS<float, SAMPLES> scene_depth : register(t0);
 
+// EARLY_Z (DL_SHADOW_ROV_LITE): pixels the looser hardware depth test drops never run (the test below still decides)
+#ifdef EARLY_Z
+[earlydepthstencil]
+#endif
 float4 PS(Vertex v, uint coverage : SV_Coverage) : SV_Target {
     uint2 p = uint2(v.pos.xy);
     uint mask = 0;

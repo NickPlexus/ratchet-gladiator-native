@@ -41,7 +41,18 @@ pub(super) struct ShadowRov {
     volume: RenderPipeline,
     writeback: RenderPipeline,
     soft: Option<Soft>,
+    /// DL_SOFT_SHADOW_RADIUS in native pixels; `soft` is rebuilt when the render scale changes its radius.
+    soft_native: Option<u32>,
+    wgsl_format: &'static str,
+    samples: u32,
     scratch: Option<ShadowScratch>,
+    /// DL_TWEEN (hw.rs Tween): the volume shader's uniform (shadow_rov.hlsl Tween), off and for the tween draw (hw.rs
+    /// writes its matrix before that draw)
+    pub(super) tw: [Buffer; 2],
+    /// DL_SHADOW_ROV_LITE=1 (DRAW-5): the volume pass has the scene depth as a read-only attachment and the shader forces
+    /// the early depth test (a looser test than the shader's own, which still decides), so pixels that every face misses
+    /// never start the ordered part of the shader.
+    early_z: bool,
 }
 
 /// DL_SOFT_SHADOWS=1: blurred shadow edges (shadow_soft.wgsl). `radius` is in render pixels.
@@ -59,6 +70,8 @@ struct ShadowScratch {
     touched: TextureView,
     depth: TextureView,
     volume: BindGroup,
+    /// DL_TWEEN: `volume` with the tween uniform
+    volume_tw: BindGroup,
     writeback: BindGroup,
     /// Soft mode: alpha before the volumes, attenuation, blurred attenuation, final writeback bindings.
     soft: Option<(TextureView, TextureView, TextureView, BindGroup)>,
@@ -80,11 +93,14 @@ impl ShadowRov {
             return None;
         }
         let wgsl_format = match words { 1 => "r32uint", 2 => "rg32uint", _ => "rgba32uint" };
-        let transfer_source: Cow<str> = Cow::Owned(include_str!("shadow_rov.wgsl")
+        // DL_SHADOW_ROV_WGSL / DL_SHADOW_ROV_HLSL=<file>: the sources read from these files (offline probes without a rebuild)
+        let src = |var: &str, built_in: &'static str| std::env::var(var).map_or(built_in.to_owned(), |p| std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{var} {p}: {e}")));
+        let transfer_source: Cow<str> = Cow::Owned(src("DL_SHADOW_ROV_WGSL", include_str!("shadow_rov.wgsl"))
             .replace("texture_storage_2d<rgba32uint", &format!("texture_storage_2d<{wgsl_format}"))
             .replace("const SAMPLES: u32 = 4u;", &format!("const SAMPLES: u32 = {samples}u;")));
+        let early_z = std::env::var_os("DL_SHADOW_ROV_LITE").is_some_and(|v| v == "1");
         let volume_source: Cow<str> = Cow::Owned(format!(
-            "#define SAMPLES {samples}\n#define ALPHA_WORDS {words}\n{}", include_str!("shadow_rov.hlsl")));
+            "{}#define SAMPLES {samples}\n#define ALPHA_WORDS {words}\n{}", if early_z { "#define EARLY_Z 1\n" } else { "" }, src("DL_SHADOW_ROV_HLSL", include_str!("shadow_rov.hlsl"))));
         let oom_scope = dev.push_error_scope(ErrorFilter::OutOfMemory);
         let internal_scope = dev.push_error_scope(ErrorFilter::Internal);
         let scope = dev.push_error_scope(ErrorFilter::Validation);
@@ -149,6 +165,13 @@ impl ShadowRov {
                         view_dimension: TextureViewDimension::D2,
                     },
                 },
+                // DL_TWEEN: register(b0)
+                BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: ShaderStages::VERTEX,
+                    count: None,
+                    ty: BindingType::Buffer { ty: BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                },
             ],
         });
         let layout = dev.create_pipeline_layout(&PipelineLayoutDescriptor {
@@ -177,14 +200,8 @@ impl ShadowRov {
                 },
             ],
         })];
-        let soft_module = soft_radius().map(|radius| (radius, dev.create_shader_module(ShaderModuleDescriptor {
-            label: Some("GS soft shadow"),
-            source: ShaderSource::Wgsl(Cow::Owned(include_str!("shadow_soft.wgsl")
-                .replace("texture_storage_2d<rgba32uint", &format!("texture_storage_2d<{wgsl_format}"))
-                .replace("const SAMPLES: u32 = 4u;", &format!("const SAMPLES: u32 = {samples}u;"))
-                .replace("const RADIUS: i32 = 4;", &format!("const RADIUS: i32 = {radius};")))),
-        })));
-        let pipeline = |label, layout, module, vs, fs, buffers, write_mask| {
+        let soft_native = soft_radius();
+        let pipeline = |label, layout, module, vs, fs, buffers, write_mask, depth_stencil| {
             dev.create_render_pipeline(&RenderPipelineDescriptor {
                 label: Some(label),
                 layout,
@@ -205,7 +222,7 @@ impl ShadowRov {
                     })],
                 }),
                 primitive: Default::default(),
-                depth_stencil: None,
+                depth_stencil,
                 multisample: MultisampleState {
                     count: samples,
                     ..Default::default()
@@ -222,6 +239,15 @@ impl ShadowRov {
             "PS",
             &volume_vertices,
             ColorWrites::empty(),
+            // the hardware test only drops what the shader's test would drop too: the face moved nearer by 16 depth
+            // units (the shader compares the unrounded depth at each sample against the stored depth)
+            early_z.then(|| DepthStencilState {
+                format: TextureFormat::Depth24PlusStencil8,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(CompareFunction::GreaterEqual),
+                stencil: Default::default(),
+                bias: DepthBiasState { constant: 16, slope_scale: 0.0, clamp: 0.0 },
+            }),
         );
         let writeback = pipeline(
             "GS shadow writeback",
@@ -231,24 +257,10 @@ impl ShadowRov {
             "write_alpha",
             &[],
             ColorWrites::ALPHA,
+            None,
         );
-        let soft = soft_module.as_ref().map(|&(radius, ref module)| {
-            let compute = |entry| dev.create_compute_pipeline(&ComputePipelineDescriptor {
-                label: Some("GS soft shadow"),
-                layout: None,
-                module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-            Soft {
-                radius,
-                seed: compute("seed"),
-                factor: compute("factor"),
-                blur: compute("blur"),
-                writeback: pipeline("GS soft shadow writeback", None, module, "fullscreen", "write_alpha", &[], ColorWrites::ALPHA),
-            }
-        });
+        // built for scale 2 here (as before DRAW-3); render() rebuilds it for other scales
+        let soft = soft_native.map(|native| Soft::new(dev, wgsl_format, samples, native * 2));
         let validation_error = pollster::block_on(scope.pop());
         let internal_error = pollster::block_on(internal_scope.pop());
         let oom_error = pollster::block_on(oom_scope.pop());
@@ -256,13 +268,23 @@ impl ShadowRov {
             eprintln!("hw: ROV shadow {packed_format:?} unavailable: {error}");
             return None;
         }
+        let tw = [false, true].map(|on| dev.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some(if on { "GS shadow tween" } else { "GS shadow tween off" }),
+            contents: &[0u8; 80],
+            usage: BufferUsages::UNIFORM | if on { BufferUsages::COPY_DST } else { BufferUsages::empty() },
+        }));
         Some(Self {
+            tw,
             packed_format,
             seed,
             volume,
             writeback,
             soft,
+            soft_native,
+            wgsl_format,
+            samples,
             scratch: None,
+            early_z,
         })
     }
 
@@ -274,11 +296,26 @@ impl ShadowRov {
         vertices: &Buffer,
         draws: &[Draw],
         scale: u32,
+        tween_margin: Option<u32>,
     ) {
         let size = [target.w, target.h];
+        if let Some(native) = self.soft_native {
+            if self.soft.as_ref().is_none_or(|soft| soft.radius != native * scale) {
+                self.soft = Some(Soft::new(dev, self.wgsl_format, self.samples, native * scale));
+                // the soft writeback bind group belongs to the old pipeline's layout
+                self.scratch = None;
+            }
+        }
         let Some([mut left, mut top, mut right, mut bottom]) = shadow_bounds(draws, size, scale) else {
             return;
         };
+        // DL_TWEEN: the volumes are drawn moved; the bounds above are where they were (`margin`: render pixels)
+        if let Some(m) = tween_margin {
+            left = left.saturating_sub(m);
+            top = top.saturating_sub(m);
+            right = (right + m).min(size[0]);
+            bottom = (bottom + m).min(size[1]);
+        }
         // Soft mode spreads the attenuation by `radius`, so the seeded area grows by as much.
         if let Some(soft) = &self.soft {
             let pad = soft.radius + 1;
@@ -325,7 +362,7 @@ impl ShadowRov {
                     view_formats: &[],
                 })
                 .create_view(&Default::default());
-            let volume = dev.create_bind_group(&BindGroupDescriptor {
+            let volume_for = |tw: &Buffer| dev.create_bind_group(&BindGroupDescriptor {
                 label: Some("GS shadow volume bindings"),
                 layout: &self.volume.get_bind_group_layout(0),
                 entries: &[
@@ -341,8 +378,13 @@ impl ShadowRov {
                         binding: 2,
                         resource: BindingResource::TextureView(&touched),
                     },
+                    BindGroupEntry {
+                        binding: 3,
+                        resource: tw.as_entire_binding(),
+                    },
                 ],
             });
+            let (volume, volume_tw) = (volume_for(&self.tw[0]), volume_for(&self.tw[1]));
             let writeback = dev.create_bind_group(&BindGroupDescriptor {
                 label: Some("GS shadow writeback bindings"),
                 layout: &self.writeback.get_bind_group_layout(0),
@@ -390,6 +432,7 @@ impl ShadowRov {
                 touched,
                 depth: target.depth_only_view.clone(),
                 volume,
+                volume_tw,
                 writeback,
             });
         }
@@ -446,10 +489,11 @@ impl ShadowRov {
                         store: StoreOp::Store,
                     },
                 })],
+                depth_stencil_attachment: self.early_z.then(|| RenderPassDepthStencilAttachment { view: &target.depth_view, depth_ops: None, stencil_ops: None }),
                 ..Default::default()
             });
             pass.set_pipeline(&self.volume);
-            pass.set_bind_group(0, &scratch.volume, &[]);
+            pass.set_bind_group(0, if tween_margin.is_some() { &scratch.volume_tw } else { &scratch.volume }, &[]);
             pass.set_vertex_buffer(0, vertices.slice(..));
             let mut remaining = draws;
             while let Some((draw, rest)) = remaining.split_first() {
@@ -538,9 +582,46 @@ impl ShadowRov {
 }
 
 /// DL_SOFT_SHADOWS=1 turns on blurred shadow edges; DL_SOFT_SHADOW_RADIUS (native pixels, 1..8, default 2) sets the
-/// penumbra width. The ROV path renders at internal scale 2, so the radius in render pixels is twice that.
+/// penumbra width. The radius in render pixels is that times the render scale.
 fn soft_radius() -> Option<u32> {
     std::env::var("DL_SOFT_SHADOWS").ok().filter(|v| v == "1")?;
-    let native = std::env::var("DL_SOFT_SHADOW_RADIUS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(2).clamp(1, 8);
-    Some(native * 2)
+    Some(std::env::var("DL_SOFT_SHADOW_RADIUS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(2).clamp(1, 8))
+}
+
+impl Soft {
+    /// `radius` in render pixels.
+    fn new(dev: &Device, wgsl_format: &str, samples: u32, radius: u32) -> Self {
+        let module = dev.create_shader_module(ShaderModuleDescriptor {
+            label: Some("GS soft shadow"),
+            source: ShaderSource::Wgsl(Cow::Owned(include_str!("shadow_soft.wgsl")
+                .replace("texture_storage_2d<rgba32uint", &format!("texture_storage_2d<{wgsl_format}"))
+                .replace("const SAMPLES: u32 = 4u;", &format!("const SAMPLES: u32 = {samples}u;"))
+                .replace("const RADIUS: i32 = 4;", &format!("const RADIUS: i32 = {radius};")))),
+        });
+        let compute = |entry| dev.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some("GS soft shadow"),
+            layout: None,
+            module: &module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let writeback = dev.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("GS soft shadow writeback"),
+            layout: None,
+            vertex: VertexState { module: &module, entry_point: Some("fullscreen"), buffers: &[], compilation_options: Default::default() },
+            fragment: Some(FragmentState {
+                module: &module,
+                entry_point: Some("write_alpha"),
+                compilation_options: Default::default(),
+                targets: &[Some(ColorTargetState { format: TextureFormat::Rgba16Float, blend: None, write_mask: ColorWrites::ALPHA })],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: MultisampleState { count: samples, ..Default::default() },
+            multiview_mask: None,
+            cache: None,
+        });
+        Soft { radius, seed: compute("seed"), factor: compute("factor"), blur: compute("blur"), writeback }
+    }
 }

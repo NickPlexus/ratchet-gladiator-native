@@ -8611,6 +8611,1550 @@ pub fn f_453a08(c: &mut Cpu) {
     return;
 }
 
+pub fn f_450684_x(c: &mut Cpu) {
+    if c.hand(0x450684) { return; }
+    loop {
+        match c.pc {
+            0x450684 => {
+                'b: {
+                    if !c.poll(7) { if c.pc != 0x450684 || !c.slow(0x45069c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(18) as u32).wrapping_add(0xf0); match c.mem.drd32(a) { Some(v) => { c.f[12] = v; } None => { c.hw(0xc64c00f0, 0x450684, t + 1, 0x450688u32); if !c.go(6) { if !c.slow(0x45069c, 0x0) { return; } break 'b; } } }
+                    c.s(16, sx32((c.g(18) as u32).wrapping_add(0x10)));
+                    c.s(1, sx32(0x3dab0000));
+                    c.s(1, c.g(1) | 0x92a7);
+                    c.f[13] = c.g(1) as u32;
+                    c.s(31, 0x4506a0);
+                    c.s(17, c.g(16).wrapping_add(0u64));
+                    c.icount = t + 7; c.pc = 0x50b2c8; c.npc = 0x50b2cc;
+                }
+                c.call_dyn(0x50b2c8, 0x4506a0); continue;
+            }
+            0x4506a0 => {
+                'b: {
+                    if !c.poll(6) { if c.pc != 0x4506a0 || !c.slow(0x4506b4, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(18) as u32).wrapping_add(0xf4); match c.mem.drd32(a) { Some(v) => { c.f[12] = v; } None => { c.hw(0xc64c00f4, 0x4506a0, t + 1, 0x4506a4u32); if !c.go(5) { if !c.slow(0x4506b4, 0x0) { return; } break 'b; } } }
+                    c.s(1, sx32(0x3e680000));
+                    c.s(1, c.g(1) | 0x5697);
+                    c.f[13] = c.g(1) as u32;
+                    c.s(31, 0x4506b8);
+                    let a = (c.g(18) as u32).wrapping_add(0xf0); if !c.mem.dwr32(a, c.f[0]) { c.hw(0xe64000f0, 0x4506b4, t + 6, 0x50b2c8u32); }
+                    c.icount = t + 6; c.pc = 0x50b2c8; c.npc = 0x50b2cc;
+                }
+                c.call_dyn(0x50b2c8, 0x4506b8); continue;
+            }
+            0x4506b8 => {
+                'b: {
+                    if !c.poll(5) { if c.pc != 0x4506b8 || !c.slow(0x4506c8, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(18) as u32).wrapping_add(0xf4); if !c.mem.dwr32(a, c.f[0]) { c.hw(0xe64000f4, 0x4506b8, t + 1, 0x4506bcu32); if !c.go(4) { if !c.slow(0x4506c8, 0x0) { return; } break 'b; } }
+                    c.s(4, c.g(16).wrapping_add(0u64));
+                    c.s(5, sx32((c.g(29) as u32).wrapping_add(0x60)));
+                    c.s(31, 0x4506cc);
+                    c.s(6, 0u64.wrapping_add(0u64));
+                    c.icount = t + 5; c.pc = 0x5e55e0; c.npc = 0x5e55e4;
+                }
+                c.call_dyn(0x5e55e0, 0x4506cc); continue;
+            }
+            0x4506cc => {
+                'b: {
+                    if !c.poll(17) { if c.pc != 0x4506cc || !c.slow(0x45070c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(2, sx32((c.g(18) as u32).wrapping_add(0xc0)));
+                    let v = c.fmac(MAX, c.vf[0], [c.vf[0][3]; 4]); c.vu_out(1, v, 0xf, false);
+                    let a = (c.g(2) as u32).wrapping_add(0x20); match c.mem.drd128(a & !15) { Some(v) => { c.vf[2] = w4(v); } None => { c.hw(0xd8420020, 0x4506d4, t + 3, 0x4506d8u32); if !c.go(14) { if !c.slow(0x45070c, 0x0) { return; } break 'b; } } }
+                    c.s(8, c.g(2).wrapping_add(0u64));
+                    let v = c.fmac(MUL, c.vf[2], c.vf[2]); c.vu_out(3, v, 0xf, true);
+                    let a = (c.g(29) as u32).wrapping_add(0xc0); if !c.mem.dwr128(a & !15, uw4(c.vf[1])) { c.hw(0xfba100c0, 0x4506e0, t + 6, 0x4506e4u32); if !c.go(11) { if !c.slow(0x45070c, 0x0) { return; } break 'b; } }
+                    let v = c.fmac(ADD, c.vf[3], [c.vf[3][1]; 4]); c.vu_out(32, v, 0x8, true);
+                    c.s(3, sx32((c.g(29) as u32).wrapping_add(0x70)));
+                    let v = c.fmac(MADD, c.vf[1], [c.vf[3][2]; 4]); c.vu_out(1, v, 0x8, true);
+                    let a = (c.g(29) as u32).wrapping_add(0x70); if !c.mem.dwr128(a & !15, uw4(c.vf[2])) { c.hw(0xfba20070, 0x4506f0, t + 10, 0x4506f4u32); if !c.go(7) { if !c.slow(0x45070c, 0x0) { return; } break 'b; } }
+                    c.r[2] = uw4(c.vf[1]);
+                    let a = (c.g(29) as u32).wrapping_add(0x40); if !c.mem.dwr128(a & !15, uw4(c.vf[1])) { c.hw(0xfba10040, 0x4506f8, t + 12, 0x4506fcu32); if !c.go(5) { if !c.slow(0x45070c, 0x0) { return; } break 'b; } }
+                    c.vu_special2(0x4a6103be, 0x450704);
+                    let b = c.g(2) == 0u64;
+                    
+                    c.icount = t + 17; let nx = if b { 0x450724u32 } else { 0x450710u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450710 => {
+                'b: {
+                    if !c.poll(5) { if c.pc != 0x450710 || !c.slow(0x450720, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.vu_special2(0x4a0003bf, 0x450710);
+                    let a = (c.g(3) as u32).wrapping_add(0x0); match c.mem.drd128(a & !15) { Some(v) => { c.vf[1] = w4(v); } None => { c.hw(0xd8610000, 0x450714, t + 2, 0x450718u32); if !c.go(3) { if !c.slow(0x450720, 0x0) { return; } break 'b; } } }
+                    let v = c.fmac(MUL, c.vf[1], [c.vi[22]; 4]); c.vu_out(1, v, 0xe, true);
+                    let b = 0u64 == 0u64;
+                    let a = (c.g(3) as u32).wrapping_add(0x0); if !c.mem.dwr128(a & !15, uw4(c.vf[1])) { c.hw(0xf8610000, 0x450720, t + 5, (if b { 0x450730u32 } else { 0x450724u32 })); }
+                    c.icount = t + 5; let nx = if b { 0x450730u32 } else { 0x450724u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450724 => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x450724 || !c.slow(0x45072c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let v = c.fmac(SUB, c.vf[0], c.vf[0]); c.vu_out(1, v, 0xe, true);
+                    let a = (c.g(29) as u32).wrapping_add(0x70); if !c.mem.dwr128(a & !15, uw4(c.vf[1])) { c.hw(0xfba10070, 0x450728, t + 2, 0x45072cu32); if !c.go(1) { if !c.slow(0x45072c, 0x0) { return; } break 'b; } }
+                    let a = (c.g(29) as u32).wrapping_add(0x50); if !c.mem.dwr128(a & !15, uw4(c.vf[1])) { c.hw(0xfba10050, 0x45072c, t + 3, 0x450730u32); }
+                    c.icount = t + 3; c.pc = 0x450730; c.npc = 0x450734;
+                }
+                continue;
+            }
+            0x450730 => {
+                'b: {
+                    if !c.poll(68) { if c.pc != 0x450730 || !c.slow(0x45083c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(29) as u32).wrapping_add(0x70); match c.mem.drd128(a & !15) { Some(v) => { c.vf[2] = w4(v); } None => { c.hw(0xdba20070, 0x450730, t + 1, 0x450734u32); if !c.go(67) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } } }
+                    c.s(4, sx32((c.g(29) as u32).wrapping_add(0x10)));
+                    let a = (c.g(29) as u32).wrapping_add(0x60); match c.mem.drd128(a & !15) { Some(v) => { c.vf[3] = w4(v); } None => { c.hw(0xdba30060, 0x450738, t + 3, 0x45073cu32); if !c.go(65) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } } }
+                    c.s(6, 0u64.wrapping_add(0u64));
+                    let v = c.fmac(MUL, c.vf[2], c.vf[3]); c.vu_out(1, v, 0xf, true);
+                    c.vu_special2(0x4bc21afe, 0x450744);
+                    let a = (c.g(29) as u32).wrapping_add(0xc0); match c.mem.drd128(a & !15) { Some(v) => { c.vf[4] = w4(v); } None => { c.hw(0xdba400c0, 0x450748, t + 7, 0x45074cu32); if !c.go(61) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } } }
+                    let v = c.fmac(ADD, c.vf[1], [c.vf[1][1]; 4]); c.vu_out(32, v, 0x8, true);
+                    let v = c.fmac(MADD, c.vf[4], [c.vf[1][2]; 4]); c.vu_out(1, v, 0x8, true);
+                    c.s(1, sx32(0x3f000000));
+                    c.f[1] = c.g(1) as u32;
+                    c.r[2] = uw4(c.vf[1]);
+                    c.f[0] = c.g(2) as u32;
+                    let a = (c.g(18) as u32).wrapping_add(0xc0); match c.mem.drd128(a & !15) { Some(v) => { c.vf[4] = w4(v); } None => { c.hw(0xda4400c0, 0x450764, t + 14, 0x450768u32); if !c.go(54) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } } }
+                    c.f[0] = fpu::mul(c.f[0], c.f[1]);
+                    let a = (c.g(29) as u32).wrapping_add(0x40); if !c.mem.dwr128(a & !15, uw4(c.vf[1])) { c.hw(0xfba10040, 0x45076c, t + 16, 0x450770u32); if !c.go(52) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } }
+                    c.s(3, sx32(c.f[0]));
+                    c.s(7, 0u64.wrapping_add(0u64));
+                    c.vf[15] = w4(c.r[3]);
+                    c.vu_special1(0x4a006338, 0x45077c);
+                    c.r[3] = uw4(c.vf[15]);
+                    let a = (c.g(8) as u32).wrapping_add(0x10); match c.mem.drd128(a & !15) { Some(v) => { c.vf[5] = w4(v); } None => { c.hw(0xd9050010, 0x450784, t + 22, 0x450788u32); if !c.go(46) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } } }
+                    c.mmi(0x700317c9, 0x450788, 0, 3, 2, 31);
+                    c.f[1] = c.g(3) as u32;
+                    c.f[0] = c.g(2) as u32;
+                    c.vu_special1(0x4bc310ae, 0x450794);
+                    c.s(2, sx32(c.f[1]));
+                    c.s(3, c.g(2).wrapping_add(0u64));
+                    c.s(9, sx32(c.f[0]));
+                    c.s(2, c.g(9) << 32);
+                    c.vf[1] = w4(c.r[3]);
+                    c.mmi(0x70401389, 0x4507ac, 2, 0, 2, 14);
+                    let v = c.fmac(MUL, c.vf[2], [c.vf[1][0]; 4]); c.vu_out(2, v, 0xe, true);
+                    c.vf[1] = w4(c.r[2]);
+                    c.vu_special2(0x4a220b3c, 0x4507b8);
+                    let a = (c.g(8) as u32).wrapping_add(0x20); match c.mem.drd128(a & !15) { Some(v) => { c.vf[6] = w4(v); } None => { c.hw(0xd9060020, 0x4507bc, t + 36, 0x4507c0u32); if !c.go(32) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } } }
+                    c.vu_special2(0x4bef133c, 0x4507c0);
+                    let a = (c.g(29) as u32).wrapping_add(0x40); if !c.mem.dwr32(a, c.f[1]) { c.hw(0xe7a10040, 0x4507c4, t + 38, 0x4507c8u32); if !c.go(30) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } }
+                    c.vu_special1(0x4a006978, 0x4507c8);
+                    c.vu_special2(0x4a0002ff, 0x4507cc);
+                    let a = (c.g(29) as u32).wrapping_add(0x44); if !c.mem.dwr32(a, c.f[0]) { c.hw(0xe7a00044, 0x4507d0, t + 41, 0x4507d4u32); if !c.go(27) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } }
+                    let a = (c.g(29) as u32).wrapping_add(0x10); if !c.mem.dwr128(a & !15, uw4(c.vf[27])) { c.hw(0xfbbb0010, 0x4507d4, t + 42, 0x4507d8u32); if !c.go(26) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } }
+                    let a = (c.g(4) as u32).wrapping_add(0x20); if !c.mem.dwr128(a & !15, uw4(c.vf[29])) { c.hw(0xf89d0020, 0x4507d8, t + 43, 0x4507dcu32); if !c.go(25) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } }
+                    let a = (c.g(4) as u32).wrapping_add(0x10); if !c.mem.dwr128(a & !15, uw4(c.vf[28])) { c.hw(0xf89c0010, 0x4507dc, t + 44, 0x4507e0u32); if !c.go(24) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } }
+                    let a = (c.g(29) as u32).wrapping_add(0x10); match c.mem.drd128(a & !15) { Some(v) => { c.vf[1] = w4(v); } None => { c.hw(0xdba10010, 0x4507e0, t + 45, 0x4507e4u32); if !c.go(23) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } } }
+                    let v = c.fmac(MUL, c.vf[1], [c.vf[4][0]; 4]); c.vu_out(32, v, 0xf, true);
+                    let v = c.fmac(MADD, c.vf[28], [c.vf[4][1]; 4]); c.vu_out(32, v, 0xf, true);
+                    let v = c.fmac(MADD, c.vf[29], [c.vf[4][2]; 4]); c.vu_out(2, v, 0xf, true);
+                    let v = c.fmac(MUL, c.vf[1], [c.vf[5][0]; 4]); c.vu_out(32, v, 0xf, true);
+                    let a = (c.g(18) as u32).wrapping_add(0xc0); if !c.mem.dwr128(a & !15, uw4(c.vf[2])) { c.hw(0xfa4200c0, 0x4507f4, t + 50, 0x4507f8u32); if !c.go(18) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } }
+                    let v = c.fmac(MADD, c.vf[28], [c.vf[5][1]; 4]); c.vu_out(32, v, 0xf, true);
+                    let v = c.fmac(MADD, c.vf[29], [c.vf[5][2]; 4]); c.vu_out(2, v, 0xf, true);
+                    let v = c.fmac(MUL, c.vf[1], [c.vf[6][0]; 4]); c.vu_out(32, v, 0xf, true);
+                    let a = (c.g(8) as u32).wrapping_add(0x10); if !c.mem.dwr128(a & !15, uw4(c.vf[2])) { c.hw(0xf9020010, 0x450804, t + 54, 0x450808u32); if !c.go(14) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } }
+                    let v = c.fmac(MADD, c.vf[28], [c.vf[6][1]; 4]); c.vu_out(32, v, 0xf, true);
+                    let v = c.fmac(MADD, c.vf[29], [c.vf[6][2]; 4]); c.vu_out(1, v, 0xf, true);
+                    let a = (c.g(8) as u32).wrapping_add(0x20); if !c.mem.dwr128(a & !15, uw4(c.vf[1])) { c.hw(0xf9010020, 0x450810, t + 57, 0x450814u32); if !c.go(11) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } }
+                    let a = (c.g(18) as u32).wrapping_add(0xac); match c.mem.drd32(a) { Some(v) => { c.s(3, sx32(v)); } None => { c.hw(0x8e4300ac, 0x450814, t + 58, 0x450818u32); if !c.go(10) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } } }
+                    let a = (c.g(18) as u32).wrapping_add(0x10); match c.mem.drd128(a & !15) { Some(v) => { c.r[2] = v; } None => { c.hw(0x7a420010, 0x450818, t + 59, 0x45081cu32); if !c.go(9) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } } }
+                    let a = (c.g(3) as u32).wrapping_add(0x40); match c.mem.drd128(a & !15) { Some(v) => { c.vf[2] = w4(v); } None => { c.hw(0xd8620040, 0x45081c, t + 60, 0x450820u32); if !c.go(8) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } } }
+                    c.s(16, sx32((c.g(3) as u32).wrapping_add(0x40)));
+                    let a = (c.g(3) as u32).wrapping_add(0x50); if !c.mem.dwr128(a & !15, c.r[2]) { c.hw(0x7c620050, 0x450824, t + 62, 0x450828u32); if !c.go(6) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } }
+                    c.s(5, c.g(16).wrapping_add(0u64));
+                    let a = (c.g(18) as u32).wrapping_add(0x10); match c.mem.drd128(a & !15) { Some(v) => { c.vf[1] = w4(v); } None => { c.hw(0xda410010, 0x45082c, t + 64, 0x450830u32); if !c.go(4) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } } }
+                    let v = c.fmac(ADD, c.vf[1], c.vf[2]); c.vu_out(1, v, 0xe, true);
+                    let a = (c.g(18) as u32).wrapping_add(0x10); if !c.mem.dwr128(a & !15, uw4(c.vf[1])) { c.hw(0xfa410010, 0x450834, t + 66, 0x450838u32); if !c.go(2) { if !c.slow(0x45083c, 0x0) { return; } break 'b; } }
+                    c.s(31, 0x450840);
+                    let a = (c.g(3) as u32).wrapping_add(0x7c); match c.mem.drd16(a) { Some(v) => { c.s(4, v as i16 as i64 as u64); } None => { c.hw(0x8464007c, 0x45083c, t + 68, 0x5e61a8u32); } }
+                    c.icount = t + 68; c.pc = 0x5e61a8; c.npc = 0x5e61ac;
+                }
+                c.call_dyn(0x5e61a8, 0x450840); continue;
+            }
+            0x450840 => {
+                'b: {
+                    if !c.poll(6) { if c.pc != 0x450840 || !c.slow(0x450854, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(1, sx32(0x3b9d0000));
+                    c.s(1, c.g(1) | 0x4952);
+                    c.f[12] = c.g(1) as u32;
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.s(31, 0x450858);
+                    c.s(5, c.g(16).wrapping_add(0u64));
+                    c.icount = t + 6; c.pc = 0x5e5580; c.npc = 0x5e5584;
+                }
+                c.call_dyn(0x5e5580, 0x450858); continue;
+            }
+            0x450858 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450858 || !c.slow(0x45085c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(31, 0x450860);
+                    c.s(4, 0u64.wrapping_add(0u64));
+                    c.icount = t + 2; c.pc = 0x5ea6d8; c.npc = 0x5ea6dc;
+                }
+                c.call_dyn(0x5ea6d8, 0x450860); continue;
+            }
+            0x450860 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450860 || !c.slow(0x450864, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = c.g(2) == 0u64;
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.icount = t + 2; let nx = if b { 0x450874u32 } else { 0x450868u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450868 => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x450868 || !c.slow(0x450870, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(5, c.g(17).wrapping_add(0u64));
+                    c.s(31, 0x450874);
+                    c.s(6, 0u64.wrapping_add(0u64));
+                    c.icount = t + 3; c.pc = 0x5e9cb0; c.npc = 0x5e9cb4;
+                }
+                c.call_dyn(0x5e9cb0, 0x450874); continue;
+            }
+            0x450874 => {
+                'b: {
+                    if !c.poll(5) { if c.pc != 0x450874 || !c.slow(0x450884, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.f[12] = 0u64 as u32;
+                    c.s(1, sx32(0x3f800000));
+                    c.f[13] = c.g(1) as u32;
+                    c.s(31, 0x450888);
+                    c.s(4, c.g(18).wrapping_add(0u64));
+                    c.icount = t + 5; c.pc = 0x44fab0; c.npc = 0x44fab4;
+                }
+                c.call_dyn(0x44fab0, 0x450888); continue;
+            }
+            0x450888 => {
+                'b: {
+                    if !c.poll(23) { if c.pc != 0x450888 || !c.slow(0x4508e0, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(2, sx32(0x3dcc0000));
+                    c.s(2, c.g(2) | 0xcccd);
+                    let a = (c.g(19) as u32).wrapping_add(0x40); match c.mem.drd128(a & !15) { Some(v) => { c.vf[1] = w4(v); } None => { c.hw(0xda610040, 0x450890, t + 3, 0x450894u32); if !c.go(20) { if !c.slow(0x4508e0, 0x0) { return; } break 'b; } } }
+                    c.vf[4] = w4(c.r[2]);
+                    c.s(3, sx32(0x220000));
+                    let a = (c.g(3) as u32).wrapping_add(0xffffe6f8); match c.mem.drd32(a) { Some(v) => { c.s(3, sx32(v)); } None => { c.hw(0x8c63e6f8, 0x45089c, t + 6, 0x4508a0u32); if !c.go(17) { if !c.slow(0x4508e0, 0x0) { return; } break 'b; } } }
+                    let a = (c.g(19) as u32).wrapping_add(0x50); match c.mem.drd128(a & !15) { Some(v) => { c.vf[2] = w4(v); } None => { c.hw(0xda620050, 0x4508a0, t + 7, 0x4508a4u32); if !c.go(16) { if !c.slow(0x4508e0, 0x0) { return; } break 'b; } } }
+                    let v = c.fmac(MUL, c.vf[1], [c.vf[4][0]; 4]); c.vu_out(1, v, 0xe, true);
+                    let a = (c.g(18) as u32).wrapping_add(0x10); match c.mem.drd128(a & !15) { Some(v) => { c.vf[3] = w4(v); } None => { c.hw(0xda430010, 0x4508a8, t + 9, 0x4508acu32); if !c.go(14) { if !c.slow(0x4508e0, 0x0) { return; } break 'b; } } }
+                    let v = c.fmac(SUB, c.vf[2], c.vf[1]); c.vu_out(2, v, 0xe, true);
+                    let a = (c.g(29) as u32).wrapping_add(0x80); if !c.mem.dwr128(a & !15, uw4(c.vf[2])) { c.hw(0xfba20080, 0x4508b0, t + 11, 0x4508b4u32); if !c.go(12) { if !c.slow(0x4508e0, 0x0) { return; } break 'b; } }
+                    c.s(4, sx32((c.g(29) as u32).wrapping_add(0x80)));
+                    c.s(5, sx32((c.g(29) as u32).wrapping_add(0x90)));
+                    c.s(6, 0u64.wrapping_add(0u64));
+                    c.s(7, c.g(18).wrapping_add(0u64));
+                    c.s(8, 0u64.wrapping_add(0u64));
+                    let a = (c.g(19) as u32).wrapping_add(0x40); match c.mem.drd128(a & !15) { Some(v) => { c.vf[1] = w4(v); } None => { c.hw(0xda610040, 0x4508c8, t + 17, 0x4508ccu32); if !c.go(6) { if !c.slow(0x4508e0, 0x0) { return; } break 'b; } } }
+                    let v = c.fmac(MUL, c.vf[1], [c.vf[4][0]; 4]); c.vu_out(1, v, 0xe, true);
+                    let v = c.fmac(ADD, c.vf[3], c.vf[1]); c.vu_out(3, v, 0xe, true);
+                    let a = (c.g(29) as u32).wrapping_add(0x90); if !c.mem.dwr128(a & !15, uw4(c.vf[3])) { c.hw(0xfba30090, 0x4508d4, t + 20, 0x4508d8u32); if !c.go(3) { if !c.slow(0x4508e0, 0x0) { return; } break 'b; } }
+                    let a = (c.g(3) as u32).wrapping_add(0x2ef0); match c.mem.drd32(a) { Some(v) => { c.s(2, sx32(v)); } None => { c.hw(0x8c622ef0, 0x4508d8, t + 21, 0x4508dcu32); if !c.go(2) { if !c.slow(0x4508e0, 0x0) { return; } break 'b; } } }
+                    c.s(31, 0x4508e4);
+                    let a = (c.g(2) as u32).wrapping_add(0x98); if !c.mem.dwr32(a, 0u64 as u32) { c.hw(0xac400098, 0x4508e0, t + 23, 0x4eb630u32); }
+                    c.icount = t + 23; c.pc = 0x4eb630; c.npc = 0x4eb634;
+                }
+                c.call_dyn(0x4eb630, 0x4508e4); continue;
+            }
+            0x4508e4 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x4508e4 || !c.slow(0x4508e8, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = c.g(2) == 0u64;
+                    c.s(2, sx32(0x240000));
+                    c.icount = t + 2; let nx = if b { 0x4509bcu32 } else { 0x4508ecu32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x4508ec => {
+                'b: {
+                    if !c.poll(5) { if c.pc != 0x4508ec || !c.slow(0x4508fc, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(5, c.g(2).wrapping_add(0u64));
+                    c.s(2, sx32((c.g(2) as u32).wrapping_add(0xffffee80)));
+                    let a = (c.g(2) as u32).wrapping_add(0x18); match c.mem.drd32(a) { Some(v) => { c.s(2, sx32(v)); } None => { c.hw(0x8c420018, 0x4508f4, t + 3, 0x4508f8u32); if !c.go(2) { if !c.slow(0x4508fc, 0x0) { return; } break 'b; } } }
+                    let b = c.g(2) == 0u64;
+                    c.s(4, 0u64.wrapping_add(0u64));
+                    c.icount = t + 5; let nx = if b { 0x45092cu32 } else { 0x450900u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450900 => {
+                'b: {
+                    if !c.poll(4) { if c.pc != 0x450900 || !c.slow(0x45090c, 0x450908) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(2) as u32).wrapping_add(0xbc); match c.mem.drd16(a) { Some(v) => { c.s(3, v as i16 as i64 as u64); } None => { c.hw(0x844300bc, 0x450900, t + 1, 0x450904u32); if !c.go(3) { if !c.slow(0x45090c, 0x450908) { return; } break 'b; } } }
+                    c.s(2, sx32(0u32.wrapping_add(0x1865)));
+                    let b = c.g(3) == c.g(2);
+                    if b { c.s(4, sx32(0u32.wrapping_add(0x1))); c.icount = t + 4; c.pc = 0x45092c; c.npc = 0x450930; } else { c.icount = t + 3; c.pc = 0x450910; c.npc = 0x450914; }
+                }
+                continue;
+            }
+            0x450910 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450910 || !c.slow(0x450914, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = c.g(3) == 0u64;
+                    c.s(2, sx32(0u32.wrapping_add(0x1885)));
+                    c.icount = t + 2; let nx = if b { 0x450928u32 } else { 0x450918u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450918 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450918 || !c.slow(0x45091c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = c.g(3) == c.g(2);
+                    c.s(2, sx32(0u32.wrapping_add(0xc5d)));
+                    c.icount = t + 2; let nx = if b { 0x450928u32 } else { 0x450920u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450920 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450920 || !c.slow(0x450924, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = c.g(3) != c.g(2);
+                    c.s(2, c.g(4) & 0xff);
+                    c.icount = t + 2; let nx = if b { 0x450930u32 } else { 0x450928u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450928 => {
+                'b: {
+                    if !c.poll(1) { if c.pc != 0x450928 || !c.slow(0x450928, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(4, sx32(0u32.wrapping_add(0x1)));
+                    c.icount = t + 1; c.pc = 0x45092c; c.npc = 0x450930;
+                }
+                continue;
+            }
+            0x45092c => {
+                'b: {
+                    if !c.poll(1) { if c.pc != 0x45092c || !c.slow(0x45092c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(2, c.g(4) & 0xff);
+                    c.icount = t + 1; c.pc = 0x450930; c.npc = 0x450934;
+                }
+                continue;
+            }
+            0x450930 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450930 || !c.slow(0x450934, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = c.g(2) == 0u64;
+                    c.s(4, c.g(18).wrapping_add(0u64));
+                    c.icount = t + 2; let nx = if b { 0x45094cu32 } else { 0x450938u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450938 => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x450938 || !c.slow(0x450940, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(5, 0u64.wrapping_add(0u64));
+                    c.s(31, 0x450944);
+                    c.s(6, sx32(0u32.wrapping_add(0xffffffff)));
+                    c.icount = t + 3; c.pc = 0x540b08; c.npc = 0x540b0c;
+                }
+                c.call_dyn(0x540b08, 0x450944); continue;
+            }
+            0x450944 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450944 || !c.slow(0x450948, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = 0u64 == 0u64;
+                    let a = (c.g(28) as u32).wrapping_add(0xffff8cf9); match c.mem.drd32(a) { Some(v) => { c.s(3, sx32(v)); } None => { c.hw(0x8f838cf9, 0x450948, t + 2, (if b { 0x4509c4u32 } else { 0x45094cu32 })); } }
+                    c.icount = t + 2; let nx = if b { 0x4509c4u32 } else { 0x45094cu32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x45094c => {
+                'b: {
+                    if !c.poll(4) { if c.pc != 0x45094c || !c.slow(0x450958, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(16, sx32((c.g(5) as u32).wrapping_add(0xffffee80)));
+                    let a = (c.g(16) as u32).wrapping_add(0x18); match c.mem.drd32(a) { Some(v) => { c.s(4, sx32(v)); } None => { c.hw(0x8e040018, 0x450950, t + 2, 0x450954u32); if !c.go(2) { if !c.slow(0x450958, 0x0) { return; } break 'b; } } }
+                    let b = c.g(4) == 0u64;
+                    c.s(2, 0u64.wrapping_add(0u64));
+                    c.icount = t + 4; let nx = if b { 0x450968u32 } else { 0x45095cu32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x45095c => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x45095c || !c.slow(0x450960, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(31, 0x450964);
+                    
+                    c.icount = t + 2; c.pc = 0x545dc0; c.npc = 0x545dc4;
+                }
+                c.call_dyn(0x545dc0, 0x450964); continue;
+            }
+            0x450964 => {
+                'b: {
+                    if !c.poll(1) { if c.pc != 0x450964 || !c.slow(0x450964, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(2, (c.g(2) < 0x1u64) as u64);
+                    c.icount = t + 1; c.pc = 0x450968; c.npc = 0x45096c;
+                }
+                continue;
+            }
+            0x450968 => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x450968 || !c.slow(0x450970, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(2, c.g(2) & 0xff);
+                    let b = c.g(2) == 0u64;
+                    c.s(4, c.g(18).wrapping_add(0u64));
+                    c.icount = t + 3; let nx = if b { 0x450990u32 } else { 0x450974u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450974 => {
+                'b: {
+                    if !c.poll(5) { if c.pc != 0x450974 || !c.slow(0x450984, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(16) as u32).wrapping_add(0x18); match c.mem.drd32(a) { Some(v) => { c.s(2, sx32(v)); } None => { c.hw(0x8e020018, 0x450974, t + 1, 0x450978u32); if !c.go(4) { if !c.slow(0x450984, 0x0) { return; } break 'b; } } }
+                    c.s(5, sx32(0u32.wrapping_add(0x2)));
+                    c.s(6, sx32(0u32.wrapping_add(0xffffffff)));
+                    c.s(31, 0x450988);
+                    let a = (c.g(19) as u32).wrapping_add(0x30); if !c.mem.dwr32(a, c.g(2) as u32) { c.hw(0xae620030, 0x450984, t + 5, 0x540b08u32); }
+                    c.icount = t + 5; c.pc = 0x540b08; c.npc = 0x540b0c;
+                }
+                c.call_dyn(0x540b08, 0x450988); continue;
+            }
+            0x450988 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450988 || !c.slow(0x45098c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = 0u64 == 0u64;
+                    let a = (c.g(28) as u32).wrapping_add(0xffff8cf9); match c.mem.drd32(a) { Some(v) => { c.s(3, sx32(v)); } None => { c.hw(0x8f838cf9, 0x45098c, t + 2, (if b { 0x4509c4u32 } else { 0x450990u32 })); } }
+                    c.icount = t + 2; let nx = if b { 0x4509c4u32 } else { 0x450990u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450990 => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x450990 || !c.slow(0x450998, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(5, sx32(0u32.wrapping_add(0x1)));
+                    c.s(31, 0x45099c);
+                    c.s(6, sx32(0u32.wrapping_add(0xffffffff)));
+                    c.icount = t + 3; c.pc = 0x540b08; c.npc = 0x540b0c;
+                }
+                c.call_dyn(0x540b08, 0x45099c); continue;
+            }
+            0x45099c => {
+                'b: {
+                    if !c.poll(7) { if c.pc != 0x45099c || !c.slow(0x4509b4, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(3, sx32(0u32.wrapping_add(0x8)));
+                    let a = (c.g(19) as u32).wrapping_add(0x40); match c.mem.drd128(a & !15) { Some(v) => { c.r[4] = v; } None => { c.hw(0x7a640040, 0x4509a0, t + 2, 0x4509a4u32); if !c.go(5) { if !c.slow(0x4509b4, 0x0) { return; } break 'b; } } }
+                    let a = (c.g(19) as u32).wrapping_add(0x62); if !c.mem.dwr16(a, c.g(3) as u16) { c.hw(0xa6630062, 0x4509a4, t + 3, 0x4509a8u32); if !c.go(4) { if !c.slow(0x4509b4, 0x0) { return; } break 'b; } }
+                    let a = (c.g(16) as u32).wrapping_add(0x40); match c.mem.drd128(a & !15) { Some(v) => { c.r[2] = v; } None => { c.hw(0x7a020040, 0x4509a8, t + 4, 0x4509acu32); if !c.go(3) { if !c.slow(0x4509b4, 0x0) { return; } break 'b; } } }
+                    c.mmi(0x70022ca9, 0x4509ac, 0, 2, 5, 18);
+                    c.s(31, 0x4509b8);
+                    let a = (c.g(19) as u32).wrapping_add(0x10); if !c.mem.dwr128(a & !15, c.r[2]) { c.hw(0x7e620010, 0x4509b4, t + 7, 0x601160u32); }
+                    c.icount = t + 7; c.pc = 0x601160; c.npc = 0x601164;
+                }
+                c.call_dyn(0x601160, 0x4509b8); continue;
+            }
+            0x4509b8 => {
+                'b: {
+                    if !c.poll(1) { if c.pc != 0x4509b8 || !c.slow(0x4509b8, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(19) as u32).wrapping_add(0x40); if !c.mem.dwr128(a & !15, c.r[2]) { c.hw(0x7e620040, 0x4509b8, t + 1, 0x4509bcu32); }
+                    c.icount = t + 1; c.pc = 0x4509bc; c.npc = 0x4509c0;
+                }
+                continue;
+            }
+            0x4509bc => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x4509bc || !c.slow(0x4509c0, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(3, sx32(0x220000));
+                    let a = (c.g(3) as u32).wrapping_add(0xffffe6f8); match c.mem.drd32(a) { Some(v) => { c.s(3, sx32(v)); } None => { c.hw(0x8c63e6f8, 0x4509c0, t + 2, 0x4509c4u32); } }
+                    c.icount = t + 2; c.pc = 0x4509c4; c.npc = 0x4509c8;
+                }
+                continue;
+            }
+            0x4509c4 => {
+                'b: {
+                    if !c.poll(12) { if c.pc != 0x4509c4 || !c.slow(0x4509f0, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.s(1, sx32(0x3fc00000));
+                    c.f[12] = c.g(1) as u32;
+                    c.s(5, 0u64.wrapping_add(0u64));
+                    let a = (c.g(3) as u32).wrapping_add(0x2ef0); match c.mem.drd32(a) { Some(v) => { c.s(6, sx32(v)); } None => { c.hw(0x8c662ef0, 0x4509d4, t + 5, 0x4509d8u32); if !c.go(7) { if !c.slow(0x4509f0, 0x0) { return; } break 'b; } } }
+                    let a = (c.g(6) as u32).wrapping_add(0x24); match c.mem.drd32(a) { Some(v) => { c.s(2, sx32(v)); } None => { c.hw(0x8cc20024, 0x4509d8, t + 6, 0x4509dcu32); if !c.go(6) { if !c.slow(0x4509f0, 0x0) { return; } break 'b; } } }
+                    let a = (c.g(2) as u32).wrapping_add(0x10); match c.mem.drd32(a) { Some(v) => { c.s(3, sx32(v)); } None => { c.hw(0x8c430010, 0x4509dc, t + 7, 0x4509e0u32); if !c.go(5) { if !c.slow(0x4509f0, 0x0) { return; } break 'b; } } }
+                    let a = (c.g(6) as u32).wrapping_add(0x98); if !c.mem.dwr32(a, c.g(3) as u32) { c.hw(0xacc30098, 0x4509e0, t + 8, 0x4509e4u32); if !c.go(4) { if !c.slow(0x4509f0, 0x0) { return; } break 'b; } }
+                    c.s(2, sx32(0x220000));
+                    let a = (c.g(2) as u32).wrapping_add(0xffffe6f8); match c.mem.drd32(a) { Some(v) => { c.s(2, sx32(v)); } None => { c.hw(0x8c42e6f8, 0x4509e8, t + 10, 0x4509ecu32); if !c.go(2) { if !c.slow(0x4509f0, 0x0) { return; } break 'b; } } }
+                    c.s(31, 0x4509f4);
+                    let a = (c.g(2) as u32).wrapping_add(0x2ef0); match c.mem.drd32(a) { Some(v) => { c.s(6, sx32(v)); } None => { c.hw(0x8c462ef0, 0x4509f0, t + 12, 0x4ec648u32); } }
+                    c.icount = t + 12; c.pc = 0x4ec648; c.npc = 0x4ec64c;
+                }
+                c.call_dyn(0x4ec648, 0x4509f4); continue;
+            }
+            0x4509f4 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x4509f4 || !c.slow(0x4509f8, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = c.g(2) == 0u64;
+                    c.s(2, sx32(0x240000));
+                    c.icount = t + 2; let nx = if b { 0x450a6cu32 } else { 0x4509fcu32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x4509fc => {
+                'b: {
+                    if !c.poll(4) { if c.pc != 0x4509fc || !c.slow(0x450a08, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(16, sx32((c.g(2) as u32).wrapping_add(0xffffee80)));
+                    let a = (c.g(16) as u32).wrapping_add(0x18); match c.mem.drd32(a) { Some(v) => { c.s(4, sx32(v)); } None => { c.hw(0x8e040018, 0x450a00, t + 2, 0x450a04u32); if !c.go(2) { if !c.slow(0x450a08, 0x0) { return; } break 'b; } } }
+                    let b = c.g(4) == 0u64;
+                    c.s(5, sx32((c.g(29) as u32).wrapping_add(0xa0)));
+                    c.icount = t + 4; let nx = if b { 0x450a70u32 } else { 0x450a0cu32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450a0c => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450a0c || !c.slow(0x450a10, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(31, 0x450a14);
+                    
+                    c.icount = t + 2; c.pc = 0x545dc0; c.npc = 0x545dc4;
+                }
+                c.call_dyn(0x545dc0, 0x450a14); continue;
+            }
+            0x450a14 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450a14 || !c.slow(0x450a18, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = c.g(2) != 0u64;
+                    c.s(5, sx32((c.g(29) as u32).wrapping_add(0xa0)));
+                    c.icount = t + 2; let nx = if b { 0x450a70u32 } else { 0x450a1cu32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450a1c => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x450a1c || !c.slow(0x450a24, 0x450a20) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(16) as u32).wrapping_add(0x18); match c.mem.drd32(a) { Some(v) => { c.s(4, sx32(v)); } None => { c.hw(0x8e040018, 0x450a1c, t + 1, 0x450a20u32); if !c.go(2) { if !c.slow(0x450a24, 0x450a20) { return; } break 'b; } } }
+                    let b = c.g(4) == 0u64;
+                    if b { c.s(4, c.g(17).wrapping_add(0u64)); c.icount = t + 3; c.pc = 0x450a74; c.npc = 0x450a78; } else { c.icount = t + 2; c.pc = 0x450a28; c.npc = 0x450a2c; }
+                }
+                continue;
+            }
+            0x450a28 => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x450a28 || !c.slow(0x450a30, 0x450a2c) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(4) as u32).wrapping_add(0x24); match c.mem.drd32(a) { Some(v) => { c.s(2, sx32(v)); } None => { c.hw(0x8c820024, 0x450a28, t + 1, 0x450a2cu32); if !c.go(2) { if !c.slow(0x450a30, 0x450a2c) { return; } break 'b; } } }
+                    let b = c.g(2) == 0u64;
+                    if b { c.s(4, c.g(17).wrapping_add(0u64)); c.icount = t + 3; c.pc = 0x450a74; c.npc = 0x450a78; } else { c.icount = t + 2; c.pc = 0x450a34; c.npc = 0x450a38; }
+                }
+                continue;
+            }
+            0x450a34 => {
+                'b: {
+                    if !c.poll(4) { if c.pc != 0x450a34 || !c.slow(0x450a40, 0x450a3c) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(2) as u32).wrapping_add(0x46); match c.mem.drd8(a) { Some(v) => { c.s(3, v as u64); } None => { c.hw(0x90430046, 0x450a34, t + 1, 0x450a38u32); if !c.go(3) { if !c.slow(0x450a40, 0x450a3c) { return; } break 'b; } } }
+                    c.s(2, sx32(0u32.wrapping_add(0x5)));
+                    let b = c.g(3) != c.g(2);
+                    if b { c.s(4, c.g(17).wrapping_add(0u64)); c.icount = t + 4; c.pc = 0x450a74; c.npc = 0x450a78; } else { c.icount = t + 3; c.pc = 0x450a44; c.npc = 0x450a48; }
+                }
+                continue;
+            }
+            0x450a44 => {
+                'b: {
+                    if !c.poll(4) { if c.pc != 0x450a44 || !c.slow(0x450a50, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(4) as u32).wrapping_add(0xbc); match c.mem.drd16(a) { Some(v) => { c.s(3, v as i16 as i64 as u64); } None => { c.hw(0x848300bc, 0x450a44, t + 1, 0x450a48u32); if !c.go(3) { if !c.slow(0x450a50, 0x0) { return; } break 'b; } } }
+                    c.s(2, sx32(0u32.wrapping_add(0x1ae6)));
+                    let b = c.g(3) == c.g(2);
+                    c.s(2, sx32(0u32.wrapping_add(0xc5d)));
+                    c.icount = t + 4; let nx = if b { 0x450a70u32 } else { 0x450a54u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450a54 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450a54 || !c.slow(0x450a58, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = c.g(3) == c.g(2);
+                    c.s(5, sx32(0u32.wrapping_add(0x2)));
+                    c.icount = t + 2; let nx = if b { 0x450a6cu32 } else { 0x450a5cu32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450a5c => {
+                'b: {
+                    if !c.poll(4) { if c.pc != 0x450a5c || !c.slow(0x450a68, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(19) as u32).wrapping_add(0x30); if !c.mem.dwr32(a, c.g(4) as u32) { c.hw(0xae640030, 0x450a5c, t + 1, 0x450a60u32); if !c.go(3) { if !c.slow(0x450a68, 0x0) { return; } break 'b; } }
+                    c.s(4, c.g(18).wrapping_add(0u64));
+                    c.s(31, 0x450a6c);
+                    c.s(6, sx32(0u32.wrapping_add(0xffffffff)));
+                    c.icount = t + 4; c.pc = 0x540b08; c.npc = 0x540b0c;
+                }
+                c.call_dyn(0x540b08, 0x450a6c); continue;
+            }
+            0x450a6c => {
+                'b: {
+                    if !c.poll(1) { if c.pc != 0x450a6c || !c.slow(0x450a6c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(5, sx32((c.g(29) as u32).wrapping_add(0xa0)));
+                    c.icount = t + 1; c.pc = 0x450a70; c.npc = 0x450a74;
+                }
+                continue;
+            }
+            0x450a70 => {
+                'b: {
+                    if !c.poll(1) { if c.pc != 0x450a70 || !c.slow(0x450a70, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.icount = t + 1; c.pc = 0x450a74; c.npc = 0x450a78;
+                }
+                continue;
+            }
+            0x450a74 => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x450a74 || !c.slow(0x450a7c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(16, c.g(5).wrapping_add(0u64));
+                    c.s(31, 0x450a80);
+                    c.s(6, 0u64.wrapping_add(0u64));
+                    c.icount = t + 3; c.pc = 0x5e55e0; c.npc = 0x5e55e4;
+                }
+                c.call_dyn(0x5e55e0, 0x450a80); continue;
+            }
+            0x450a80 => {
+                'b: {
+                    if !c.poll(17) { if c.pc != 0x450a80 || !c.slow(0x450ac0, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(29) as u32).wrapping_add(0xa0); match c.mem.drd128(a & !15) { Some(v) => { c.vf[4] = w4(v); } None => { c.hw(0xdba400a0, 0x450a80, t + 1, 0x450a84u32); if !c.go(16) { if !c.slow(0x450ac0, 0x0) { return; } break 'b; } } }
+                    c.s(1, sx32(0xbf800000));
+                    c.f[0] = c.g(1) as u32;
+                    c.s(2, sx32(c.f[0]));
+                    let a = (c.g(29) as u32).wrapping_add(0xc0); match c.mem.drd128(a & !15) { Some(v) => { c.vf[5] = w4(v); } None => { c.hw(0xdba500c0, 0x450a94, t + 6, 0x450a98u32); if !c.go(11) { if !c.slow(0x450ac0, 0x0) { return; } break 'b; } } }
+                    c.vu_special2(0x4be3233c, 0x450a98);
+                    c.vf[2] = w4(c.r[2]);
+                    let v = c.fmac(MUL, c.vf[3], c.vf[3]); c.vu_out(1, v, 0xf, true);
+                    let v = c.fmac(ADD, c.vf[1], [c.vf[1][1]; 4]); c.vu_out(32, v, 0x8, true);
+                    let v = c.fmac(MADD, c.vf[5], [c.vf[1][2]; 4]); c.vu_out(1, v, 0x8, true);
+                    c.vu_special2(0x4a0113be, 0x450ab4);
+                    c.r[2] = uw4(c.vf[1]);
+                    let b = c.g(2) == 0u64;
+                    let a = (c.g(29) as u32).wrapping_add(0x10); if !c.mem.dwr128(a & !15, uw4(c.vf[1])) { c.hw(0xfba10010, 0x450ac0, t + 17, (if b { 0x450ad8u32 } else { 0x450ac4u32 })); }
+                    c.icount = t + 17; let nx = if b { 0x450ad8u32 } else { 0x450ac4u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450ac4 => {
+                'b: {
+                    if !c.poll(5) { if c.pc != 0x450ac4 || !c.slow(0x450ad4, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.vu_special2(0x4a0003bf, 0x450ac4);
+                    c.vu_special2(0x4be3233c, 0x450ac8);
+                    let v = c.fmac(MUL, c.vf[3], [c.vi[22]; 4]); c.vu_out(3, v, 0xe, true);
+                    let b = 0u64 == 0u64;
+                    let a = (c.g(18) as u32).wrapping_add(0x10); match c.mem.drd128(a & !15) { Some(v) => { c.vf[1] = w4(v); } None => { c.hw(0xda410010, 0x450ad4, t + 5, (if b { 0x450ae0u32 } else { 0x450ad8u32 })); } }
+                    c.icount = t + 5; let nx = if b { 0x450ae0u32 } else { 0x450ad8u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450ad8 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450ad8 || !c.slow(0x450adc, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let v = c.fmac(SUB, c.vf[0], c.vf[0]); c.vu_out(3, v, 0xe, true);
+                    let a = (c.g(18) as u32).wrapping_add(0x10); match c.mem.drd128(a & !15) { Some(v) => { c.vf[1] = w4(v); } None => { c.hw(0xda410010, 0x450adc, t + 2, 0x450ae0u32); } }
+                    c.icount = t + 2; c.pc = 0x450ae0; c.npc = 0x450ae4;
+                }
+                continue;
+            }
+            0x450ae0 => {
+                'b: {
+                    if !c.poll(5) { if c.pc != 0x450ae0 || !c.slow(0x450af0, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(4, sx32((c.g(19) as u32).wrapping_add(0x7e)));
+                    let v = c.fmac(ADD, c.vf[1], c.vf[3]); c.vu_out(1, v, 0xe, true);
+                    let a = (c.g(29) as u32).wrapping_add(0xa0); if !c.mem.dwr128(a & !15, uw4(c.vf[3])) { c.hw(0xfba300a0, 0x450ae8, t + 3, 0x450aecu32); if !c.go(2) { if !c.slow(0x450af0, 0x0) { return; } break 'b; } }
+                    c.s(31, 0x450af4);
+                    let a = (c.g(29) as u32).wrapping_add(0xa0); if !c.mem.dwr128(a & !15, uw4(c.vf[1])) { c.hw(0xfba100a0, 0x450af0, t + 5, 0x50ac50u32); }
+                    c.icount = t + 5; c.pc = 0x50ac50; c.npc = 0x50ac54;
+                }
+                c.call_dyn(0x50ac50, 0x450af4); continue;
+            }
+            0x450af4 => {
+                'b: {
+                    if !c.poll(4) { if c.pc != 0x450af4 || !c.slow(0x450b00, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(19) as u32).wrapping_add(0x7e); match c.mem.drd16(a) { Some(v) => { c.s(3, v as i16 as i64 as u64); } None => { c.hw(0x8663007e, 0x450af4, t + 1, 0x450af8u32); if !c.go(3) { if !c.slow(0x450b00, 0x0) { return; } break 'b; } } }
+                    c.s(3, ((c.g(3) as i64) < 10i64) as u64);
+                    let b = c.g(3) == 0u64;
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.icount = t + 4; let nx = if b { 0x450ce8u32 } else { 0x450b04u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450b04 => {
+                'b: {
+                    if !c.poll(5) { if c.pc != 0x450b04 || !c.slow(0x450b14, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(5, c.g(16).wrapping_add(0u64));
+                    c.s(6, 0u64.wrapping_add(0u64));
+                    c.s(7, c.g(18).wrapping_add(0u64));
+                    c.s(31, 0x450b18);
+                    c.s(8, 0u64.wrapping_add(0u64));
+                    c.icount = t + 5; c.pc = 0x4eb630; c.npc = 0x4eb634;
+                }
+                c.call_dyn(0x4eb630, 0x450b18); continue;
+            }
+            0x450b18 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450b18 || !c.slow(0x450b1c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = c.g(2) == 0u64;
+                    c.s(4, c.g(18).wrapping_add(0u64));
+                    c.icount = t + 2; let nx = if b { 0x450ce8u32 } else { 0x450b20u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450b20 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450b20 || !c.slow(0x450b24, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = 0u64 == 0u64;
+                    c.s(5, sx32(0u32.wrapping_add(0x4)));
+                    c.icount = t + 2; let nx = if b { 0x450bf0u32 } else { 0x450b28u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450b28 => {
+                'b: {
+                    if !c.poll(12) { if c.pc != 0x450b28 || !c.slow(0x450b54, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(19) as u32).wrapping_add(0x50); match c.mem.drd128(a & !15) { Some(v) => { c.r[8] = v; } None => { c.hw(0x7a680050, 0x450b28, t + 1, 0x450b2cu32); if !c.go(11) { if !c.slow(0x450b54, 0x0) { return; } break 'b; } } }
+                    c.s(6, sx32(0x450000));
+                    c.s(2, sx32(0u32.wrapping_add(0x1)));
+                    c.s(4, c.g(18).wrapping_add(0u64));
+                    let a = (c.g(29) as u32).wrapping_add(0x0); if !c.mem.dwr32(a, c.g(2) as u32) { c.hw(0xafa20000, 0x450b38, t + 5, 0x450b3cu32); if !c.go(7) { if !c.slow(0x450b54, 0x0) { return; } break 'b; } }
+                    c.s(5, c.g(19).wrapping_add(0u64));
+                    c.s(6, sx32((c.g(6) as u32).wrapping_add(0xd28)));
+                    c.s(7, sx32(0u32.wrapping_add(0x3c)));
+                    c.s(9, 0u64.wrapping_add(0u64));
+                    c.s(10, sx32(0u32.wrapping_add(0x3)));
+                    c.s(31, 0x450b58);
+                    c.s(11, sx32(0u32.wrapping_add(0x4)));
+                    c.icount = t + 12; c.pc = 0x4500e0; c.npc = 0x4500e4;
+                }
+                f_4500e0(c); continue;
+            }
+            0x450b58 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450b58 || !c.slow(0x450b5c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = 0u64 == 0u64;
+                    let a = (c.g(29) as u32).wrapping_add(0xd0); match c.mem.drd64(a) { Some(v) => { c.s(16, v); } None => { c.hw(0xdfb000d0, 0x450b5c, t + 2, (if b { 0x450cecu32 } else { 0x450b60u32 })); } }
+                    c.icount = t + 2; let nx = if b { 0x450cecu32 } else { 0x450b60u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450b60 => {
+                'b: {
+                    if !c.poll(6) { if c.pc != 0x450b60 || !c.slow(0x450b74, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(4, c.g(18).wrapping_add(0u64));
+                    c.s(5, c.g(19).wrapping_add(0u64));
+                    c.s(6, sx32(0u32.wrapping_add(0xb4)));
+                    c.s(7, sx32(0u32.wrapping_add(0x4)));
+                    c.s(31, 0x450b78);
+                    c.s(8, sx32(0u32.wrapping_add(0x1)));
+                    c.icount = t + 6; c.pc = 0x450420; c.npc = 0x450424;
+                }
+                f_450420(c); continue;
+            }
+            0x450b78 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450b78 || !c.slow(0x450b7c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = 0u64 == 0u64;
+                    let a = (c.g(29) as u32).wrapping_add(0xd0); match c.mem.drd64(a) { Some(v) => { c.s(16, v); } None => { c.hw(0xdfb000d0, 0x450b7c, t + 2, (if b { 0x450cecu32 } else { 0x450b80u32 })); } }
+                    c.icount = t + 2; let nx = if b { 0x450cecu32 } else { 0x450b80u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450b80 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450b80 || !c.slow(0x450b84, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(31, 0x450b88);
+                    c.s(4, sx32((c.g(19) as u32).wrapping_add(0x62)));
+                    c.icount = t + 2; c.pc = 0x50ac50; c.npc = 0x50ac54;
+                }
+                c.call_dyn(0x50ac50, 0x450b88); continue;
+            }
+            0x450b88 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450b88 || !c.slow(0x450b8c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = c.g(2) != 0u64;
+                    c.s(4, c.g(18).wrapping_add(0u64));
+                    c.icount = t + 2; let nx = if b { 0x450becu32 } else { 0x450b90u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450b90 => {
+                'b: {
+                    if !c.poll(11) { if c.pc != 0x450b90 || !c.slow(0x450bb8, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(19) as u32).wrapping_add(0x40); match c.mem.drd128(a & !15) { Some(v) => { c.vf[2] = w4(v); } None => { c.hw(0xda620040, 0x450b90, t + 1, 0x450b94u32); if !c.go(10) { if !c.slow(0x450bb8, 0x0) { return; } break 'b; } } }
+                    c.s(17, sx32((c.g(19) as u32).wrapping_add(0x40)));
+                    let a = (c.g(18) as u32).wrapping_add(0x10); match c.mem.drd128(a & !15) { Some(v) => { c.vf[1] = w4(v); } None => { c.hw(0xda410010, 0x450b98, t + 3, 0x450b9cu32); if !c.go(8) { if !c.slow(0x450bb8, 0x0) { return; } break 'b; } } }
+                    c.s(6, 0u64.wrapping_add(0u64));
+                    let v = c.fmac(ADD, c.vf[1], c.vf[2]); c.vu_out(1, v, 0xe, true);
+                    c.s(5, c.g(17).wrapping_add(0u64));
+                    let a = (c.g(18) as u32).wrapping_add(0x10); if !c.mem.dwr128(a & !15, uw4(c.vf[1])) { c.hw(0xfa410010, 0x450ba8, t + 7, 0x450bacu32); if !c.go(4) { if !c.slow(0x450bb8, 0x0) { return; } break 'b; } }
+                    c.s(7, 0u64.wrapping_add(0u64));
+                    c.s(16, sx32((c.g(18) as u32).wrapping_add(0x10)));
+                    c.s(31, 0x450bbc);
+                    let a = (c.g(19) as u32).wrapping_add(0x7c); match c.mem.drd16(a) { Some(v) => { c.s(4, v as i16 as i64 as u64); } None => { c.hw(0x8664007c, 0x450bb8, t + 11, 0x5e61a8u32); } }
+                    c.icount = t + 11; c.pc = 0x5e61a8; c.npc = 0x5e61ac;
+                }
+                c.call_dyn(0x5e61a8, 0x450bbc); continue;
+            }
+            0x450bbc => {
+                'b: {
+                    if !c.poll(6) { if c.pc != 0x450bbc || !c.slow(0x450bd0, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(1, sx32(0x3b9d0000));
+                    c.s(1, c.g(1) | 0x4952);
+                    c.f[12] = c.g(1) as u32;
+                    c.s(5, c.g(17).wrapping_add(0u64));
+                    c.s(31, 0x450bd4);
+                    c.s(4, c.g(16).wrapping_add(0u64));
+                    c.icount = t + 6; c.pc = 0x5e5580; c.npc = 0x5e5584;
+                }
+                c.call_dyn(0x5e5580, 0x450bd4); continue;
+            }
+            0x450bd4 => {
+                'b: {
+                    if !c.poll(4) { if c.pc != 0x450bd4 || !c.slow(0x450be0, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(4, c.g(16).wrapping_add(0u64));
+                    c.s(6, 0u64.wrapping_add(0u64));
+                    c.s(31, 0x450be4);
+                    c.s(5, c.g(4).wrapping_add(0u64));
+                    c.icount = t + 4; c.pc = 0x5e9cb0; c.npc = 0x5e9cb4;
+                }
+                c.call_dyn(0x5e9cb0, 0x450be4); continue;
+            }
+            0x450be4 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450be4 || !c.slow(0x450be8, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = 0u64 == 0u64;
+                    let a = (c.g(29) as u32).wrapping_add(0xd0); match c.mem.drd64(a) { Some(v) => { c.s(16, v); } None => { c.hw(0xdfb000d0, 0x450be8, t + 2, (if b { 0x450cecu32 } else { 0x450becu32 })); } }
+                    c.icount = t + 2; let nx = if b { 0x450cecu32 } else { 0x450becu32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450bec => {
+                'b: {
+                    if !c.poll(1) { if c.pc != 0x450bec || !c.slow(0x450bec, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(5, sx32(0u32.wrapping_add(0x4)));
+                    c.icount = t + 1; c.pc = 0x450bf0; c.npc = 0x450bf4;
+                }
+                continue;
+            }
+            0x450bf0 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450bf0 || !c.slow(0x450bf4, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(31, 0x450bf8);
+                    c.s(6, sx32(0u32.wrapping_add(0xffffffff)));
+                    c.icount = t + 2; c.pc = 0x540b08; c.npc = 0x540b0c;
+                }
+                c.call_dyn(0x540b08, 0x450bf8); continue;
+            }
+            0x450bf8 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450bf8 || !c.slow(0x450bfc, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = 0u64 == 0u64;
+                    let a = (c.g(29) as u32).wrapping_add(0xd0); match c.mem.drd64(a) { Some(v) => { c.s(16, v); } None => { c.hw(0xdfb000d0, 0x450bfc, t + 2, (if b { 0x450cecu32 } else { 0x450c00u32 })); } }
+                    c.icount = t + 2; let nx = if b { 0x450cecu32 } else { 0x450c00u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450c00 => {
+                'b: {
+                    if !c.poll(7) { if c.pc != 0x450c00 || !c.slow(0x450c18, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(5, sx32((c.g(29) as u32).wrapping_add(0xb0)));
+                    c.s(16, sx32((c.g(18) as u32).wrapping_add(0x10)));
+                    c.s(20, c.g(5).wrapping_add(0u64));
+                    c.s(4, c.g(16).wrapping_add(0u64));
+                    c.s(6, 0u64.wrapping_add(0u64));
+                    c.s(31, 0x450c1c);
+                    c.s(17, c.g(16).wrapping_add(0u64));
+                    c.icount = t + 7; c.pc = 0x5e55e0; c.npc = 0x5e55e4;
+                }
+                c.call_dyn(0x5e55e0, 0x450c1c); continue;
+            }
+            0x450c1c => {
+                'b: {
+                    if !c.poll(17) { if c.pc != 0x450c1c || !c.slow(0x450c5c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(29) as u32).wrapping_add(0xb0); match c.mem.drd128(a & !15) { Some(v) => { c.vf[5] = w4(v); } None => { c.hw(0xdba500b0, 0x450c1c, t + 1, 0x450c20u32); if !c.go(16) { if !c.slow(0x450c5c, 0x0) { return; } break 'b; } } }
+                    let v = c.fmac(MAX, c.vf[0], [c.vf[0][3]; 4]); c.vu_out(1, v, 0xf, false);
+                    c.s(1, sx32(0xc1a00000));
+                    c.f[0] = c.g(1) as u32;
+                    c.s(2, sx32(c.f[0]));
+                    c.vu_special2(0x4be42b3c, 0x450c34);
+                    c.vf[3] = w4(c.r[2]);
+                    let v = c.fmac(MUL, c.vf[4], c.vf[4]); c.vu_out(2, v, 0xf, true);
+                    let v = c.fmac(ADD, c.vf[2], [c.vf[2][1]; 4]); c.vu_out(32, v, 0x8, true);
+                    let v = c.fmac(MADD, c.vf[1], [c.vf[2][2]; 4]); c.vu_out(1, v, 0x8, true);
+                    c.vu_special2(0x4a011bbe, 0x450c50);
+                    c.r[2] = uw4(c.vf[1]);
+                    let b = c.g(2) == 0u64;
+                    let a = (c.g(29) as u32).wrapping_add(0x10); if !c.mem.dwr128(a & !15, uw4(c.vf[1])) { c.hw(0xfba10010, 0x450c5c, t + 17, (if b { 0x450c74u32 } else { 0x450c60u32 })); }
+                    c.icount = t + 17; let nx = if b { 0x450c74u32 } else { 0x450c60u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450c60 => {
+                'b: {
+                    if !c.poll(5) { if c.pc != 0x450c60 || !c.slow(0x450c70, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.vu_special2(0x4a0003bf, 0x450c60);
+                    c.vu_special2(0x4be42b3c, 0x450c64);
+                    let v = c.fmac(MUL, c.vf[4], [c.vi[22]; 4]); c.vu_out(4, v, 0xe, true);
+                    let b = 0u64 == 0u64;
+                    let a = (c.g(29) as u32).wrapping_add(0xb0); if !c.mem.dwr128(a & !15, uw4(c.vf[4])) { c.hw(0xfba400b0, 0x450c70, t + 5, (if b { 0x450c7cu32 } else { 0x450c74u32 })); }
+                    c.icount = t + 5; let nx = if b { 0x450c7cu32 } else { 0x450c74u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450c74 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450c74 || !c.slow(0x450c78, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let v = c.fmac(SUB, c.vf[0], c.vf[0]); c.vu_out(4, v, 0xe, true);
+                    let a = (c.g(29) as u32).wrapping_add(0xb0); if !c.mem.dwr128(a & !15, uw4(c.vf[4])) { c.hw(0xfba400b0, 0x450c78, t + 2, 0x450c7cu32); }
+                    c.icount = t + 2; c.pc = 0x450c7c; c.npc = 0x450c80;
+                }
+                continue;
+            }
+            0x450c7c => {
+                'b: {
+                    if !c.poll(9) { if c.pc != 0x450c7c || !c.slow(0x450c9c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.s(5, c.g(20).wrapping_add(0u64));
+                    c.s(6, sx32(0u32.wrapping_add(0x2)));
+                    c.s(7, c.g(18).wrapping_add(0u64));
+                    c.s(8, 0u64.wrapping_add(0u64));
+                    let a = (c.g(18) as u32).wrapping_add(0x10); match c.mem.drd128(a & !15) { Some(v) => { c.vf[1] = w4(v); } None => { c.hw(0xda410010, 0x450c90, t + 6, 0x450c94u32); if !c.go(3) { if !c.slow(0x450c9c, 0x0) { return; } break 'b; } } }
+                    let v = c.fmac(ADD, c.vf[4], c.vf[1]); c.vu_out(4, v, 0xe, true);
+                    c.s(31, 0x450ca0);
+                    let a = (c.g(29) as u32).wrapping_add(0xb0); if !c.mem.dwr128(a & !15, uw4(c.vf[4])) { c.hw(0xfba400b0, 0x450c9c, t + 9, 0x4eb630u32); }
+                    c.icount = t + 9; c.pc = 0x4eb630; c.npc = 0x4eb634;
+                }
+                c.call_dyn(0x4eb630, 0x450ca0); continue;
+            }
+            0x450ca0 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x450ca0 || !c.slow(0x450ca4, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = c.g(2) == 0u64;
+                    c.s(2, sx32(0x240000));
+                    c.icount = t + 2; let nx = if b { 0x450cb4u32 } else { 0x450ca8u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x450ca8 => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x450ca8 || !c.slow(0x450cb0, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(2, sx32((c.g(2) as u32).wrapping_add(0xffffeea0)));
+                    let a = (c.g(2) as u32).wrapping_add(0x0); match c.mem.drd128(a & !15) { Some(v) => { c.r[3] = v; } None => { c.hw(0x78430000, 0x450cac, t + 2, 0x450cb0u32); if !c.go(1) { if !c.slow(0x450cb0, 0x0) { return; } break 'b; } } }
+                    let a = (c.g(29) as u32).wrapping_add(0xb0); if !c.mem.dwr128(a & !15, c.r[3]) { c.hw(0x7fa300b0, 0x450cb0, t + 3, 0x450cb4u32); }
+                    c.icount = t + 3; c.pc = 0x450cb4; c.npc = 0x450cb8;
+                }
+                continue;
+            }
+            0x450cb4 => {
+                'b: {
+                    if !c.poll(6) { if c.pc != 0x450cb4 || !c.slow(0x450cc8, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(19) as u32).wrapping_add(0x70); match c.mem.drd32(a) { Some(v) => { c.s(4, sx32(v)); } None => { c.hw(0x8e640070, 0x450cb4, t + 1, 0x450cb8u32); if !c.go(5) { if !c.slow(0x450cc8, 0x0) { return; } break 'b; } } }
+                    c.s(6, c.g(17).wrapping_add(0u64));
+                    c.s(5, sx32(0x220000));
+                    let a = (c.g(5) as u32).wrapping_add(0xffffe6f8); match c.mem.drd32(a) { Some(v) => { c.s(5, sx32(v)); } None => { c.hw(0x8ca5e6f8, 0x450cc0, t + 4, 0x450cc4u32); if !c.go(2) { if !c.slow(0x450cc8, 0x0) { return; } break 'b; } } }
+                    c.s(31, 0x450ccc);
+                    c.s(7, c.g(20).wrapping_add(0u64));
+                    c.icount = t + 6; c.pc = 0x450db8; c.npc = 0x450dbc;
+                }
+                f_450db8(c); continue;
+            }
+            0x450ccc => {
+                'b: {
+                    if !c.poll(4) { if c.pc != 0x450ccc || !c.slow(0x450cd8, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(4, 0u64.wrapping_add(0u64));
+                    c.s(5, 0u64.wrapping_add(0u64));
+                    c.s(31, 0x450cdc);
+                    c.s(6, c.g(18).wrapping_add(0u64));
+                    c.icount = t + 4; c.pc = 0x5d5cc0; c.npc = 0x5d5cc4;
+                }
+                c.call_dyn(0x5d5cc0, 0x450cdc); continue;
+            }
+            0x450cdc => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x450cdc || !c.slow(0x450ce4, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(4, c.g(18).wrapping_add(0u64));
+                    c.s(31, 0x450ce8);
+                    let a = (c.g(28) as u32).wrapping_add(0xffffd881); if !c.mem.dwr32(a, 0u64 as u32) { c.hw(0xaf80d881, 0x450ce4, t + 3, 0x535f00u32); }
+                    c.icount = t + 3; c.pc = 0x535f00; c.npc = 0x535f04;
+                }
+                c.call_dyn(0x535f00, 0x450ce8); continue;
+            }
+            0x450ce8 => {
+                'b: {
+                    if !c.poll(1) { if c.pc != 0x450ce8 || !c.slow(0x450ce8, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(29) as u32).wrapping_add(0xd0); match c.mem.drd64(a) { Some(v) => { c.s(16, v); } None => { c.hw(0xdfb000d0, 0x450ce8, t + 1, 0x450cecu32); } }
+                    c.icount = t + 1; c.pc = 0x450cec; c.npc = 0x450cf0;
+                }
+                continue;
+            }
+            0x450cec => {
+                'b: {
+                    if !c.poll(7) { if c.pc != 0x450cec || !c.slow(0x450d04, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(29) as u32).wrapping_add(0xd8); match c.mem.drd64(a) { Some(v) => { c.s(17, v); } None => { c.hw(0xdfb100d8, 0x450cec, t + 1, 0x450cf0u32); if !c.go(6) { if !c.slow(0x450d04, 0x0) { return; } break 'b; } } }
+                    let a = (c.g(29) as u32).wrapping_add(0xe0); match c.mem.drd64(a) { Some(v) => { c.s(18, v); } None => { c.hw(0xdfb200e0, 0x450cf0, t + 2, 0x450cf4u32); if !c.go(5) { if !c.slow(0x450d04, 0x0) { return; } break 'b; } } }
+                    let a = (c.g(29) as u32).wrapping_add(0xe8); match c.mem.drd64(a) { Some(v) => { c.s(19, v); } None => { c.hw(0xdfb300e8, 0x450cf4, t + 3, 0x450cf8u32); if !c.go(4) { if !c.slow(0x450d04, 0x0) { return; } break 'b; } } }
+                    let a = (c.g(29) as u32).wrapping_add(0xf0); match c.mem.drd64(a) { Some(v) => { c.s(20, v); } None => { c.hw(0xdfb400f0, 0x450cf8, t + 4, 0x450cfcu32); if !c.go(3) { if !c.slow(0x450d04, 0x0) { return; } break 'b; } } }
+                    let a = (c.g(29) as u32).wrapping_add(0xf8); match c.mem.drd64(a) { Some(v) => { c.s(31, v); } None => { c.hw(0xdfbf00f8, 0x450cfc, t + 5, 0x450d00u32); if !c.go(2) { if !c.slow(0x450d04, 0x0) { return; } break 'b; } } }
+                    let j = (c.g(31) as u32);
+                    c.s(29, sx32((c.g(29) as u32).wrapping_add(0x100)));
+                    c.icount = t + 7; c.pc = j; c.npc = j.wrapping_add(4);
+                }
+                return;
+            }
+            _ => { c.tail(); return; }
+        }
+    }
+}
+
+pub fn f_451de4_x(c: &mut Cpu) {
+    if c.hand(0x451de4) { return; }
+    loop {
+        match c.pc {
+            0x451de4 => {
+                'b: {
+                    if !c.poll(9) { if c.pc != 0x451de4 || !c.slow(0x451e04, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(16) as u32).wrapping_add(0x58); match c.mem.drd32(a) { Some(v) => { c.f[0] = v; } None => { c.hw(0xc6000058, 0x451de4, t + 1, 0x451de8u32); if !c.go(8) { if !c.slow(0x451e04, 0x0) { return; } break 'b; } } }
+                    c.s(4, sx32((c.g(16) as u32).wrapping_add(0x54)));
+                    c.s(1, sx32(0x3e050000));
+                    c.s(1, c.g(1) | 0x1eb8);
+                    c.f[1] = c.g(1) as u32;
+                    c.f[0] = fpu::sub(c.f[0], c.f[1]);
+                    c.s(31, 0x451e08);
+                    let a = (c.g(16) as u32).wrapping_add(0x58); if !c.mem.dwr32(a, c.f[0]) { c.hw(0xe6000058, 0x451e04, t + 9, 0x50ac18u32); }
+                    c.icount = t + 9; c.pc = 0x50ac18; c.npc = 0x50ac1c;
+                }
+                c.call_dyn(0x50ac18, 0x451e08); continue;
+            }
+            0x451e08 => {
+                'b: {
+                    if !c.poll(4) { if c.pc != 0x451e08 || !c.slow(0x451e14, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(16) as u32).wrapping_add(0x54); match c.mem.drd32(a) { Some(v) => { c.s(3, sx32(v)); } None => { c.hw(0x8e030054, 0x451e08, t + 1, 0x451e0cu32); if !c.go(3) { if !c.slow(0x451e14, 0x0) { return; } break 'b; } } }
+                    c.s(3, ((c.g(3) as i64) < 76i64) as u64);
+                    let b = c.g(3) != 0u64;
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.icount = t + 4; let nx = if b { 0x451e50u32 } else { 0x451e18u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x451e18 => {
+                'b: {
+                    if !c.poll(12) { if c.pc != 0x451e18 || !c.slow(0x451e44, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(16) as u32).wrapping_add(0x74); match c.mem.drd32(a) { Some(v) => { c.f[0] = v; } None => { c.hw(0xc6000074, 0x451e18, t + 1, 0x451e1cu32); if !c.go(11) { if !c.slow(0x451e44, 0x0) { return; } break 'b; } } }
+                    c.s(5, sx32(0x450000));
+                    c.s(1, sx32(0x3dcc0000));
+                    c.s(1, c.g(1) | 0xcccd);
+                    c.f[1] = c.g(1) as u32;
+                    c.s(5, sx32((c.g(5) as u32).wrapping_add(0x1498)));
+                    c.s(4, sx32(0x220000));
+                    c.s(4, sx32((c.g(4) as u32).wrapping_add(0x2518)));
+                    c.s(6, c.g(17).wrapping_add(0u64));
+                    c.f[0] = fpu::add(c.f[0], c.f[1]);
+                    c.s(31, 0x451e48);
+                    let a = (c.g(16) as u32).wrapping_add(0x74); if !c.mem.dwr32(a, c.f[0]) { c.hw(0xe6000074, 0x451e44, t + 12, 0x4f7eb0u32); }
+                    c.icount = t + 12; c.pc = 0x4f7eb0; c.npc = 0x4f7eb4;
+                }
+                c.call_dyn(0x4f7eb0, 0x451e48); continue;
+            }
+            0x451e48 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x451e48 || !c.slow(0x451e4c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = 0u64 == 0u64;
+                    
+                    c.icount = t + 2; let nx = if b { 0x451e5cu32 } else { 0x451e50u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x451e50 => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x451e50 || !c.slow(0x451e58, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(5, sx32(0u32.wrapping_add(0x1)));
+                    c.s(31, 0x451e5c);
+                    c.s(6, sx32(0u32.wrapping_add(0xffffffff)));
+                    c.icount = t + 3; c.pc = 0x540b08; c.npc = 0x540b0c;
+                }
+                c.call_dyn(0x540b08, 0x451e5c); continue;
+            }
+            0x451e5c => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x451e5c || !c.slow(0x451e60, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(31, 0x451e64);
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.icount = t + 2; c.pc = 0x451220; c.npc = 0x451224;
+                }
+                f_451220(c); continue;
+            }
+            0x451e64 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x451e64 || !c.slow(0x451e68, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = 0u64 == 0u64;
+                    let a = (c.g(29) as u32).wrapping_add(0x10); match c.mem.drd64(a) { Some(v) => { c.s(16, v); } None => { c.hw(0xdfb00010, 0x451e68, t + 2, (if b { 0x452050u32 } else { 0x451e6cu32 })); } }
+                    c.icount = t + 2; let nx = if b { 0x452050u32 } else { 0x451e6cu32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x451e6c => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x451e6c || !c.slow(0x451e70, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(31, 0x451e74);
+                    c.s(4, sx32((c.g(16) as u32).wrapping_add(0x54)));
+                    c.icount = t + 2; c.pc = 0x50ac18; c.npc = 0x50ac1c;
+                }
+                c.call_dyn(0x50ac18, 0x451e74); continue;
+            }
+            0x451e74 => {
+                'b: {
+                    if !c.poll(4) { if c.pc != 0x451e74 || !c.slow(0x451e80, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(16) as u32).wrapping_add(0x54); match c.mem.drd32(a) { Some(v) => { c.s(3, sx32(v)); } None => { c.hw(0x8e030054, 0x451e74, t + 1, 0x451e78u32); if !c.go(3) { if !c.slow(0x451e80, 0x0) { return; } break 'b; } } }
+                    c.s(3, ((c.g(3) as i64) < 73i64) as u64);
+                    let b = c.g(3) != 0u64;
+                    
+                    c.icount = t + 4; let nx = if b { 0x451e94u32 } else { 0x451e84u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x451e84 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x451e84 || !c.slow(0x451e88, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(31, 0x451e8c);
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.icount = t + 2; c.pc = 0x451520; c.npc = 0x451524;
+                }
+                f_451520(c); continue;
+            }
+            0x451e8c => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x451e8c || !c.slow(0x451e90, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = 0u64 == 0u64;
+                    let a = (c.g(29) as u32).wrapping_add(0x10); match c.mem.drd64(a) { Some(v) => { c.s(16, v); } None => { c.hw(0xdfb00010, 0x451e90, t + 2, (if b { 0x452050u32 } else { 0x451e94u32 })); } }
+                    c.icount = t + 2; let nx = if b { 0x452050u32 } else { 0x451e94u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x451e94 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x451e94 || !c.slow(0x451e98, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(31, 0x451e9c);
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.icount = t + 2; c.pc = 0x451768; c.npc = 0x45176c;
+                }
+                f_451768(c); continue;
+            }
+            0x451e9c => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x451e9c || !c.slow(0x451ea4, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    let b = 0u64 == 0u64;
+                    c.s(5, sx32(0u32.wrapping_add(0x2)));
+                    c.icount = t + 3; let nx = if b { 0x451f9cu32 } else { 0x451ea8u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x451ea8 => {
+                'b: {
+                    if !c.poll(25) { if c.pc != 0x451ea8 || !c.slow(0x451f08, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(16) as u32).wrapping_add(0x58); match c.mem.drd32(a) { Some(v) => { c.f[1] = v; } None => { c.hw(0xc6010058, 0x451ea8, t + 1, 0x451eacu32); if !c.go(24) { if !c.slow(0x451f08, 0x0) { return; } break 'b; } } }
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.s(1, sx32(0x3ecc0000));
+                    c.s(1, c.g(1) | 0xcccd);
+                    c.f[0] = c.g(1) as u32;
+                    c.s(1, sx32(0x3f000000));
+                    c.f[4] = c.g(1) as u32;
+                    c.f[1] = fpu::add(c.f[1], c.f[0]);
+                    c.s(1, sx32(0x3f330000));
+                    c.s(1, c.g(1) | 0x3333);
+                    c.f[2] = c.g(1) as u32;
+                    c.s(1, sx32(0x3fcc0000));
+                    c.s(1, c.g(1) | 0xcccd);
+                    c.f[3] = c.g(1) as u32;
+                    let a = (c.g(16) as u32).wrapping_add(0x58); if !c.mem.dwr32(a, c.f[1]) { c.hw(0xe6010058, 0x451ee0, t + 15, 0x451ee4u32); if !c.go(10) { if !c.slow(0x451f08, 0x0) { return; } break 'b; } }
+                    let a = (c.g(28) as u32).wrapping_add(0xffffbb91); match c.mem.drd32(a) { Some(v) => { c.f[0] = v; } None => { c.hw(0xc780bb91, 0x451ee4, t + 16, 0x451ee8u32); if !c.go(9) { if !c.slow(0x451f08, 0x0) { return; } break 'b; } } }
+                    let a = (c.g(28) as u32).wrapping_add(0xffffbb95); match c.mem.drd32(a) { Some(v) => { c.f[1] = v; } None => { c.hw(0xc781bb95, 0x451ee8, t + 17, 0x451eecu32); if !c.go(8) { if !c.slow(0x451f08, 0x0) { return; } break 'b; } } }
+                    c.f[0] = fpu::add(c.f[0], c.f[4]);
+                    c.f[1] = fpu::add(c.f[1], c.f[2]);
+                    let a = (c.g(28) as u32).wrapping_add(0xffffbb91); if !c.mem.dwr32(a, c.f[0]) { c.hw(0xe780bb91, 0x451ef4, t + 20, 0x451ef8u32); if !c.go(5) { if !c.slow(0x451f08, 0x0) { return; } break 'b; } }
+                    let a = (c.g(28) as u32).wrapping_add(0xffffbb95); if !c.mem.dwr32(a, c.f[1]) { c.hw(0xe781bb95, 0x451ef8, t + 21, 0x451efcu32); if !c.go(4) { if !c.slow(0x451f08, 0x0) { return; } break 'b; } }
+                    let a = (c.g(16) as u32).wrapping_add(0x58); match c.mem.drd32(a) { Some(v) => { c.f[0] = v; } None => { c.hw(0xc6000058, 0x451efc, t + 22, 0x451f00u32); if !c.go(3) { if !c.slow(0x451f08, 0x0) { return; } break 'b; } } }
+                    c.f[0] = fpu::min(c.f[0], c.f[3]);
+                    c.s(31, 0x451f0c);
+                    let a = (c.g(16) as u32).wrapping_add(0x58); if !c.mem.dwr32(a, c.f[0]) { c.hw(0xe6000058, 0x451f08, t + 25, 0x451308u32); }
+                    c.icount = t + 25; c.pc = 0x451308; c.npc = 0x45130c;
+                }
+                f_451308(c); continue;
+            }
+            0x451f0c => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x451f0c || !c.slow(0x451f10, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(31, 0x451f14);
+                    c.s(4, sx32((c.g(16) as u32).wrapping_add(0x5c)));
+                    c.icount = t + 2; c.pc = 0x50ac18; c.npc = 0x50ac1c;
+                }
+                c.call_dyn(0x50ac18, 0x451f14); continue;
+            }
+            0x451f14 => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x451f14 || !c.slow(0x451f1c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(16) as u32).wrapping_add(0x5c); match c.mem.drd32(a) { Some(v) => { c.s(3, sx32(v)); } None => { c.hw(0x8e03005c, 0x451f14, t + 1, 0x451f18u32); if !c.go(2) { if !c.slow(0x451f1c, 0x0) { return; } break 'b; } } }
+                    let b = (c.g(3) as i64) <= 0;
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.icount = t + 3; let nx = if b { 0x451f98u32 } else { 0x451f20u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x451f20 => {
+                'b: {
+                    if !c.poll(12) { if c.pc != 0x451f20 || !c.slow(0x451f4c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(17) as u32).wrapping_add(0x10); match c.mem.drd128(a & !15) { Some(v) => { c.vf[1] = w4(v); } None => { c.hw(0xda210010, 0x451f20, t + 1, 0x451f24u32); if !c.go(11) { if !c.slow(0x451f4c, 0x0) { return; } break 'b; } } }
+                    c.s(3, sx32(0x40000000));
+                    c.s(2, c.g(3) << 32);
+                    c.mmi(0x70401389, 0x451f2c, 2, 0, 2, 14);
+                    c.s(1, sx32(0x42c80000));
+                    c.f[12] = c.g(1) as u32;
+                    c.vf[2] = w4(c.r[2]);
+                    c.s(4, c.g(29).wrapping_add(0u64));
+                    let a = (c.g(29) as u32).wrapping_add(0x0); if !c.mem.dwr128(a & !15, uw4(c.vf[1])) { c.hw(0xfba10000, 0x451f40, t + 9, 0x451f44u32); if !c.go(3) { if !c.slow(0x451f4c, 0x0) { return; } break 'b; } }
+                    c.vu_special2(0x4a21133c, 0x451f44);
+                    c.s(31, 0x451f50);
+                    let a = (c.g(29) as u32).wrapping_add(0x0); if !c.mem.dwr128(a & !15, uw4(c.vf[1])) { c.hw(0xfba10000, 0x451f4c, t + 12, 0x50b4a0u32); }
+                    c.icount = t + 12; c.pc = 0x50b4a0; c.npc = 0x50b4a4;
+                }
+                c.call_dyn(0x50b4a0, 0x451f50); continue;
+            }
+            0x451f50 => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x451f50 || !c.slow(0x451f58, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(3, sx32(0u32.wrapping_add(0xffffffff)));
+                    let b = c.g(2) == c.g(3);
+                    
+                    c.icount = t + 3; let nx = if b { 0x451f88u32 } else { 0x451f5cu32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x451f5c => {
+                'b: {
+                    if !c.poll(4) { if c.pc != 0x451f5c || !c.slow(0x451f68, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(16) as u32).wrapping_add(0x60); match c.mem.drd32(a) { Some(v) => { c.s(2, sx32(v)); } None => { c.hw(0x8e020060, 0x451f5c, t + 1, 0x451f60u32); if !c.go(3) { if !c.slow(0x451f68, 0x0) { return; } break 'b; } } }
+                    c.s(2, sx32((c.g(2) as u32).wrapping_add(0xfffffffc)));
+                    let b = (c.g(2) as i64) >= 0;
+                    let a = (c.g(16) as u32).wrapping_add(0x60); if !c.mem.dwr32(a, c.g(2) as u32) { c.hw(0xae020060, 0x451f68, t + 4, (if b { 0x451f70u32 } else { 0x451f6cu32 })); }
+                    c.icount = t + 4; let nx = if b { 0x451f70u32 } else { 0x451f6cu32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x451f6c => {
+                'b: {
+                    if !c.poll(1) { if c.pc != 0x451f6c || !c.slow(0x451f6c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(16) as u32).wrapping_add(0x60); if !c.mem.dwr32(a, 0u64 as u32) { c.hw(0xae000060, 0x451f6c, t + 1, 0x451f70u32); }
+                    c.icount = t + 1; c.pc = 0x451f70; c.npc = 0x451f74;
+                }
+                continue;
+            }
+            0x451f70 => {
+                'b: {
+                    if !c.poll(6) { if c.pc != 0x451f70 || !c.slow(0x451f84, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(5, sx32(0x450000));
+                    c.s(4, sx32(0x220000));
+                    c.s(4, sx32((c.g(4) as u32).wrapping_add(0x2518)));
+                    c.s(5, sx32((c.g(5) as u32).wrapping_add(0x1a18)));
+                    c.s(31, 0x451f88);
+                    c.s(6, c.g(17).wrapping_add(0u64));
+                    c.icount = t + 6; c.pc = 0x4f7eb0; c.npc = 0x4f7eb4;
+                }
+                c.call_dyn(0x4f7eb0, 0x451f88); continue;
+            }
+            0x451f88 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x451f88 || !c.slow(0x451f8c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(31, 0x451f90);
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.icount = t + 2; c.pc = 0x452060; c.npc = 0x452064;
+                }
+                f_452060(c); continue;
+            }
+            0x451f90 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x451f90 || !c.slow(0x451f94, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = 0u64 == 0u64;
+                    let a = (c.g(29) as u32).wrapping_add(0x10); match c.mem.drd64(a) { Some(v) => { c.s(16, v); } None => { c.hw(0xdfb00010, 0x451f94, t + 2, (if b { 0x452050u32 } else { 0x451f98u32 })); } }
+                    c.icount = t + 2; let nx = if b { 0x452050u32 } else { 0x451f98u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x451f98 => {
+                'b: {
+                    if !c.poll(1) { if c.pc != 0x451f98 || !c.slow(0x451f98, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(5, sx32(0u32.wrapping_add(0x3)));
+                    c.icount = t + 1; c.pc = 0x451f9c; c.npc = 0x451fa0;
+                }
+                continue;
+            }
+            0x451f9c => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x451f9c || !c.slow(0x451fa0, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(31, 0x451fa4);
+                    c.s(6, sx32(0u32.wrapping_add(0xffffffff)));
+                    c.icount = t + 2; c.pc = 0x540b08; c.npc = 0x540b0c;
+                }
+                c.call_dyn(0x540b08, 0x451fa4); continue;
+            }
+            0x451fa4 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x451fa4 || !c.slow(0x451fa8, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = 0u64 == 0u64;
+                    let a = (c.g(29) as u32).wrapping_add(0x10); match c.mem.drd64(a) { Some(v) => { c.s(16, v); } None => { c.hw(0xdfb00010, 0x451fa8, t + 2, (if b { 0x452050u32 } else { 0x451facu32 })); } }
+                    c.icount = t + 2; let nx = if b { 0x452050u32 } else { 0x451facu32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x451fac => {
+                'b: {
+                    if !c.poll(5) { if c.pc != 0x451fac || !c.slow(0x451fbc, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(17) as u32).wrapping_add(0xbe); match c.mem.drd8(a) { Some(v) => { c.s(3, v as u64); } None => { c.hw(0x922300be, 0x451fac, t + 1, 0x451fb0u32); if !c.go(4) { if !c.slow(0x451fbc, 0x0) { return; } break 'b; } } }
+                    c.s(2, c.g(3) ^ 0x1);
+                    c.s(2, c.g(2) & 0x1);
+                    let b = c.g(2) == 0u64;
+                    c.s(2, c.g(3) | 0x1);
+                    c.icount = t + 5; let nx = if b { 0x451fccu32 } else { 0x451fc0u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x451fc0 => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x451fc0 || !c.slow(0x451fc8, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(3, sx32(0u32.wrapping_add(0x1)));
+                    let b = 0u64 == 0u64;
+                    let a = (c.g(17) as u32).wrapping_add(0xbe); if !c.mem.dwr8(a, c.g(2) as u8) { c.hw(0xa22200be, 0x451fc8, t + 3, (if b { 0x451fd0u32 } else { 0x451fccu32 })); }
+                    c.icount = t + 3; let nx = if b { 0x451fd0u32 } else { 0x451fccu32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x451fcc => {
+                'b: {
+                    if !c.poll(1) { if c.pc != 0x451fcc || !c.slow(0x451fcc, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(3, 0u64.wrapping_add(0u64));
+                    c.icount = t + 1; c.pc = 0x451fd0; c.npc = 0x451fd4;
+                }
+                continue;
+            }
+            0x451fd0 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x451fd0 || !c.slow(0x451fd4, 0x451fd0) { return; } break 'b; }
+                    let t = c.icount;
+                    let b = c.g(3) == 0u64;
+                    if b { let a = (c.g(16) as u32).wrapping_add(0x6c); match c.mem.drd32(a) { Some(v) => { c.f[1] = v; } None => { c.hw(0xc601006c, 0x451fd4, t + 2, 0x451ff8u32); } } c.icount = t + 2; c.pc = 0x451ff8; c.npc = 0x451ffc; } else { c.icount = t + 1; c.pc = 0x451fd8; c.npc = 0x451fdc; }
+                }
+                continue;
+            }
+            0x451fd8 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x451fd8 || !c.slow(0x451fdc, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(31, 0x451fe0);
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.icount = t + 2; c.pc = 0x451b70; c.npc = 0x451b74;
+                }
+                f_451b70(c); continue;
+            }
+            0x451fe0 => {
+                'b: {
+                    if !c.poll(6) { if c.pc != 0x451fe0 || !c.slow(0x451ff4, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(1, sx32(0x3e990000));
+                    c.s(1, c.g(1) | 0x999a);
+                    c.f[0] = c.g(1) as u32;
+                    let a = (c.g(16) as u32).wrapping_add(0x6c); if !c.mem.dwr32(a, c.f[0]) { c.hw(0xe600006c, 0x451ff0, t + 5, 0x451ff4u32); if !c.go(1) { if !c.slow(0x451ff4, 0x0) { return; } break 'b; } }
+                    let a = (c.g(16) as u32).wrapping_add(0x6c); match c.mem.drd32(a) { Some(v) => { c.f[1] = v; } None => { c.hw(0xc601006c, 0x451ff4, t + 6, 0x451ff8u32); } }
+                    c.icount = t + 6; c.pc = 0x451ff8; c.npc = 0x451ffc;
+                }
+                continue;
+            }
+            0x451ff8 => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x451ff8 || !c.slow(0x452000, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(1, sx32(0x41a00000));
+                    c.f[0] = c.g(1) as u32;
+                    c.icount = t + 3; c.pc = 0x452004; c.npc = 0x452008;
+                }
+                continue;
+            }
+            0x452004 => {
+                'b: {
+                    if !c.poll(4) { if c.pc != 0x452004 || !c.slow(0x452010, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    { let (x, y) = (fpu::fz(c.f[0]), fpu::fz(c.f[1])); if x < y { c.fcr31 |= 1 << 23 } else { c.fcr31 &= !(1 << 23) } }
+                    let b = !(c.fcr31 & (1 << 23) != 0);
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.icount = t + 4; let nx = if b { 0x452020u32 } else { 0x452014u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x452014 => {
+                'b: {
+                    if !c.poll(3) { if c.pc != 0x452014 || !c.slow(0x45201c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(5, sx32(0u32.wrapping_add(0x4)));
+                    c.s(31, 0x452020);
+                    c.s(6, sx32(0u32.wrapping_add(0xffffffff)));
+                    c.icount = t + 3; c.pc = 0x540b08; c.npc = 0x540b0c;
+                }
+                c.call_dyn(0x540b08, 0x452020); continue;
+            }
+            0x452020 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x452020 || !c.slow(0x452024, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(31, 0x452028);
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.icount = t + 2; c.pc = 0x451ce0; c.npc = 0x451ce4;
+                }
+                f_451ce0(c); continue;
+            }
+            0x452028 => {
+                'b: {
+                    if !c.poll(7) { if c.pc != 0x452028 || !c.slow(0x452040, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(16) as u32).wrapping_add(0x6c); match c.mem.drd32(a) { Some(v) => { c.f[0] = v; } None => { c.hw(0xc600006c, 0x452028, t + 1, 0x45202cu32); if !c.go(6) { if !c.slow(0x452040, 0x0) { return; } break 'b; } } }
+                    c.s(1, sx32(0x3f000000));
+                    c.f[1] = c.g(1) as u32;
+                    c.f[0] = fpu::add(c.f[0], c.f[1]);
+                    let b = 0u64 == 0u64;
+                    let a = (c.g(16) as u32).wrapping_add(0x6c); if !c.mem.dwr32(a, c.f[0]) { c.hw(0xe600006c, 0x452040, t + 7, (if b { 0x45204cu32 } else { 0x452044u32 })); }
+                    c.icount = t + 7; let nx = if b { 0x45204cu32 } else { 0x452044u32 }; c.pc = nx; c.npc = nx.wrapping_add(4);
+                }
+                continue;
+            }
+            0x452044 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x452044 || !c.slow(0x452048, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.s(31, 0x45204c);
+                    c.s(4, c.g(17).wrapping_add(0u64));
+                    c.icount = t + 2; c.pc = 0x535f00; c.npc = 0x535f04;
+                }
+                c.call_dyn(0x535f00, 0x45204c); continue;
+            }
+            0x45204c => {
+                'b: {
+                    if !c.poll(1) { if c.pc != 0x45204c || !c.slow(0x45204c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(29) as u32).wrapping_add(0x10); match c.mem.drd64(a) { Some(v) => { c.s(16, v); } None => { c.hw(0xdfb00010, 0x45204c, t + 1, 0x452050u32); } }
+                    c.icount = t + 1; c.pc = 0x452050; c.npc = 0x452054;
+                }
+                continue;
+            }
+            0x452050 => {
+                'b: {
+                    if !c.poll(4) { if c.pc != 0x452050 || !c.slow(0x45205c, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let a = (c.g(29) as u32).wrapping_add(0x18); match c.mem.drd64(a) { Some(v) => { c.s(17, v); } None => { c.hw(0xdfb10018, 0x452050, t + 1, 0x452054u32); if !c.go(3) { if !c.slow(0x45205c, 0x0) { return; } break 'b; } } }
+                    let a = (c.g(29) as u32).wrapping_add(0x20); match c.mem.drd64(a) { Some(v) => { c.s(31, v); } None => { c.hw(0xdfbf0020, 0x452054, t + 2, 0x452058u32); if !c.go(2) { if !c.slow(0x45205c, 0x0) { return; } break 'b; } } }
+                    let j = (c.g(31) as u32);
+                    c.s(29, sx32((c.g(29) as u32).wrapping_add(0x30)));
+                    c.icount = t + 4; c.pc = j; c.npc = j.wrapping_add(4);
+                }
+                return;
+            }
+            _ => { c.tail(); return; }
+        }
+    }
+}
+
 pub static FNS: &[ee_core::rec::Fn] = &[
     ee_core::rec::Fn { entry: 0x44fd80, end: 0x44fda0, hash: 0xadcee3d8cde9f5a1, labels: &[0x44fd80], f: f_44fd80 },
     ee_core::rec::Fn { entry: 0x44fda0, end: 0x44fdc8, hash: 0x78c67e2ca6c21e32, labels: &[0x44fda0], f: f_44fda0 },
@@ -8658,4 +10202,6 @@ pub static FNS: &[ee_core::rec::Fn] = &[
     ee_core::rec::Fn { entry: 0x453730, end: 0x4538b0, hash: 0x3b0521392efac6d2, labels: &[0x453730], f: f_453730 },
     ee_core::rec::Fn { entry: 0x4538b0, end: 0x453a08, hash: 0xfa0bcfe1adfdb981, labels: &[0x4538b0], f: f_4538b0 },
     ee_core::rec::Fn { entry: 0x453a08, end: 0x453cd0, hash: 0x98d890ced7a195f1, labels: &[0x453a08], f: f_453a08 },
+    ee_core::rec::Fn { entry: 0x450684, end: 0x450d08, hash: 0x3543c986c8760837, labels: &[0x450ce8], f: f_450684_x },
+    ee_core::rec::Fn { entry: 0x451de4, end: 0x452060, hash: 0x45c198a46ead478a, labels: &[0x45204c], f: f_451de4_x },
 ];

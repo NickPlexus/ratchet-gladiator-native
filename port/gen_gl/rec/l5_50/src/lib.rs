@@ -18401,6 +18401,7 @@ return;
 }
 pub fn f_626338(c: &mut Cpu) {
 if c.hand(0x626338) { return; }
+let ra0 = c.g(31) as u32;
 'b: {
 if !c.poll(5) { if c.pc != 0x626338 || !c.slow(0x626348, 0x0) { return; } break 'b; }
 let t = c.icount;
@@ -18424,7 +18425,7 @@ let a = (c.g(3) as u32).wrapping_add(0x0); match c.mem.frd32(a) { Some(v) => { c
 let j = (c.g(4) as u32);
 c.icount = t + 6; c.pc = j; c.npc = j.wrapping_add(4);
 }
-c.tail(); return;
+if c.pc == ra0 { return; } c.tail(); return;
 }
 }
 pub fn f_626364(c: &mut Cpu) {
@@ -22121,6 +22122,42 @@ c.icount = t + 9; c.pc = j; c.npc = j.wrapping_add(4);
 }
 return;
 }
+pub fn f_626374_x(c: &mut Cpu) {
+if c.hand(0x626374) { return; }
+loop {
+match c.pc {
+0x626374 => {
+'b: {
+if !c.poll(2) { if c.pc != 0x626374 || !c.slow(0x626378, 0x0) { return; } break 'b; }
+let t = c.icount;
+let j = (c.g(31) as u32);
+c.s(2, sx32(0u32.wrapping_add(0x3)));
+c.icount = t + 2; c.pc = j; c.npc = j.wrapping_add(4);
+}
+return;
+}
+0x62637c => {
+'b: {
+if !c.poll(2) { if c.pc != 0x62637c || !c.slow(0x626380, 0x0) { return; } break 'b; }
+let t = c.icount;
+let j = (c.g(31) as u32);
+c.s(2, 0u64.wrapping_add(0u64));
+c.icount = t + 2; c.pc = j; c.npc = j.wrapping_add(4);
+}
+return;
+}
+0x626384 => {
+'b: {
+if !c.poll(1) { if c.pc != 0x626384 || !c.slow(0x626384, 0x0) { return; } break 'b; }
+let t = c.icount;
+c.icount = t + 1; c.pc = 0x626388; c.npc = 0x62638c;
+}
+continue;
+}
+_ => { c.tail(); return; }
+}
+}
+}
 pub static FNS: &[ee_core::rec::Fn] = &[
 ee_core::rec::Fn { entry: 0x61d088, end: 0x61d2d0, hash: 0x86b5e0db87868ae6, labels: &[0x61d088], f: f_61d088 },
 ee_core::rec::Fn { entry: 0x61d2d0, end: 0x61d3e8, hash: 0x1f53069a6f56dab4, labels: &[0x61d2d0], f: f_61d2d0 },
@@ -22245,4 +22282,5 @@ ee_core::rec::Fn { entry: 0x628728, end: 0x628800, hash: 0x9b1fa91514f121ef, lab
 ee_core::rec::Fn { entry: 0x628800, end: 0x6288b8, hash: 0xddab94cfd187ed9f, labels: &[0x628800], f: f_628800 },
 ee_core::rec::Fn { entry: 0x6288b8, end: 0x628b88, hash: 0xa2004b451e7f246e, labels: &[0x6288b8], f: f_6288b8 },
 ee_core::rec::Fn { entry: 0x628b88, end: 0x628c68, hash: 0x44e41d06fb1d65e3, labels: &[0x628b88], f: f_628b88 },
+ee_core::rec::Fn { entry: 0x626374, end: 0x626388, hash: 0xa0c5fbda501e7979, labels: &[0x62637c], f: f_626374_x },
 ];

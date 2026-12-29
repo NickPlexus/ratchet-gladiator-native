@@ -158,6 +158,10 @@ pub struct Table {
     /// RAM words at every registered function's entry when built (address, word): a FlushCache that finds one
     /// changed rebuilds the table (`Cpu::rec_flushed`).
     probe: Vec<(u32, u32)>,
+    /// `probe` regrouped for `stale`: neighbouring words (a function's two entry words) as one 8-byte compare (address,
+    /// the two words), the rest one by one. The same words with the same values: only the number of loads changes.
+    probe2: Vec<(u32, u64)>,
+    probe1: Vec<(u32, u32)>,
     /// For each set that does not match and that the table watches (the current level's, and the front-end images'
     /// whatever the level byte): (entry, end, hash) of the first function that fails. The set can match only after that
     /// function does, so `stale` is true when its hash fits RAM now.
@@ -182,13 +186,20 @@ fn partial(mem: &Mem, set: &[Fn], lo: u32, hi: u32) -> Vec<u32> {
         return Vec::new();
     }
     let mut out = Vec::new();
-    for f in set.iter().filter(|f| hash(mem, f.entry, f.end) != f.hash) {
+    // a --logic1 second copy (labels without its entry) goes out together with its function (`build_sets`)
+    for f in set.iter().filter(|f| hash(mem, f.entry, f.end) != f.hash && f.labels.contains(&f.entry)) {
         out.push(f.entry);
         if out.len() * 8 > set.len() || f.labels != [f.entry] {
             return Vec::new();
         }
     }
     out
+}
+
+/// DL_LOGIC1=0 (read once): no --logic1 second copies in the table (A/B and kill switch; default on).
+pub fn logic1() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DL_LOGIC1").is_none_or(|v| v != "0"))
 }
 
 /// DL_REC_LEAVE=lo-hi,lo-hi (hex): these level functions run in the interpreter (bisecting a fault in compiled code).
@@ -232,6 +243,8 @@ impl Table {
             sets: Vec::new(),
             out: Vec::new(),
             probe: Vec::new(),
+            probe2: Vec::new(),
+            probe1: Vec::new(),
             pending: Vec::new(),
             front: Vec::new(),
             front_sets: Vec::new(),
@@ -271,7 +284,8 @@ impl Table {
             // them, and a set that was found not matching gets no entry probe, so without `pending` a front end that
             // finishes loading later (frontbin after Quit Game) would only be picked up by an unrelated rebuild.
             if used || tag.is_none() {
-                for f in set.iter().filter(|f| f.entry >= lo && f.end <= hi) {
+                // (a --logic1 second copy has its function's entry: probed once)
+                for f in set.iter().filter(|f| f.entry >= lo && f.end <= hi && f.labels.contains(&f.entry)) {
                     for a in [f.entry, f.entry + 4] {
                         t.probe.push((a, rd(mem, a)));
                     }
@@ -287,6 +301,11 @@ impl Table {
                 t.front_sets.push(i);
             }
             for f in set.iter() {
+                // recgen_gl.py --logic1: a second, dispatch-form copy entered at the addresses other functions jump into
+                // (labels without the entry); DL_LOGIC1=0 leaves them out (those jumps run in the interpreter as before)
+                if !f.labels.contains(&f.entry) && (!logic1() || out.contains(&f.entry)) {
+                    continue;
+                }
                 if out.contains(&f.entry) {
                     // direct calls inside the set still reach the compiled body: its `hand` test diverts them
                     let i = ((f.entry - lo) / 4) as usize;
@@ -386,7 +405,31 @@ impl Table {
         // reads, in address order (sets of different levels share overlay addresses, so pairs repeat).
         t.probe.sort_unstable();
         t.probe.dedup();
+        let mut i = 0;
+        while i < t.probe.len() {
+            let (a, w) = t.probe[i];
+            match t.probe.get(i + 1) {
+                Some(&(b, v)) if b == a.wrapping_add(4) => {
+                    t.probe2.push((a, w as u64 | (v as u64) << 32));
+                    i += 2;
+                }
+                _ => {
+                    t.probe1.push((a, w));
+                    i += 1;
+                }
+            }
+        }
         t
+    }
+
+    /// `pc` is the entry of a compiled function with no stub bit after it in its body (a hook there needs the interpreter).
+    fn entry_clean(&self, pc: u32, stub_bits: &[u64]) -> bool {
+        let k = self.spans.partition_point(|&(e, _)| e <= pc);
+        let Some(&(entry, end)) = k.checked_sub(1).and_then(|k| self.spans.get(k)) else { return false };
+        entry == pc && (pc + 4..end).step_by(4).all(|a| {
+            let i = ((a & 0x01ff_ffff) >> 2) as usize;
+            stub_bits[i >> 6] >> (i & 63) & 1 == 0
+        })
     }
 
     /// A hand-written function replaces the one at `entry`.
@@ -432,7 +475,27 @@ impl Table {
 
     /// Code at a function entry changed since the build, or a set that did not match can now (its first failing function fits).
     pub fn stale(&self, mem: &Mem) -> bool {
-        self.probe.iter().any(|&(a, w)| rd(mem, a) != w) || self.pending.iter().any(|&(e, en, h)| hash(mem, e, en) == h)
+        self.probe_differs(mem) || self.pending.iter().any(|&(e, en, h)| hash(mem, e, en) == h)
+    }
+
+    /// Whether a probed word differs from its build-time value. ~19k probes on a level, one cache miss per function
+    /// mostly: the pairs halve the loads and 32 compares go between exit tests (DL_STALE_PAIRS=0: one word at a time).
+    fn probe_differs(&self, mem: &Mem) -> bool {
+        static PAIRS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("DL_STALE_PAIRS").is_none_or(|v| v != "0"));
+        if !*PAIRS {
+            return self.probe.iter().any(|&(a, w)| rd(mem, a) != w);
+        }
+        let ram = &mem.ram[..];
+        for c in self.probe2.chunks(32) {
+            let mut d = 0u64;
+            for &(a, w) in c {
+                d |= u64::from_le_bytes(ram[a as usize..a as usize + 8].try_into().unwrap()) ^ w;
+            }
+            if d != 0 {
+                return true;
+            }
+        }
+        self.probe1.iter().any(|&(a, w)| rd(mem, a) != w)
     }
 
     /// Diagnostics (ORACLE_REC_LOG=1): the probes that differ, with the owner of the first few.
@@ -551,6 +614,36 @@ impl Cpu {
         }
     }
 
+    /// [LOGIC-4] The PC is at the entry of a compiled function `f` that carries a stub bit for a COLD_HOOKS rule (hudmesh,
+    /// horplus, tiesplit ...): the compiled code runs instead of the whole function in the interpreter. Its prologue
+    /// (`hand` -> `cold_entry`) runs the hook, as it does for compiled callers; the interpreter's next step would have
+    /// run the same `cold::stub` at this instruction. Only when that step has nothing to do before it (no event due, no
+    /// interrupt line dirty), the bit is the hook's alone (no `add_stub` / watch / call trace there), no speed hand sits
+    /// there and no other stub bit lies in the body. `stub_done` keeps the first block, should it fall back to the
+    /// interpreter, from running the stub a second time at the same instruction. True: the compiled function ran.
+    /// DL_HOOK_REC=0: never (the interpreter runs it as before).
+    #[inline(never)]
+    fn hooked_call(&mut self, f: fn(&mut ee_core::cpu::Cpu)) -> bool {
+        static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("DL_HOOK_REC").is_none_or(|v| v != "0"));
+        let pc = self.pc;
+        if !*ON || self.cold.is_none() || self.icount >= self.mem.due || self.mem.irq_dirty || self.npc != pc.wrapping_add(4)
+            || pc == crate::VBLANK_WAIT || pc == crate::POLL_HEAD || pc == crate::POLL_HEAD2 || self.trace_call.is_some()
+            || self.stubs.contains_key(&pc) || self.watch.contains(&pc)
+        {
+            return false;
+        }
+        match self.rec.as_ref() {
+            Some(t) if !t.has_hand(pc) && t.entry_clean(pc, &self.stub_bits) => {}
+            _ => return false,
+        }
+        self.stub_done = (pc, self.icount);
+        if *crate::SLOW_ON {
+            self.dyn_stats[3] += 1;
+        }
+        f(self.core_mut());
+        true
+    }
+
     #[inline(always)]
     fn step_rec_impl<const INL: bool>(&mut self) {
         if self.pc == crate::VBLANK_WAIT && self.vsync_armed && self.vblank_cb.is_some() {
@@ -567,7 +660,13 @@ impl Cpu {
         };
         if let Some(f) = f {
             let i = (((self.pc & 0x01ff_ffff) >> 2)) as usize;
-            if self.stub_bits[i >> 6] >> (i & 63) & 1 == 0 {
+            let hooked = self.stub_bits[i >> 6] >> (i & 63) & 1 != 0;
+            if hooked {
+                let (pc, n) = (self.pc, self.icount);
+                if self.hooked_call(f) && (self.pc != pc || self.icount != n) {
+                    return;
+                }
+            } else {
                 let (pc, n) = (self.pc, self.icount);
                 let t = crate::PROF.then(std::time::Instant::now);
                 f(self.core_mut());
@@ -924,6 +1023,10 @@ impl Cpu {
                 f(self.core_mut());
                 return;
             }
+            // a hooked entry: the compiled function, its prologue runs the hook (back anywhere else: the loop below goes on)
+            if self.hooked_call(f) && self.pc == ret {
+                return;
+            }
         }
         #[cfg(feature = "ee-trace")]
         let trace_start = crate::ee_trace::interpreter_steps();
@@ -938,6 +1041,7 @@ impl Cpu {
         // pc just moved on by one word the table lookups of `step_rec_impl` cannot hit and are skipped.
         let mut transfer = true;
         let mut steps = 0u64;
+        let t0 = if *crate::SLOW_ON { crate::vu0aot::rdtsc() } else { 0 };
         while !(self.pc == ret && (self.r[29] as u32 == sp || self.r[29] as u32 == up) || self.pc == ret2 && self.r[29] as u32 == up) {
             if self.stop.is_some() || self.unwind_wait() {
                 break;
@@ -966,6 +1070,9 @@ impl Cpu {
         if *crate::SLOW_ON {
             // 0 = a call or tail into code without a compiled entry: target, return address, interpreter steps
             *crate::SLOW_HIST.lock().unwrap().entry((t, ret, 0)).or_insert(0) += steps;
+            self.dyn_stats[0] += 1;
+            self.dyn_stats[1] += steps;
+            self.dyn_stats[2] += crate::vu0aot::rdtsc().wrapping_sub(t0);
         }
         #[cfg(feature = "ee-trace")]
         if let Some(start) = trace_start {

@@ -23,6 +23,10 @@ pub struct Out {
     pub pend: Vec<usize>,
     /// Optional GIF prefix for a one-field diagnostic in dl-shot. An empty prefix selects failed runs.
     pub trace_packet: Option<Vec<u128>>,
+    /// Native ties of the field (DL_NATIVE_TIES): instance records and batches its markers name.
+    pub ties: super::ties::TieField,
+    /// Offline check (examples/ties_check.rs): the output range of every tie instance run.
+    pub tie_runs: Option<Vec<(usize, usize)>>,
 }
 
 #[derive(Default, Clone)]
@@ -268,6 +272,8 @@ pub struct Vif1 {
     dead: Vec<bool>,
     /// Profiling: (ops queued, ops skipped, words queued, words skipped, marks seen, flushes).
     pub cnt: [u64; 12],
+    /// Native ties (DL_NATIVE_TIES): model keys, instance runs recorded instead of run.
+    pub tie: super::ties::State,
 }
 
 impl Default for Vif1 {
@@ -311,6 +317,7 @@ impl Vif1 {
             pend: Vec::new(),
             dead: Vec::new(),
             cnt: [0; 12],
+            tie: super::ties::State::new(),
         }
     }
 
@@ -330,6 +337,7 @@ impl Vif1 {
         for (k, &(at, ph)) in marks.iter().enumerate() {
             let end = marks.get(k + 1).map(|m| m.0).unwrap_or(w.len()).min(w.len());
             let mut i = at;
+            self.tie.cur_mark = ph & !0xf;
             while i < end {
                 if lazy && self.buf.is_empty() {
                     if let St::Unpack { cmd, imm, num, left } = self.st {
@@ -353,6 +361,9 @@ impl Vif1 {
                                 self.flush(vu);
                             }
                             let base = ((imm & 0x3ff) + if imm & 0x8000 != 0 { self.tops } else { 0 }) as usize;
+                            if self.tie.on != 0 && super::vu1aot::native_prog(vu) == Some(super::ties::PROG) {
+                                self.tie.note_unpack(cmd, imm, num, base, &w[i..i + left]);
+                            }
                             out.stats.unpack_fill += unpack_core(&w[i..i + left], cmd, imm, num, base,
                                 self.cl, self.wl, self.mode, self.mask, &mut self.row, &self.col, &mut vu.data);
                             let last = i + left - 1;
@@ -637,14 +648,39 @@ impl Vif1 {
         let (p0, c0) = (vu.st.pairs, vu.st.cycles);
         let id = out.prog;
         let start = out.qs.len();
+        let tie_prog = (self.tie.on != 0 || out.tie_runs.is_some()) && super::vu1aot::native_prog(vu) == Some(super::ties::PROG);
+        let tie = if tie_prog && self.tie.on != 0 {
+            super::ties::before(&mut self.tie, addr, vu, top, itop, out)
+        } else {
+            super::ties::Pre::Run
+        };
+        let tie_run = tie_prog && (addr == 0 || addr == 0x10);
+        if matches!(tie, super::ties::Pre::Done) {
+            out.stats.prog_runs[(id & 15) as usize] += 1;
+            if let Some(r) = out.tie_runs.as_mut() {
+                r.push((start, out.qs.len()));
+            }
+            return;
+        }
         let glass_material = if addr == 0x50 && id == 15 { station_glass_material(&vu.data) } else { None };
         let trace = out.trace_packet.as_ref().map(|_| (out.qs.len(), vu.data.clone(), vu.vf, vu.vi, vu.acc, vu.tpc));
         // (a run that errors leaves the packets it already sent; the field goes on)
+        let prep_timed = (matches!(tie, super::ties::Pre::Prep(_)) && super::ties::TIMING.load(std::sync::atomic::Ordering::Relaxed)).then(std::time::Instant::now);
         let result = vu.run(addr, top, itop, out);
+        if let Some(t) = prep_timed {
+            super::ties::PREP_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            super::ties::PREP_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if result.is_err() {
             out.stats.run_errs += 1;
         }
         out.flush_kicks(&vu.data);
+        super::ties::after(&mut self.tie, tie, vu, out, start);
+        if tie_run {
+            if let Some(r) = out.tie_runs.as_mut() {
+                r.push((start, out.qs.len()));
+            }
+        }
         if let Some(material) = glass_material {
             let output = &out.qs[start..];
             // The first three qwords are the packed strip tag, STQ, and the
@@ -754,6 +790,9 @@ impl Vif1 {
         let flg = imm & 0x8000 != 0;
         let base = ((imm & 0x3ff) + if flg { self.tops } else { 0 }) as usize;
         let src = std::mem::take(&mut self.buf);
+        if self.tie.on != 0 && super::vu1aot::native_prog(vu) == Some(super::ties::PROG) {
+            self.tie.note_unpack(cmd, imm, num, base, &src);
+        }
         let fills = unpack_core(&src, cmd, imm, num, base, self.cl, self.wl, self.mode, self.mask, &mut self.row, &self.col, &mut vu.data);
         self.buf = src;
         out.stats.unpack_fill += fills;

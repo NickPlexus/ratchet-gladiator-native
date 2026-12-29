@@ -8758,6 +8758,7 @@ pub fn f_5fa048(c: &mut Cpu) {
 
 pub fn f_5fa118(c: &mut Cpu) {
     if c.hand(0x5fa118) { return; }
+    let ra0 = c.g(31) as u32;
     'b: {
         if !c.poll(13) { if c.pc != 0x5fa118 || !c.slow(0x5fa148, 0x0) { return; } break 'b; }
         let t = c.icount;
@@ -9120,7 +9121,7 @@ pub fn f_5fa118(c: &mut Cpu) {
             
             c.icount = t + 6; c.pc = j; c.npc = j.wrapping_add(4);
         }
-        c.tail(); return;
+        if c.pc == ra0 { return; } c.tail(); return;
     }
 }
 

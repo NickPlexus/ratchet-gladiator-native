@@ -8057,6 +8057,7 @@ pub fn f_582a08(c: &mut Cpu) {
 
 pub fn f_582b00(c: &mut Cpu) {
     if c.hand(0x582b00) { return; }
+    let ra0 = c.g(31) as u32;
     'm_582b4c: {
         'm_582b34: {
             'b: {
@@ -8211,7 +8212,7 @@ pub fn f_582b00(c: &mut Cpu) {
                                 
                                 c.icount = t + 6; c.pc = j; c.npc = j.wrapping_add(4);
                             }
-                            c.tail(); return;
+                            if c.pc == ra0 { return; } c.tail(); return;
                         }
                     }
                 } else {

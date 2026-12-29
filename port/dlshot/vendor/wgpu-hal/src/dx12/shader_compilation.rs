@@ -22,6 +22,8 @@ pub(super) struct CompilerFxc {
 
 pub(super) struct CompilerDynamicDxc {
     max_shader_model: wgt::DxcShaderModel,
+    /// PORT CHANGE (DRAW-6): the DLL and version, for the disk cache key
+    tag: String,
     compiler: Dxc::IDxcCompiler3,
     // Has to be held onto for the lifetime of the device otherwise shaders will fail to compile.
     // Only needed when using dynamic linking.
@@ -47,6 +49,7 @@ impl CompilerContainer {
     }
 
     pub(super) fn new_dynamic_dxc(dxc_path: PathBuf) -> Result<Self, GetContainerError> {
+        let files = if dxc_path.is_absolute() { alloc::vec![dxc_path.clone()] } else { super::disk_cache::dll_candidates(&dxc_path.to_string_lossy()) };
         let dxc = DxcLib::new_dynamic(dxc_path)
             .map_err(|e| GetContainerError::FailedToLoad("dxcompiler.dll", e))?;
 
@@ -60,8 +63,10 @@ impl CompilerContainer {
             }
         }
 
+        let tag = alloc::format!("dxc {major}.{minor} {}", super::disk_cache::file_id(&files));
         Ok(Self::DynamicDxc(CompilerDynamicDxc {
             max_shader_model: wgt::DxcShaderModel::from_dxc_version(major, minor),
+            tag,
             compiler,
             _dxc: dxc,
         }))
@@ -89,6 +94,15 @@ impl CompilerContainer {
         #[cfg(not(static_dxc))]
         {
             panic!("Attempted to create a static DXC shader compiler, but the static-dxc feature was not enabled")
+        }
+    }
+
+    /// PORT CHANGE (DRAW-6): which compiler this is, for the disk cache key (disk_cache.rs).
+    pub(super) fn cache_tag(&self) -> String {
+        match self {
+            CompilerContainer::Fxc(..) => alloc::format!("fxc {}", super::disk_cache::file_id(&super::disk_cache::dll_candidates(FxcLib::PATH))),
+            CompilerContainer::DynamicDxc(CompilerDynamicDxc { tag, .. }) => tag.clone(),
+            CompilerContainer::StaticDxc(..) => String::from("dxc static"),
         }
     }
 

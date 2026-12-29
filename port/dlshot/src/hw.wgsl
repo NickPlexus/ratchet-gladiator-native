@@ -3,6 +3,13 @@
 // fixed-function blending with C = source alpha, destination alpha or the blend constant (FIX / 128).
 
 override gs_anisotropy: f32 = 1.0;
+// 1: anisotropic filtering by the GPU's sampler where the wrap modes allow it; 0 (DL_ANISO_HW=0): the shader loop only.
+override gs_aniso_hw: f32 = 1.0;
+// DL_DRAW_EARLYZ (hw.rs Key::nd): 1 = the pipeline's draws cannot fail the alpha test, no discard compiled in (early depth)
+override gs_no_atst: f32 = 0.0;
+// DL_DRAW_FSCLASS (hw.rs Key::cls, fs_class): 0 every path; 1 no texture; 2 game textures only; 3 game textures and HD
+// replacements. A class leaves out the code its draws never reach.
+override gs_cls: f32 = 0.0;
 // Mip level choice: 0 from the real screen footprint (default), 1 the game's Q/K choice (DL_MIP_GAME=1),
 // 2 / 3 = 1 / 0 tinted by level (DL_MIP_VIEW=game / DL_MIP_VIEW=1).
 override gs_mip_mode: f32 = 1.0; // TODO SETTINGS-2: 0 once hw.rs passes the constant and frames are checked
@@ -19,8 +26,18 @@ struct St {
 @group(0) @binding(0) var<storage, read> sts: array<St>;
 @group(0) @binding(1) var<uniform> view: vec4<f32>; // 2 / (w * scale), 2 / (h * scale), scale, 0
 @group(0) @binding(2) var<storage, read> cluts: array<u32>; // PSMT8H palettes, 256 RGBA8 words each (St c.w = palette number)
+// Anisotropic linear samplers (anisotropy_clamp = DL_ANISO) by wrap mode, u then v: r repeat, c clamp.
+@group(0) @binding(3) var smp_rr: sampler;
+@group(0) @binding(4) var smp_rc: sampler;
+@group(0) @binding(5) var smp_cr: sampler;
+@group(0) @binding(6) var smp_cc: sampler;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(2) @binding(0) var blend_dst: texture_2d<f32>;
+// DL_TWEEN (TWEEN-1, hw.rs Tween): the field drawn again for another camera. f maps a vertex of this target (NDC x, y down,
+// depth 0..1, w 1) to its clip position for that camera; on.x 1: this draw moves, on.y 1: its texture coordinates follow
+// the screen too (a draw sampling its own target under itself); on.zw: the target's size in pixels. on.x 0: as before.
+struct Tw { f: mat4x4<f32>, on: vec4<f32> };
+@group(0) @binding(7) var<uniform> tw: Tw;
 
 struct VIn {
     @location(0) pos: vec2<f32>,
@@ -48,6 +65,22 @@ fn vs(v: VIn, @builtin(instance_index) inst: u32) -> VOut {
     o.stq = v.stq;
     o.fog = v.fog;
     o.st = v.st + inst;
+    if tw.on.x != 0.0 {
+        // Kept homogeneous: the GPU then interpolates colour, STQ and UV with 1 / w', which is linear on the field's own
+        // screen (what the GS drew), and clips w' <= 0. Depth stays inside 0..w' so a far surface is not cut away.
+        let h = tw.f * vec4<f32>(p.x, p.y, v.z, 1.0);
+        o.pos = vec4<f32>(h.x, -h.y, select(h.z, clamp(h.z, 0.0, h.w), h.w > 0.0), h.w);
+        let s = sts[o.st];
+        if tw.on.y != 0.0 && h.w > 1e-6 && (s.a.x & 2u) == 0u && abs(v.stq.z) > 1e-20 {
+            // the texel this vertex reads, moved as far as the vertex moved on the screen (native pixels); Q = w' makes
+            // S/Q, T/Q linear on the new screen
+            let half = tw.on.zw * 0.5;
+            let tsz = vec2<f32>(f32(s.a.z), f32(s.a.w));
+            let moved = ((h.xy / h.w - p) * half) / view.z;
+            let uv = v.stq.xy / v.stq.z * tsz + moved;
+            o.stq = vec3<f32>(uv / tsz * h.w, h.w);
+        }
+    }
     return o;
 }
 
@@ -81,7 +114,7 @@ fn texel(s: St, x: i32, y: i32, lv: u32) -> vec4<f32> {
     let th = max(s.a.w >> lv, 1u);
     let xx = wrap(s.b.x, x, tw, s.b.z >> lv, s.b.w >> lv);
     let yy = wrap(s.b.y, y, th, s.c.x >> lv, s.c.y >> lv);
-    if (s.a.x & (1u << 30u)) != 0u {
+    if gs_cls == 0.0 && (s.a.x & (1u << 30u)) != 0u {
         // the target itself (snapshot in GS units: rgb 0..255, alpha a / 128), at the centre of the scaled texel
         let sc = src_scale(s);
         let d = textureDimensions(tex);
@@ -104,7 +137,7 @@ fn texel(s: St, x: i32, y: i32, lv: u32) -> vec4<f32> {
         return g;
     }
     var coord = vec2<u32>(min(xx, tw - 1u), min(yy, th - 1u));
-    if (s.c.w & (1u << 22u)) != 0u {
+    if (gs_cls == 0.0 || gs_cls == 3.0) && (s.c.w & (1u << 22u)) != 0u {
         let storage = hd_storage_size(s, lv, vec2<u32>(tw, th));
         let ratio = textureDimensions(tex, i32(lv)) / storage;
         coord = min(vec2<u32>(xx, yy), storage - vec2<u32>(1u));
@@ -201,12 +234,12 @@ fn sample_hd_rgb(s: St, uv: vec2<f32>, lv: u32, bil: bool) -> vec3<f32> {
 
 fn sample_lv(s: St, pu: f32, pv: f32, lv: u32, bil: bool) -> vec4<f32> {
     // A scaled target with clamped wrap modes is sampled at its own resolution.
-    if (s.a.x & (3u << 30u)) == (1u << 30u) && (s.c.w & (1u << 23u)) == 0u && src_scale(s) > 1u && (s.b.x == 1u || s.b.x == 2u) && (s.b.y == 1u || s.b.y == 2u) {
+    if gs_cls == 0.0 && (s.a.x & (3u << 30u)) == (1u << 30u) && (s.c.w & (1u << 23u)) == 0u && src_scale(s) > 1u && (s.b.x == 1u || s.b.x == 2u) && (s.b.y == 1u || s.b.y == 2u) {
         return sample_target_hi(s, pu, pv, bil);
     }
     let uv = vec2<f32>(pu, pv) * (1.0 / f32(1u << lv));
     let native = sample_native(s, uv.x, uv.y, lv, bil);
-    if (s.c.w & (1u << 22u)) != 0u && (s.a.x & (1u << 30u)) == 0u {
+    if (gs_cls == 0.0 || gs_cls == 3.0) && (s.c.w & (1u << 22u)) != 0u && (s.a.x & (1u << 30u)) == 0u {
         return vec4<f32>(sample_hd_rgb(s, uv, lv, bil), native.a);
     }
     return native;
@@ -225,6 +258,44 @@ fn sample_aniso(s: St, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, mxl: u32, mm
     let minor = max(abs(dx.x * dy.y - dx.y * dy.x) / major, 1.0);
     if !(major > 1.5 * minor) {
         return fallback;
+    }
+    if gs_aniso_hw != 0.0 && s.b.x <= 1u && s.b.y <= 1u && (s.c.w & (1u << 23u)) == 0u {
+        let size = s.a.zw;
+        let dims = textureDimensions(tex, 0);
+        if all(size > vec2<u32>(0u)) && all(dims >= size) && all(dims % size == vec2<u32>(0u)) {
+            // Footprint in texels of the bound texture (an HD replacement has ratio x more than the native one).
+            let ratio = vec2<f32>(dims / size);
+            let hx = dx * ratio;
+            let hy = dy * ratio;
+            let hxx = dot(hx, hx);
+            let hyy = dot(hy, hy);
+            let h_major = sqrt(max(hxx, hyy));
+            let dir = select(hy, hx, hxx >= hyy) / h_major;
+            let h_minor = abs(hx.x * hy.y - hx.y * hy.x) / h_major;
+            // Never finer than the game's level (gs_lod), never coarser than MXL.
+            let top = exp2(f32(mxl));
+            let minor_len = clamp(max(h_minor, exp2(gs_lod)), 1.0, top);
+            let major_len = clamp(h_major, minor_len, top * gs_anisotropy);
+            let fd = vec2<f32>(dims);
+            let gx = dir * major_len / fd;
+            let gy = vec2<f32>(-dir.y, dir.x) * minor_len / fd;
+            let coord = uv / vec2<f32>(size);
+            var hw_t: vec4<f32>;
+            if s.b.x == 0u {
+                if s.b.y == 0u {
+                    hw_t = textureSampleGrad(tex, smp_rr, coord, gx, gy);
+                } else {
+                    hw_t = textureSampleGrad(tex, smp_rc, coord, gx, gy);
+                }
+            } else {
+                if s.b.y == 0u {
+                    hw_t = textureSampleGrad(tex, smp_cr, coord, gx, gy);
+                } else {
+                    hw_t = textureSampleGrad(tex, smp_cc, coord, gx, gy);
+                }
+            }
+            return vec4<f32>(floor(hw_t.rgb * 255.0 + 0.001), fallback.a);
+        }
     }
     let taps = u32(min(gs_anisotropy, ceil(major / minor)));
     // Honor the game's Q/K mip choice even when the anisotropic footprint is narrower.
@@ -253,6 +324,10 @@ fn fs_shadow_count(i: VOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
+    return fs_body(i);
+}
+
+fn fs_body(i: VOut) -> vec4<f32> {
     var stq_dx = vec3<f32>(0.0);
     var stq_dy = vec3<f32>(0.0);
     if gs_anisotropy > 1.0 || gs_mip_mode == 0.0 || gs_mip_mode == 3.0 {
@@ -262,7 +337,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
     let s = sts[i.st];
     let fl = s.a.x;
     var c = clamp(floor(i.rgba), vec4<f32>(0.0), vec4<f32>(255.0));
-    if (fl & 1u) != 0u {
+    if gs_cls != 1.0 && (fl & 1u) != 0u {
         var pu: f32;
         var pv: f32;
         if (fl & 2u) != 0u {
@@ -296,7 +371,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         }
         var t: vec4<f32>;
         let native_pixel = (i.pos.xy - vec2<f32>(0.5)) / view.z + vec2<f32>(0.5);
-        if (s.c.w & (1u << 19u)) != 0u && all(abs(vec2<f32>(pu, pv) - native_pixel) <= vec2<f32>(0.125)) {
+        if gs_cls == 0.0 && (s.c.w & (1u << 19u)) != 0u && all(abs(vec2<f32>(pu, pv) - native_pixel) <= vec2<f32>(0.125)) {
             // The console samples the current pixel. Resolve to the corresponding high-resolution
             // pixel so adjacent native texels don't carry alpha across the shadow edge.
             let alpha = textureLoad(tex, vec2<i32>(i.pos.xy), 0).a;
@@ -359,7 +434,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         let fc = vec3<f32>(f32(s.c.z & 255u), f32((s.c.z >> 8u) & 255u), f32((s.c.z >> 16u) & 255u));
         c = vec4<f32>(floor((c.rgb * f + fc * (255.0 - f)) / 256.0), c.a);
     }
-    if (fl & 64u) != 0u {
+    if (fl & 64u) != 0u && gs_no_atst == 0.0 {
         let aref = f32((fl >> 10u) & 255u);
         var ok = true;
         switch (fl >> 7u) & 7u {
@@ -376,7 +451,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
             discard;
         }
     }
-    if (s.c.w & (1u << 16u)) != 0u && ((s.c.w & (1u << 18u)) == 0u || c.a >= 128.0) {
+    if gs_cls == 0.0 && (s.c.w & (1u << 16u)) != 0u && ((s.c.w & (1u << 18u)) == 0u || c.a >= 128.0) {
         // (A - B) * C / 128 + D with the codes in c.z bits 24-31 (A, B, D: 0 Cs, 1 Cd, 2 zero; C: 0 As, 1 Ad, 2 FIX)
         let dpx = textureLoad(blend_dst, vec2<i32>(i.pos.xy), 0);
         let dst = vec3<i32>(floor(clamp(dpx.rgb, vec3<f32>(0.0), vec3<f32>(255.0))));
@@ -395,6 +470,111 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         a = max(a, 128.0);
     }
     return vec4<f32>(c.rgb, a / 128.0);
+}
+
+
+// ---- Native ties (ties.rs, DL_NATIVE_TIES): the tie program's vertices computed here instead of by VU1 ----
+struct TieV { d: vec4<f32>, p: vec4<f32>, stq: vec4<f32> }; // d.w: colour index (bits)
+struct TieI { r: array<vec4<f32>, 6>, cbase: u32, cull: u32, pad0: u32, pad1: u32 };
+struct TieP {
+    st: u32, zmax: u32, pad0: u32, pad1: u32,
+    ofs: vec2<f32>, pscale: f32, inv_z: f32,
+    ndc: vec2<f32>, pad2: vec2<f32>,
+};
+@group(3) @binding(0) var<storage, read> tie_v: array<TieV>;
+@group(3) @binding(1) var<storage, read> tie_t: array<vec4<u32>>; // corners (strip order), meta
+@group(3) @binding(2) var<storage, read> tie_i: array<TieI>;
+@group(3) @binding(3) var<storage, read> tie_c: array<u32>;
+@group(3) @binding(4) var<uniform> tie_p: TieP;
+// DL_DRAW_MERGE (draw_merge.rs): the draws' parameters in an array and the instance table (instance slot -> record, draw)
+@group(3) @binding(4) var<storage, read> tie_pm: array<TieP>;
+@group(3) @binding(5) var<storage, read> tie_r: array<vec2<u32>>;
+
+struct VOutTie {
+    @builtin(position) pos: vec4<f32>,
+    // the GS interpolates colour, STQ and fog linearly on the screen
+    @location(0) @interpolate(linear) rgba: vec4<f32>,
+    @location(1) @interpolate(linear) stq: vec3<f32>,
+    @location(2) @interpolate(linear) fog: f32,
+    @location(3) @interpolate(flat) st: u32,
+};
+
+// VU1: acc = row3, + row0 x, + row1 y, then + row2 z; P = d + p * row4.x (the LOD morph)
+fn tie_clip(i: TieI, v: TieV) -> vec4<f32> {
+    let p = v.d.xyz + v.p.xyz * i.r[4].x;
+    return i.r[3] + i.r[0] * p.x + i.r[1] * p.y + i.r[2] * p.z;
+}
+
+// ftoi4 of the projected x, y as 12.4 integers (the back-face test runs on what the GS would get)
+fn tie_xy(c: vec4<f32>) -> vec2<f32> {
+    let q = 1.0 / c.w;
+    return vec2<f32>(vec2<i32>(vec2<f32>(c.x * q, c.y * q) * 16.0)) / 16.0;
+}
+
+@vertex
+fn vs_tie(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOutTie {
+    return tie_vertex(vi, ii, tie_p);
+}
+
+@vertex
+fn vs_tie_m(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOutTie {
+    let r = tie_r[ii];
+    return tie_vertex(vi, r.x, tie_pm[r.y]);
+}
+
+fn tie_vertex(vi: u32, ii: u32, tp: TieP) -> VOutTie {
+    let t = tie_t[vi / 3u];
+    let k = vi % 3u;
+    let inst = tie_i[ii];
+    let v = tie_v[select(select(t.z, t.y, k == 1u), t.x, k == 0u)];
+    let c = tie_clip(inst, v);
+    let q = 1.0 / c.w;
+    var o: VOutTie;
+    // GS 12.4 position (not truncated) -> the target's NDC as hw.rs maps a GS vertex
+    let g = vec2<f32>(c.x * q, c.y * q) * 16.0;
+    let n = ((g - tp.ofs) / 16.0 * tp.pscale + vec2<f32>(0.5)) * tp.ndc - vec2<f32>(1.0);
+    // Z as the GS gets it: ftoi4(z / w) >> 4, 24 bits, clamped to the Z format
+    let zi = u32((i32(c.z * q * 16.0) >> 4u) & 0xffffff);
+    let z = f32(min(zi, tp.zmax)) * tp.inv_z;
+    o.pos = vec4<f32>(n.x * c.w, -n.y * c.w, z * c.w, c.w);
+    var sq = q;
+    if tw.on.x != 0.0 {
+        // DL_TWEEN: the same clip vector moved by f (w'' = c.w * w'); colour and STQ stay linear on the screen as the GS
+        // does, so STQ / w' keeps S/Q, T/Q linear on the field's own screen
+        let h = tw.f * (o.pos * vec4<f32>(1.0, -1.0, 1.0, 1.0));
+        o.pos = vec4<f32>(h.x, -h.y, select(h.z, clamp(h.z, 0.0, h.w), h.w > 0.0), h.w);
+        sq = select(q, 1.0 / h.w, abs(h.w) > 1e-20);
+    }
+    // back-face run (entry 2): the triangle's MAC sign / zero bits against the strip's winding XOR the instance's flags
+    if (inst.cull & 0x80000000u) != 0u && (t.w & 2u) != 0u {
+        let a = tie_xy(tie_clip(inst, tie_v[t.x]));
+        let b = tie_xy(tie_clip(inst, tie_v[t.y]));
+        let e = tie_xy(tie_clip(inst, tie_v[t.z]));
+        let u = b - a;
+        let w = e - b;
+        let cz = select(u.x * w.y - u.y * w.x, w.x * u.y - w.y * u.x, (t.w & 1u) != 0u);
+        let mac = select(select(0u, 0x20u, cz < 0.0), 0x02u, cz == 0.0);
+        if mac == ((inst.cull ^ (t.w >> 16u)) & 0xffffu) {
+            o.pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        }
+    }
+    o.stq = v.stq.xyz * sq;
+    let col = tie_c[inst.cbase + bitcast<u32>(v.d.w)];
+    o.rgba = vec4<f32>(f32(col & 0xffu), f32((col >> 8u) & 0xffu), f32((col >> 16u) & 0xffu), f32(col >> 24u));
+    o.fog = f32((u32(i32(inst.r[5].w * 16.0)) >> 4u) & 0xffu);
+    o.st = tp.st;
+    return o;
+}
+
+@fragment
+fn fs_tie(i: VOutTie) -> @location(0) vec4<f32> {
+    var o: VOut;
+    o.pos = i.pos;
+    o.rgba = i.rgba;
+    o.stq = i.stq;
+    o.fog = i.fog;
+    o.st = i.st;
+    return fs_body(o);
 }
 
 // present: the target (GS units) stretched to the window, 0..255 -> 0..1
@@ -606,6 +786,44 @@ fn fs_date_ms1(@builtin(position) p: vec4<f32>, @builtin(sample_index) sample: u
     if textureLoad(date_ms, vec2<i32>(p.xy), i32(sample)).a < 1.0 {
         discard;
     }
+}
+
+// DL_DRAW_DATE_MASK=1 (DRAW-4): the same set-up once per pixel, the samples to mark as the output coverage mask
+// (fs_date_ms* run once per sample: 8 invocations a pixel at MSAA 8 over the whole target). Same tests as there, NaN included.
+@fragment
+fn fs_date_mask0(@builtin(position) p: vec4<f32>) -> @builtin(sample_mask) u32 {
+    let c = vec2<i32>(p.xy);
+    var m = 0u;
+    for (var k = 0u; k < textureNumSamples(date_ms); k++) {
+        if !(textureLoad(date_ms, c, i32(k)).a >= 1.0) {
+            m |= 1u << k;
+        }
+    }
+    return m;
+}
+
+@fragment
+fn fs_date_mask1(@builtin(position) p: vec4<f32>) -> @builtin(sample_mask) u32 {
+    let c = vec2<i32>(p.xy);
+    var m = 0u;
+    for (var k = 0u; k < textureNumSamples(date_ms); k++) {
+        if !(textureLoad(date_ms, c, i32(k)).a < 1.0) {
+            m |= 1u << k;
+        }
+    }
+    return m;
+}
+
+// DL_PASS_MERGE (DRAW-2): the MSAA target resolved (the average of its samples) only inside the scissor, for a frame read
+@fragment
+fn fs_ms_resolve(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = vec2<i32>(p.xy);
+    let n = textureNumSamples(date_ms);
+    var s = vec4<f32>(0.0);
+    for (var k = 0u; k < n; k++) {
+        s += textureLoad(date_ms, c, i32(k));
+    }
+    return s / f32(n);
 }
 
 // Z re-layout (hw.rs zcopy): this target's depth = the main scene's Z buffer read with this target's FBW (GS pages are 64 x 32)

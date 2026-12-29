@@ -1157,6 +1157,9 @@ impl CommandEncoder {
                             "Begin encoding render pass with '{}' label",
                             pass.label.as_deref().unwrap_or("")
                         );
+                        // PORT CHANGE (dl-shot DRAW-6): crate::port_timing
+                        #[cfg(feature = "std")]
+                        let timed = crate::port_timing::on().then(|| (std::time::Instant::now(), pass.label.clone(), pass.commands.len() as u64));
                         let res = render::encode_render_pass(
                             &mut state,
                             pass,
@@ -1166,6 +1169,10 @@ impl CommandEncoder {
                             occlusion_query_set,
                             multiview_mask,
                         );
+                        #[cfg(feature = "std")]
+                        if let Some((t, label, n)) = timed {
+                            crate::port_timing::add(label.as_deref().unwrap_or("?"), t.elapsed().as_nanos() as u64, n);
+                        }
                         match res.as_ref() {
                             Err(err) => {
                                 api_log!("Finished encoding render pass ({err:?})")

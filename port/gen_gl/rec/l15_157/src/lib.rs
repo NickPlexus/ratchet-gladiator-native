@@ -10156,6 +10156,7 @@ pub fn f_649648(c: &mut Cpu) {
 
 pub fn f_6497c0(c: &mut Cpu) {
     if c.hand(0x6497c0) { return; }
+    let ra0 = c.g(31) as u32;
     'm_649884: {
         'm_649858: {
             'm_649824: {
@@ -13321,7 +13322,7 @@ pub fn f_6497c0(c: &mut Cpu) {
                     
                     c.icount = t + 6; c.pc = j; c.npc = j.wrapping_add(4);
                 }
-                c.tail(); return;
+                if c.pc == ra0 { return; } c.tail(); return;
             }
         }
     }

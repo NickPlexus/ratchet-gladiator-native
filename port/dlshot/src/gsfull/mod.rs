@@ -10,6 +10,7 @@ mod pcsx2_textures;
 pub mod gs_queue;
 pub mod gs_raster;
 pub mod pipe;
+pub mod ties;
 pub mod vif;
 pub mod vu1;
 pub mod vu1aot;

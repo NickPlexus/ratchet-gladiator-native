@@ -7547,6 +7547,7 @@ pub fn f_54ad38(c: &mut Cpu) {
 
 pub fn f_54add8(c: &mut Cpu) {
     if c.hand(0x54add8) { return; }
+    let ra0 = c.g(31) as u32;
     'b: {
         if !c.poll(8) { if c.pc != 0x54add8 || !c.slow(0x54adf4, 0x0) { return; } break 'b; }
         let t = c.icount;
@@ -7560,7 +7561,7 @@ pub fn f_54add8(c: &mut Cpu) {
         c.mmi(0x70021688, 0x54adf4, 0, 2, 2, 26);
         c.icount = t + 8; c.pc = j; c.npc = j.wrapping_add(4);
     }
-    c.tail(); return;
+    if c.pc == ra0 { return; } c.tail(); return;
 }
 
 pub fn f_54adf8(c: &mut Cpu) {

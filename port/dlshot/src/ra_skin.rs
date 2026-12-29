@@ -200,6 +200,21 @@ fn scene_on() -> bool {
     *ON.get_or_init(|| std::env::var("DL_RA_CUTSCENE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// The addresses `scene_field` looks for the scene's mobys at, ascending: the slots of the level's moby table (end word at
+/// next + 0x1b0, start at next + 0x1b4, 0x100 a moby; the scene's Ratchet sat in a slot there in every station dump), so
+/// the game thread no longer sweeps 16 MiB every 15 fields. A table that does not look like one (or one below 16 MiB, where
+/// the sweep never looked) and DL_RA_SCENE_SCAN=full: the old sweep, every 0x10 bytes of the upper 16 MiB.
+fn scene_slots(ram: &[u8], at: &Addrs) -> std::iter::StepBy<std::ops::Range<usize>> {
+    static FULL: OnceLock<bool> = OnceLock::new();
+    let full = *FULL.get_or_init(|| std::env::var("DL_RA_SCENE_SCAN").is_ok_and(|v| v.trim() == "full"));
+    let rd = |a: usize| ram.get(a..a + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize & 0x01ff_ffff);
+    let (end, start) = (rd(at.next + 0x1b0), rd(at.next + 0x1b4));
+    if !full && start >= 0x1000000 && start < end && end <= ram.len() - 0x100 && (end - start) % 0x100 == 0 && end - start <= 0x100 * 4096 {
+        return (start..end).step_by(0x100);
+    }
+    (0x1000000..ram.len() - 0x100).step_by(0x10)
+}
+
 fn scene_field(ram: &mut [u8], at: &Addrs) -> Option<(usize, Pose)> {
     if !scene_on() {
         return None;
@@ -241,10 +256,11 @@ fn scene_field(ram: &mut [u8], at: &Addrs) -> Option<(usize, Pose)> {
             return None;
         }
         // every 15 fields while there is none: a drawn one
-        let all: Vec<usize> = (0x1000000..ram.len() - 0x100).step_by(0x10).filter(|&m| is(ram, m)).collect();
+        let all: Vec<usize> = scene_slots(ram, at).filter(|&m| is(ram, m)).collect();
         let Some(drawn) = all.iter().copied().find(|&m| ram[m + 0x31] != 0) else { return None };
         st.moby = drawn;
         st.hidden = false;
+        // (once per scene found: the old sweep, the helmet was never seen in a dump)
         let helmets: Vec<usize> = (0x1000000..ram.len() - 0x100).step_by(0x10)
             .filter(|&m| rd16(ram, m + 0xbc) == SCENE_HELMET && ram[m + 0x57] == 24 && ram[m + 0x20] < 0xfd).collect();
         st.helmet = helmets.first().copied().unwrap_or(0);

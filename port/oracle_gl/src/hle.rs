@@ -140,7 +140,7 @@ impl Cpu {
             0x8000_0595 => 0x41060,
             _ => 0x1e_0000 | (sid & 0xfff) << 4,
         };
-        if std::env::var("ORACLE_RPC").is_ok() {
+        if rpc_log() {
             eprintln!("bind client {client:x} sid {sid:x} -> server {server:x}");
         }
         self.mem.wr32(client + 0x24, server);
@@ -250,7 +250,7 @@ impl Cpu {
                     return;
                 };
                 let (end, end_param) = (self.mem.rd32(client + 0x1c), self.mem.rd32(client + 0x20));
-                if std::env::var("ORACLE_RPC").is_ok() {
+                if rpc_log() {
                     eprintln!("in flight at load: client {client:x} fno {fno:#x} send {send:x} recv {recv:x} end {end:x} ({end_param:x}) (mcserv)");
                 }
                 self.rpc_reply(client, fno, send, ssize, recv, rsize, end, end_param);
@@ -269,7 +269,7 @@ impl Cpu {
                 self.stop = Some(format!("RPC in flight at load: client {client:x} fno {fno:#x} send size {ssize:#x} end fn {:x}", self.mem.rd32(client + 0x1c)));
                 return;
             }
-            if std::env::var("ORACLE_RPC").is_ok() {
+            if rpc_log() {
                 eprintln!("in flight at load: client {client:x} fno {fno:#x} recv {recv:x} rsize {rsize:#x}");
             }
             self.rpc_reply(client, fno, 0, 0, recv, rsize, 0, 0);
@@ -284,7 +284,7 @@ impl Cpu {
     /// at once (`end` / `end_param`: the call's end function and its argument; only the memory card server uses them).
     #[allow(clippy::too_many_arguments)]
     fn rpc_reply(&mut self, client: u32, fno: u32, send: u32, ssize: u32, recv: u32, rsize: u32, end: u32, end_param: u32) {
-        if std::env::var("ORACLE_RPC").is_ok() {
+        if rpc_log() {
             eprintln!("rpc client {client:x} fno {fno} send {send:x} ssize {ssize:x} recv {recv:x} rsize {rsize:x} w0 {:08x}", self.mem.rd32(send));
         }
         let mut server = self.mem.rd32(client + 0x24);
@@ -340,7 +340,7 @@ impl Cpu {
         if client == cd_client && fno == 1 {
             let (lba, n, buf) = (self.mem.rd32(send), self.mem.rd32(send + 4), self.mem.rd32(send + 8));
             let mode = self.mem.rd8(send + 0xe);
-            if std::env::var("ORACLE_RPC").is_ok() {
+            if rpc_log() {
                 eprintln!("sceCdRead lba {lba:#x} sectors {n} buf {buf:#x} mode {mode} ra {:08x}", self.g(31) as u32);
             }
             if mode != 0 || !self.iso_read(lba, n, buf) {
@@ -471,7 +471,7 @@ impl Cpu {
                         } else {
                             self.stop = Some(format!("stream read lba {:#x} sectors {}: no disc image (ORACLE_ISO)", d[0], d[1]));
                         }
-                        if std::env::var("ORACLE_RPC").is_ok() {
+                        if rpc_log() {
                             eprintln!("stream read lba {:#x} sectors {} buf {:#x}", d[0], d[1], d[2]);
                         }
                         u32::MAX
@@ -716,4 +716,10 @@ mod clock_wiring_tests {
         assert_eq!(before, at(2026, 10, 28, 14, 7, 9));
         assert_eq!(after, at(2026, 10, 28, 16, 7, 9));
     }
+}
+
+/// ORACLE_RPC (read once): log the SIF RPC calls (it was read on every RPC, a system call each time).
+fn rpc_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ORACLE_RPC").is_ok())
 }

@@ -54,6 +54,45 @@ struct Worker {
 static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
 /// Nanoseconds the EE thread spent in `rpc` / `field` (waiting for the sound thread included): the log prints them per field.
 pub static EE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Of EE_NS: RPC replies waited for while the field job (posted after the frame's first RPC) was still queued or running.
+/// The order RPC, field, RPC is the deterministic one: such a reply needs that field's IOP time (dl-play.log "snd-ee").
+pub static FIELD_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static FIELD_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Every RPC: the EE's time from posting it to having the reply (RPC_RT_NS), the sound thread's time running it (RPC_WORK_NS),
+/// and how many. Round trip minus work minus FIELD_WAIT_NS is the cost of the hand-over itself (waking the threads).
+pub static RPC_RT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static RPC_WORK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static RPCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// DL_SND_SPIN=us (default 200, 0 = off): the EE thread polls a reply / field result this long before it sleeps on it, and
+/// the sound thread polls for the next job this long after each one, so a quick hand-over costs no thread wake-up. Only
+/// the way the threads wait changes: the jobs, their order and their results stay the same.
+fn spin_us() -> u64 {
+    static US: OnceLock<u64> = OnceLock::new();
+    *US.get_or_init(|| std::env::var("DL_SND_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(200))
+}
+
+/// `rx.recv()` after polling it for up to `spin_us`.
+fn recv_spin<T>(rx: &std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
+    let us = spin_us();
+    if us > 0 {
+        let t = std::time::Instant::now();
+        loop {
+            match rx.try_recv() {
+                Ok(v) => return Ok(v),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(std::sync::mpsc::RecvError),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            if t.elapsed().as_micros() as u64 >= us {
+                break;
+            }
+            for _ in 0..64 {
+                std::hint::spin_loop();
+            }
+        }
+    }
+    rx.recv()
+}
 static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Bytes of the stream-channel read (cmd 56) the driver has still to DMA to the EE: (first EE address, end address, bytes left)
 static STREAM: Mutex<Option<(u32, u32, i64)>> = Mutex::new(None);
@@ -263,7 +302,8 @@ fn boot(ee: &[u8], iso: Option<&std::fs::File>) -> Option<Lle> {
 }
 
 fn apply_writes(writes: Writes, ee: &mut [u8]) {
-    let log = std::env::var_os("DL_SND_LLE_LOG").is_some();
+    static LOG: OnceLock<bool> = OnceLock::new();
+    let log = *LOG.get_or_init(|| std::env::var_os("DL_SND_LLE_LOG").is_some());
     for (dst, bytes) in writes {
         if log {
             eprintln!("snd_lle: SIF DMA -> EE {dst:#x} {} bytes {:02x?}", bytes.len(), &bytes[..bytes.len().min(16)]);
@@ -289,7 +329,26 @@ fn worker_main(mut l: Lle, rx: std::sync::mpsc::Receiver<Msg>, field_tx: std::sy
     let mut last_field: Option<std::time::Instant> = None;
     let mut topping = false;
     loop {
-        let m = match last_field {
+        // DL_SND_SPIN: the next job often follows at once (several RPCs per frame): poll before sleeping on the queue
+        let spun = if topping || spin_us() == 0 {
+            None
+        } else {
+            let t = std::time::Instant::now();
+            loop {
+                match rx.try_recv() {
+                    Ok(m) => break Some(m),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+                if t.elapsed().as_micros() as u64 >= spin_us() {
+                    break None;
+                }
+                for _ in 0..64 {
+                    std::hint::spin_loop();
+                }
+            }
+        };
+        let m = if let Some(m) = spun { m } else { match last_field {
             Some(_) if AHEAD_ON.load(Relaxed) => match rx.recv_timeout(if topping { std::time::Duration::ZERO } else { AHEAD_WAKE }) {
                 Ok(m) => m,
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -308,7 +367,7 @@ fn worker_main(mut l: Lle, rx: std::sync::mpsc::Receiver<Msg>, field_tx: std::sy
                 Ok(m) => m,
                 Err(_) => return,
             },
-        };
+        } };
         match m {
             Msg::IopWrite(dst, bytes) => {
                 if l.k.log {
@@ -321,7 +380,9 @@ fn worker_main(mut l: Lle, rx: std::sync::mpsc::Receiver<Msg>, field_tx: std::sy
             Msg::Rpc { sid, fno, data, rsize, ee_base, ee_len } => {
                 l.k.ee_base = ee_base;
                 l.k.ee_len = ee_len;
+                let tw = std::time::Instant::now();
                 let out = l.k.rpc(&mut l.cpu, sid, fno, &data, rsize);
+                RPC_WORK_NS.fetch_add(tw.elapsed().as_nanos() as u64, Relaxed);
                 l.k.ee_base = 0;
                 l.rpcs += 1;
                 if l.k.log {
@@ -398,14 +459,22 @@ fn rpc_inner(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, 
         FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
-    let Ok(r) = w.rpc_rx.recv() else {
+    let (behind, tw) = (w.inflight, std::time::Instant::now());
+    let Ok(r) = recv_spin(&w.rpc_rx) else {
         FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
         return None;
     };
+    let rt = tw.elapsed().as_nanos() as u64;
+    RPC_RT_NS.fetch_add(rt, std::sync::atomic::Ordering::Relaxed);
+    RPCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if behind {
+        FIELD_WAIT_NS.fetch_add(rt, std::sync::atomic::Ordering::Relaxed);
+        FIELD_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     // the field job posted at the last vblank ran before this RPC (same queue): its SIF DMA writes reach the EE now
     if w.inflight {
         w.inflight = false;
-        if let Ok(writes) = w.field_rx.recv() {
+        if let Ok(writes) = recv_spin(&w.field_rx) {
             apply_writes(writes, ee);
         }
     }
@@ -439,7 +508,8 @@ fn rpc_inner(ee: &mut [u8], iso: Option<&std::fs::File>, client: u32, fno: u32, 
     if let Some(hz) = w.pending_hz.take() {
         w.inflight = w.tx.send(Msg::Field(hz)).is_ok();
         // DL_SND_SYNC=1 (measuring): the EE waits for the field job right away; same events in the same order, no overlap
-        if w.inflight && std::env::var_os("DL_SND_SYNC").is_some() {
+        static SYNC: OnceLock<bool> = OnceLock::new();
+        if w.inflight && *SYNC.get_or_init(|| std::env::var_os("DL_SND_SYNC").is_some()) {
             w.inflight = false;
             if let Ok(writes) = w.field_rx.recv() {
                 apply_writes(writes, ee);
@@ -465,7 +535,7 @@ fn field_inner(ee: &mut [u8], hz: f64) {
     let Some(w) = g.as_mut() else { return };
     if w.inflight {
         w.inflight = false;
-        match w.field_rx.recv() {
+        match recv_spin(&w.field_rx) {
             Ok(writes) => apply_writes(writes, ee),
             Err(_) => {
                 FAILED.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -206,10 +206,11 @@ static PC_SAMPLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// Audio frames (48 kHz) the player keeps queued: ~67 ms, enough to ride over one slow field.
 const TARGET_QUEUE: f64 = 3200.0;
 /// Times the audio queue ran dry (each is a short gap in the sound); reported in dl-play.log.
-/// Guest fields (vblanks) so far, the level byte now, and whether the on-screen counters are shown (F10, DL_OSD=0 starts hidden).
+/// Guest fields (vblanks) so far, the level byte now, and whether the on-screen counters are shown (hidden at start; F10
+/// toggles, DL_OSD=1 starts shown).
 static GUEST_FIELDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CUR_LEVEL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-static OSD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static OSD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// On-screen counters: FPS (presented frames per second) and game speed (guest fields per second against the
 /// guest's field rate, 100 % = full speed), each now (last half second) and averaged since the level changed.
@@ -268,6 +269,9 @@ impl Osd {
 static AUDIO_UNDERRUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AUDIO_MOVIE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static AUDIO_DIAG: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// The gpu-prepare thread (DL_GPU_PREPARE) since the last window line: Hw::prepare + prepare_hero ns, prepare_hero ns,
+/// fields. Without that thread only the hero is counted (prepared on the render thread).
+static PREP_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 fn start_audio() -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -401,6 +405,9 @@ mod skins;
 /// DL_REPROJECT: each field's camera (world -> clip), keyed like HERO_POSES.
 static FIELD_CAMS: std::sync::Mutex<std::collections::VecDeque<(Instant, [[f32; 4]; 4])>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 
+/// TWEEN-1: each field's camera for DL_GPU_CAPTURE_FIELD (camera.txt), keyed like HERO_POSES.
+static CAPTURE_CAMS: std::sync::Mutex<std::collections::VecDeque<(Instant, [[f32; 4]; 4])>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
 /// RELIGHT-1: each field's camera for the soft shadows (hw relight.rs), keyed like HERO_POSES.
 static RELIGHT_CAMS: std::sync::Mutex<std::collections::VecDeque<(Instant, hw::relight::Frame)>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 
@@ -434,7 +441,8 @@ fn prepare_hero(cap: &gsfull::gs::Capture) -> Option<hw::hero_pass::HeroFrame> {
         // the pose (with its camera) runs one field ahead of the picture (RA-FIT, 24.12): the previous field's entry, when
         // it is the field just before (no gap of more than ~1.5 fields), else this one
         let p = match k.checked_sub(1).map(|j| &poses[j]) {
-            Some(prev) if prev.1 == poses[k].1 && ready.saturating_duration_since(prev.0) <= Duration::from_millis(26) => prev,
+            // by field numbers, not wall time: a field longer than 26 ms (low FPS) used to put RA one field ahead
+            Some(prev) if prev.1 == poses[k].1 && poses[k].2.field.checked_sub(prev.2.field) == Some(1) => prev,
             _ => &poses[k],
         };
         (p.1, p.2.clone())
@@ -1127,10 +1135,16 @@ fn run() -> std::process::ExitCode {
                                     }
                                 };
                                 let started = trace_slow_present.then(Instant::now);
+                                let t0 = Instant::now();
                                 let tg = capture_target(&cap);
                                 let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
                                     hw::Hw::prepare(&cap, tg, render_scale, samples))).ok();
+                                let t1 = Instant::now();
                                 let hero = prepare_hero(&cap);
+                                let t2 = Instant::now();
+                                PREP_STATS[0].fetch_add((t2 - t0).as_nanos() as u64, Relaxed);
+                                PREP_STATS[1].fetch_add((t2 - t1).as_nanos() as u64, Relaxed);
+                                PREP_STATS[2].fetch_add(1, Relaxed);
                                 let prepared_at = started.map(|started| (started, Instant::now()));
                                 if tx.send(Ok((cap, frame, hero, prepared_at))).is_err() {
                                     break;
@@ -1240,7 +1254,11 @@ fn run() -> std::process::ExitCode {
                     h.hero = if prepared.is_some() {
                         hero
                     } else {
-                        prepare_hero(&cap)
+                        let t0 = Instant::now();
+                        let hero = prepare_hero(&cap);
+                        PREP_STATS[1].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+                        PREP_STATS[2].fetch_add(1, Relaxed);
+                        hero
                     };
                     h.relight = (hw::relight::mode() != 0)
                         .then(|| {
@@ -1274,7 +1292,11 @@ fn run() -> std::process::ExitCode {
                                 low_dumps += 1;
                                 eprintln!("gpu: low-draw field {} ({prims} prims after {low_prev_prims})", cap.gif_dump.as_ref().map_or(0, |d| d.field));
                             }
-                            if let Err(e) = hw::write_window_capture(&cap, tg, render_scale, rgba) {
+                            let camera = field_timing.and_then(|f| CAPTURE_CAMS.lock().ok()?.iter().find(|(at, _)| *at == f.ee_ready).map(|c| c.1));
+                            if camera.is_none() {
+                                eprintln!("gpu: no camera for captured field {}", cap.gif_dump.as_ref().map_or(0, |d| d.field));
+                            }
+                            if let Err(e) = hw::write_window_capture(&cap, tg, render_scale, rgba, camera) {
                                 eprintln!("gpu: could not write window capture: {e}");
                             }
                         }
@@ -1420,8 +1442,8 @@ fn run() -> std::process::ExitCode {
     let (mut press_prev, mut hold_until) = (0u16, [0u64; 16]);
     let (mut captured, mut f11_was, mut wheel, mut smooth) = (true, false, [0u32; 2], (0f32, 0f32));
     let mut f10_was = false;
-    if std::env::var("DL_OSD").is_ok_and(|v| v == "0") {
-        OSD_ON.store(false, std::sync::atomic::Ordering::Relaxed);
+    if std::env::var("DL_OSD").is_ok_and(|v| v == "1") {
+        OSD_ON.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     // Click-to-capture and F11 change capture independently of the guest's unknown pause state.
     let (mut lmb_was, mut swallow_lmb) = (false, false);
@@ -1511,6 +1533,8 @@ fn run() -> std::process::ExitCode {
     let trace_fields = use_gpu && std::env::var_os("DL_TRACE_SLOW_PRESENT").is_some_and(|v| v != "0");
     let hero_skin_on = use_gpu && ra_skin::available();
     let reproject_cams = use_gpu && reproject_requested();
+    // TWEEN-1: the cameras of recorded fields (DL_GPU_CAPTURE_FIELD, camera.txt)
+    let capture_cams = use_gpu && std::env::var("DL_GPU_CAPTURE_FIELD").is_ok_and(|v| !v.trim().is_empty());
     let mut ee_cycles = if trace_fields { game_thread_cycles() } else { 0 };
     let mut ee_icount = cpu.icount;
     struct Quit;
@@ -1548,6 +1572,7 @@ fn run() -> std::process::ExitCode {
         }
         GUEST_FIELDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let level_now = cpu.mem.ram[0x21de98] as u32;
+        dlcore::gsfull::ties::LEVEL.store(level_now, std::sync::atomic::Ordering::Relaxed);
         if CUR_LEVEL.swap(level_now, std::sync::atomic::Ordering::Relaxed) != level_now {
             eprintln!("level: {level_now} from field {}", GUEST_FIELDS.load(std::sync::atomic::Ordering::Relaxed));
         }
@@ -1594,6 +1619,16 @@ fn run() -> std::process::ExitCode {
                 }
             }
         }
+        if capture_cams {
+            if let Some(vp) = dbg_menu::hero_addrs(&cpu.mem.ram).and_then(|a| hero_skin::frame_camera(&cpu.mem.ram, &a)) {
+                if let Ok(mut q) = CAPTURE_CAMS.lock() {
+                    q.push_back((ts, vp));
+                    while q.len() > 64 {
+                        q.pop_front();
+                    }
+                }
+            }
+        }
         if reproject_cams {
             if let Some(vp) = hero_skin::camera_snapshot(&cpu.mem.ram) {
                 if let Ok(mut q) = FIELD_CAMS.lock() {
@@ -1628,7 +1663,7 @@ fn run() -> std::process::ExitCode {
         let _ = ftx.send(FieldIn {
             suppress_present: ee_oracle::presentation::pal_vox_loader_wait(cpu),
             jobs, crtc: Crtc::from_regs(&cpu.mem.gs), main_fbp: gsfull::video_main_fbp(), ui: ee_oracle::cold::ui_state(&cpu.mem.ram),
-            ee_timing: (trace_fields || hero_on || reproject_cams || relight_cam).then_some((cb_end, ts)),
+            ee_timing: (trace_fields || hero_on || reproject_cams || relight_cam || capture_cams).then_some((cb_end, ts)),
         });
         w_send += ts.elapsed().as_secs_f64();
         if ee_slow {
@@ -1841,10 +1876,26 @@ fn run() -> std::process::ExitCode {
                 let mut by = [0u64; 5];
                 h.iter().for_each(|(k, n)| by[k.2 as usize] += n);
                 eprintln!("slow {field}: insns/field dyn {} masked-irq {} due {} near-due {} other {}", by[0] / 300, by[1] / 300, by[2] / 300, by[3] / 300, by[4] / 300);
+                let d = std::mem::take(&mut cpu.dyn_stats);
+                eprintln!("slow {field}: dyn runs/field {} steps/field {} Mticks/field {:.3} ({:.1} ticks/step), hooked entries run compiled/field {}",
+                    d[0] / 300, d[1] / 300, d[2] as f64 / 300e6, d[2] as f64 / d[1].max(1) as f64, d[3] / 300);
                 let mut v: Vec<_> = h.into_iter().collect();
                 v.sort_by(|a, b| b.1.cmp(&a.1));
                 for ((pc, last, why), n) in v.iter().take(40) {
                     eprintln!("slow   {pc:08x}..{last:08x} why {why}: {}", n / 300);
+                }
+            }
+            // DL_VU0_HIST=1: the VU0 runs left to the interpreter (vu0aot.rs), per field over the last 300
+            if field % 300 == 0 {
+                let h = std::mem::take(&mut *ee_oracle::VU0_HIST.lock().unwrap());
+                if !h.is_empty() {
+                    let (n, p, t) = h.values().fold((0u64, 0u64, 0u64), |a, v| (a.0 + v.0, a.1 + v.1, a.2 + v.2));
+                    eprintln!("vu0 interp {field}: runs/field {} pairs/field {} Mticks/field {:.3} (why 2 micro memory changed, 3 no known program, 4 not a native entry)", n / 300, p / 300, t as f64 / 300e6);
+                    let mut v: Vec<_> = h.into_iter().collect();
+                    v.sort_by(|a, b| b.1 .2.cmp(&a.1 .2));
+                    for ((pc, why, img), (n, p, t)) in v.iter().take(24) {
+                        eprintln!("vu0   {pc:04x} why {why} img {img:016x}: runs {} pairs {} Kticks {}", n / 300, p / 300, t / 300_000);
+                    }
                 }
             }
             if let Some((a, b)) = pc_win {
@@ -1884,7 +1935,8 @@ fn run() -> std::process::ExitCode {
                 }
             }
             // DL_ICOUNT_LOG=1: one line per field (icount, pc, sp, ra, a checksum of the first 64 KB of RAM above 0x1c0000) to find where two runs part
-            if std::env::var_os("DL_ICOUNT_LOG").is_some() {
+            static ICOUNT_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *ICOUNT_LOG.get_or_init(|| std::env::var_os("DL_ICOUNT_LOG").is_some()) {
                 use std::io::Write;
                 static F: std::sync::Mutex<Option<std::io::BufWriter<std::fs::File>>> = std::sync::Mutex::new(None);
                 let mut g = F.lock().unwrap();
@@ -1904,7 +1956,7 @@ fn run() -> std::process::ExitCode {
                     static PREV: std::sync::Mutex<(u64, u64, u64)> = std::sync::Mutex::new((0, 0, 0));
                     let (ri, ist, rns) = (ee_oracle::REC_INSNS.load(R), ee_oracle::INTERP_STEPS.load(R), ee_oracle::REC_NS.load(R));
                     let mut p = PREV.lock().unwrap();
-                    let _ = writeln!(log, "snd-ee: {:.2} ms/field in the sound calls, audio underruns {}, ahead steps {}", ee_oracle::snd_lle::EE_NS.swap(0, R) as f64 / 60e6, AUDIO_UNDERRUNS.load(R), ee_oracle::snd_lle::AHEAD_STEPS.load(R));
+                    let _ = writeln!(log, "snd-ee: {:.2} ms/field in the sound calls ({:.2} ms in {} RPCs behind the field job), audio underruns {}, ahead steps {}; {} RPCs: round trip {:.2} ms/field, IOP work {:.2}", ee_oracle::snd_lle::EE_NS.swap(0, R) as f64 / 60e6, ee_oracle::snd_lle::FIELD_WAIT_NS.swap(0, R) as f64 / 60e6, ee_oracle::snd_lle::FIELD_WAITS.swap(0, R), AUDIO_UNDERRUNS.load(R), ee_oracle::snd_lle::AHEAD_STEPS.load(R), ee_oracle::snd_lle::RPCS.swap(0, R), ee_oracle::snd_lle::RPC_RT_NS.swap(0, R) as f64 / 60e6, ee_oracle::snd_lle::RPC_WORK_NS.swap(0, R) as f64 / 60e6);
                     if std::env::var_os("DL_AUDIO_DIAG").is_some_and(|v| v == "1") {
                         let d = AUDIO_DIAG.each_ref().map(|v| v.swap(0, R));
                         let _ = writeln!(log, "audio-diag: interval {:.3}s arrivals_est {} consumed {} queue_max {} callback_late_max {:.3}ms callbacks {} queue_shrinks {} queue_below_800 {}", window_s, d[0], d[1], d[2], d[3] as f64 / 1000.0, d[4], d[5], d[6]);
@@ -1927,14 +1979,26 @@ fn run() -> std::process::ExitCode {
                     use std::sync::atomic::Ordering::Relaxed;
                     let now = [full.vu.busy_ns.load(Relaxed), full.vu.fields.load(Relaxed), full.ras.busy_ns.load(Relaxed), full.ras.fields.load(Relaxed)];
                     let per = |b: usize| (now[b] - w_prev[b]) as f64 / 1e6 / ((now[b + 1] - w_prev[b + 1]).max(1)) as f64;
+                    let prep: [u64; 3] = std::array::from_fn(|k| PREP_STATS[k].swap(0, Relaxed));
+                    let prep_ms = |ns: u64| ns as f64 / 1e6 / prep[2].max(1) as f64;
+                    let prep_text = if prep[0] == 0 { "inline".to_string() } else { format!("{:.1}", prep_ms(prep[0])) };
+                    // DL_NATIVE_TIES: runs drawn natively / left to VU1 this window, and the tie pass's CPU time per drawn field
+                    let ties_text = {
+                        use dlcore::gsfull::ties;
+                        let (n, v, ns) = (ties::NATIVE.swap(0, Relaxed), ties::VU1.swap(0, Relaxed), ties::PASS_NS.swap(0, Relaxed));
+                        if n + v == 0 { String::new() } else { format!(" | ties native {n} / vu1 {v} ({:.2} ms)", ns as f64 / 1e6 / hw_frames.max(1) as f64) }
+                    };
                     let _ = writeln!(
                         log,
-                        "  window ms/field: game {:.1} blocked-send {:.1} pacing-sleep {:.1} | vu1 {:.1} gs {:.1}",
+                        "  window ms/field: game {:.1} blocked-send {:.1} pacing-sleep {:.1} | vu1 {:.1} gs {:.1} | prep {} (hero {:.1}){}",
                         w_ee * 1e3 / 60.0,
                         w_send * 1e3 / 60.0,
                         w_sleep * 1e3 / 60.0,
                         per(0),
-                        per(2)
+                        per(2),
+                        prep_text,
+                        prep_ms(prep[1]),
+                        ties_text
                     );
                     hw::gpu_check::note_window(CUR_LEVEL.load(Relaxed), w_ee * 1e3 / 60.0, per(0) + per(2), hw_ms / hw_frames.max(1) as f64);
                     w_prev = now;

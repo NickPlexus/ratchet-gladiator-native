@@ -111,6 +111,7 @@ mod vu0_prog0;
 mod vu0_prog1;
 mod vu0_prog2;
 mod vu0_prog9hi;
+mod vu0_prog9sin;
 pub mod skinff;
 pub mod vu0aot;
 
@@ -151,6 +152,9 @@ pub static REC_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 pub static REC_INSNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static INTERP_HIST: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u32, u64>>> = std::sync::LazyLock::new(Default::default);
 pub static VU0_ENTRY_HIST: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<u32, u64>>> = std::sync::LazyLock::new(Default::default);
+/// DL_VU0_HIST=1: VU0 runs the interpreter took, by (start pc, why: 2 micro memory changed since the check, 3 no known program,
+/// 4 start not a native entry; image FNV-1a) -> (runs, pairs, rdtsc ticks). dl-play prints and clears it every 300 fields.
+pub static VU0_HIST: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(u32, u8, u64), (u64, u64, u64)>>> = std::sync::LazyLock::new(Default::default);
 pub static VU0_IMG_HIST: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(u64, u32), u64>>> = std::sync::LazyLock::new(Default::default);
 /// PROF: compiled blocks sent to `slow` by (pc, block end, why: 1 irq lines dirty, 2 event due, 3 other).
 pub static SLOW_HIST: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(u32, u32, u32), u64>>> = std::sync::LazyLock::new(Default::default);

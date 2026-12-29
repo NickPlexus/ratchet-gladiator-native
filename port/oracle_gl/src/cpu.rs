@@ -100,6 +100,11 @@ pub struct Cpu {
     pub vu0_aot: crate::vu0aot::Vu0Aot,
     /// Native one-joint skinning loop (skinff.rs).
     pub skinff: crate::skinff::SkinFf,
+    /// (pc, icount) whose stub check already ran (`Cpu::hooked_call`): the same instruction does not run it again.
+    pub stub_done: (u32, u64),
+    /// DL_SLOW_HIST=1: call_dyn into code without a compiled entry: (runs, interpreter steps, rdtsc ticks); and calls that
+    /// ran a hook and then the compiled function (`hooked_call`).
+    pub dyn_stats: [u64; 4],
 }
 
 /// Architectural state for the hand-written functions' checks (`Cpu::snapshot` / `restore`): registers, RAM,
@@ -238,6 +243,8 @@ impl Cpu {
             mc: Default::default(),
             vu0_aot: crate::vu0aot::Vu0Aot::from_env(),
             skinff: Default::default(),
+            stub_done: (u32::MAX, u64::MAX),
+            dyn_stats: [0; 4],
         }
     }
 
@@ -361,7 +368,8 @@ impl Cpu {
             self.icount += skew;
             self.mem.now = self.icount;
         }
-        if std::env::var("ORACLE_DBG").is_ok() { eprintln!("vblank {:?} pc {:08x} icount {}", self.vsync, self.pc, self.icount); }
+        static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *DBG.get_or_init(|| std::env::var("ORACLE_DBG").is_ok()) { eprintln!("vblank {:?} pc {:08x} icount {}", self.vsync, self.pc, self.icount); }
         // One-shot, as the BIOS VBLANK_S handler (0x80001660..0x800016a0): it writes the flag and the CSR once and
         // clears the registration.
         // The GS flips CSR.FIELD at vblank (interlaced; PCSX2 GSVSync), and the handler stores the CSR as it reads it.
@@ -390,7 +398,11 @@ impl Cpu {
         self.mem.rcnt1 = (self.mem.rcnt1 + crate::ver::t1_field()) & 0xffff;
     }
 
-    fn stub(&mut self, pc: u32) -> bool {
+    pub(crate) fn stub(&mut self, pc: u32) -> bool {
+        if self.stub_done == (pc, self.icount) {
+            self.stub_done = (u32::MAX, u64::MAX);
+            return false;
+        }
         if self.cold.is_some() && crate::cold::stub(self, pc) {
             return true;
         }

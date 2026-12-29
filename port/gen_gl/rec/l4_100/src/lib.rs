@@ -10191,6 +10191,7 @@ pub fn f_56a860(c: &mut Cpu) {
 
 pub fn f_56aac8(c: &mut Cpu) {
     if c.hand(0x56aac8) { return; }
+    let ra0 = c.g(31) as u32;
     'b: {
         if !c.poll(9) { if c.pc != 0x56aac8 || !c.slow(0x56aae8, 0x0) { return; } break 'b; }
         let t = c.icount;
@@ -10688,7 +10689,7 @@ pub fn f_56aac8(c: &mut Cpu) {
                                 
                                 c.icount = t + 6; c.pc = j; c.npc = j.wrapping_add(4);
                             }
-                            c.tail(); return;
+                            if c.pc == ra0 { return; } c.tail(); return;
                         }
                     }
                 }

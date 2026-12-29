@@ -25,7 +25,8 @@ pub static WINDOW_ASPECT: std::sync::atomic::AtomicU32 = std::sync::atomic::Atom
 pub static GAME_WIDESCREEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Save the window renderer's resolved GPU image and the GIF input of that same field.
-pub fn write_window_capture(cap: &Capture, target: Target, scale: u32, rgba: &[[u8; 4]]) -> io::Result<()> {
+/// `camera`: this field's world -> clip matrix (row vectors, play.rs FIELD_CAMS), written as camera.txt (4 rows of 4).
+pub fn write_window_capture(cap: &Capture, target: Target, scale: u32, rgba: &[[u8; 4]], camera: Option<[[f32; 4]; 4]>) -> io::Result<()> {
     let Some(dump) = &cap.gif_dump else { return Ok(()) };
     let dir = std::path::PathBuf::from(format!("window-capture-{:06}", dump.field));
     std::fs::create_dir(&dir)?;
@@ -41,6 +42,12 @@ pub fn write_window_capture(cap: &Capture, target: Target, scale: u32, rgba: &[[
         writeln!(segments, "{start} {path} {prog}")?;
     }
     segments.flush()?;
+
+    // TWEEN-1: the camera of this field (missing: none known, a menu)
+    if let Some(m) = camera {
+        let rows: Vec<String> = m.iter().map(|r| r.iter().map(|v| format!("{v:e}")).collect::<Vec<_>>().join(" ")).collect();
+        std::fs::write(dir.join("camera.txt"), rows.join("\n") + "\n")?;
+    }
 
     let (w, h) = (target.w * scale, target.h * scale);
     let mut ppm = BufWriter::new(std::fs::File::create(dir.join("frame.ppm"))?);
@@ -81,6 +88,11 @@ struct Key {
     /// Destination alpha test: 0 off, 1 + DATM (draw only where the target's alpha bit equals DATM, via the stencil).
     date: u8,
     samples: u32,
+    /// DL_DRAW_EARLYZ=1 (DRAW-4): the draw's state cannot fail the alpha test, so the pipeline has no `discard` compiled in
+    /// (hw.wgsl gs_no_atst) and the GPU tests and writes depth before shading. Only set with a depth write.
+    nd: bool,
+    /// DL_DRAW_FSCLASS=1 (DRAW-5): hw.wgsl gs_cls, the paths the draw's states need (`fs_class`); 0 = every path (as before).
+    cls: u8,
 }
 
 impl Key {
@@ -90,8 +102,50 @@ impl Key {
     }
 }
 
+/// DL_HW_WGSL=<file>: hw.wgsl read from this file instead of the built-in copy (offline shader probes without a rebuild).
+fn hw_wgsl() -> std::borrow::Cow<'static, str> {
+    match std::env::var("DL_HW_WGSL") {
+        Ok(p) => std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("DL_HW_WGSL {p}: {e}")).into(),
+        Err(_) => include_str!("hw.wgsl").into(),
+    }
+}
+
+/// hw.wgsl gs_aniso_hw: 1 = the GPU sampler filters anisotropically where it can (default), DL_ANISO_HW=0 = shader loop.
+fn aniso_hw() -> f64 {
+    static V: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| if std::env::var_os("DL_ANISO_HW").is_some_and(|v| v == "0") { 0.0 } else { 1.0 })
+}
+
+fn aniso_sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering), count: None }
+}
+
 /// The pipeline of fixed-function state `k` (on the render thread, or on the warm-up thread: pipe_cache.rs).
 fn build_pipeline(b: &pipe_cache::Builder, k: Key) -> wgpu::RenderPipeline {
+    build_pipeline_for(b, k, &b.layout, "vs", if k.shadow_count { "fs_shadow_count" } else { "fs" }, true)
+}
+
+/// The pipeline of state `k` of kind `kind` (pipe_cache::PK_*), with `b` that kind's layout (and module): the warm-up
+/// and class threads build every kind through this.
+fn build_pipeline_kind(b: &pipe_cache::Builder, k: Key, kind: u8) -> wgpu::RenderPipeline {
+    match kind {
+        pipe_cache::PK_MAIN => build_pipeline(b, k),
+        pipe_cache::PK_ARR => build_pipeline_for(b, k, &b.layout, "vs", "fs", true),
+        pipe_cache::PK_TIE => build_pipeline_for(b, k, &b.layout, "vs_tie", "fs_tie", false),
+        _ => build_pipeline_for(b, k, &b.layout, "vs_tie_m", "fs_tie", false),
+    }
+}
+
+/// DRAW-6: a pipeline compiled on the render thread that took this long is reported (a stall the warm-up missed).
+fn report_render_compile(kind: u8, k: Key, started: std::time::Instant) {
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    if ms >= 30.0 || std::env::var_os("DL_HW_PSO_LOG").is_some_and(|v| v != "0") {
+        eprintln!("hw pipeline: render-thread compile kind {kind} {k:?} {ms:.1} ms");
+    }
+}
+
+/// A pipeline of fixed-function state `k` with these entry points (the tie pass: vs_tie / fs_tie, no vertex buffer).
+fn build_pipeline_for(b: &pipe_cache::Builder, k: Key, layout: &wgpu::PipelineLayout, vs: &str, fs: &str, vertex_buffer: bool) -> wgpu::RenderPipeline {
     use wgpu::{BlendComponent as BC, BlendFactor as F, BlendOperation as O};
     let blend = k.blend.filter(|_| !k.reads_blend_dst()).map(|(a, b, c, d)| {
         let cf = match c {
@@ -135,20 +189,21 @@ fn build_pipeline(b: &pipe_cache::Builder, k: Key) -> wgpu::RenderPipeline {
         _ => wgpu::CompareFunction::Always,
     };
     let attrs = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32, 2 => Float32, 3 => Uint8x4, 4 => Float32x3, 5 => Uint32];
+    let vb = [Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<V>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })];
     b.dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("hw gs"),
-        layout: Some(&b.layout),
+        layout: Some(layout),
         vertex: wgpu::VertexState {
             module: &b.module,
-            entry_point: Some("vs"),
+            entry_point: Some(vs),
             compilation_options: Default::default(),
-            buffers: &[Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<V>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })],
+            buffers: if vertex_buffer { &vb[..] } else { &[] },
         },
         fragment: Some(wgpu::FragmentState {
             module: &b.module,
-            entry_point: Some(if k.shadow_count { "fs_shadow_count" } else { "fs" }),
+            entry_point: Some(fs),
             compilation_options: wgpu::PipelineCompilationOptions {
-                constants: &[("gs_anisotropy", b.anisotropy)],
+                constants: &[("gs_anisotropy", b.anisotropy), ("gs_aniso_hw", aniso_hw()), ("gs_no_atst", if k.nd { 1.0 } else { 0.0 }), ("gs_cls", k.cls as f64)],
                 ..Default::default()
             },
             targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba16Float, blend, write_mask: wm })],
@@ -202,6 +257,138 @@ struct Draw {
     /// Safe to reorder across disjoint framebuffer-feedback draws.
     reorder_under: bool,
     shadow_rov: bool,
+    /// DL_DRAW_MERGE: merged from draws with different textures (only the texture array draws it right)
+    multi_tex: bool,
+    /// Native ties: 1 + index into PreparedFrame::ties (0: an ordinary draw of `first`..`first + n`).
+    tie: u32,
+    /// DL_DRAW_FSCLASS: the lowest and highest state index (`si`, St entries 2 si and 2 si + 1) among the draw's prims.
+    st_lo: u32,
+    st_hi: u32,
+    /// DL_TWEEN (tween_class): 0 stays where it is in a tween draw, 1 moves with the camera, 2 moves and its texture
+    /// coordinates follow the screen (it samples its own target under itself)
+    tw: u8,
+}
+
+/// DL_TWEEN=1 (TWEEN-1, off by default): `Hw::render_tween` draws a prepared field again for another camera.
+pub fn tween_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DL_TWEEN").is_some_and(|v| v == "1"))
+}
+
+/// DL_TWEEN: what moves in a tween draw. The world: prims into the main target before the HUD (`hud_start`; none in a
+/// menu) that are not one covering most of the target (a full-screen effect): everything VU1 drew (PATH1: models, the
+/// level, particles), and of the rest the triangles (the sky dome the EE draws first with ZTST ALWAYS, shadow volumes)
+/// and the depth-tested sprites (glows in the world); untested sprites (fades, 2D) stay. VU1 also draws the glow
+/// buffers (0x1BC / 0x1DC / 0x1FC, 32-bit Z): those stay and are made again from the moved picture. 2: the draw samples
+/// the main target under itself (feedback, the hero's redraw).
+fn tween_class(in_path1: bool, main: bool, before_hud: bool, ty: u8, depth_tested: bool, area: f32, target_area: f32, own_target: bool) -> u8 {
+    let world = main && before_hud && area <= 0.5 * target_area && (in_path1 || ty != 6 || depth_tested);
+    if !world { 0 } else if own_target { 2 } else { 1 }
+}
+
+/// DL_TWEEN: `f_px` (GS window pixels x, y, raw Z, 1 -> the same for the other camera) as the matrix hw.wgsl Tw applies to a
+/// target's vertices (NDC x, y down, depth z * inv_z): M^-1 f M, M from that NDC to pixels.
+fn tween_ndc(f_px: &[[f64; 4]; 4], gw: u32, gh: u32, pscale: u32, inv_z: f64) -> [[f64; 4]; 4] {
+    let (gw, gh, ps) = (gw as f64, gh as f64, pscale as f64);
+    let m = [[gw / (2.0 * ps), 0.0, 0.0, (gw / 2.0 - 0.5) / ps], [0.0, gh / (2.0 * ps), 0.0, (gh / 2.0 - 0.5) / ps], [0.0, 0.0, 1.0 / inv_z, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let mi = mat_inv64(&m).expect("tween: NDC map");
+    mat_mul64(&mi, &mat_mul64(f_px, &m))
+}
+
+/// hw.wgsl / shadow_rov.hlsl Tw: the matrix by columns, then `on`.
+fn tween_uniform(f: &[[f64; 4]; 4], on: [f32; 4]) -> [f32; 20] {
+    let mut u = [0f32; 20];
+    for c in 0..4 {
+        for r in 0..4 {
+            u[c * 4 + r] = f[r][c] as f32;
+        }
+    }
+    u[16..].copy_from_slice(&on);
+    u
+}
+
+/// DL_TWEEN: how far (GS pixels) `f_px` moves the screen at most, over its corners and centre at the depths this game's
+/// scenes use (Z / 2^24 about 0.00003..0.01): the margin of snapshot copies and ROV bounds around a moved draw (at most 64).
+fn tween_margin(f_px: &[[f64; 4]; 4], w: u32, h: u32) -> f32 {
+    let mut m = 0f64;
+    for &x in &[0.0, w as f64 * 0.5, w as f64] {
+        for &y in &[0.0, h as f64 * 0.5, h as f64] {
+            for &z in &[3e-5, 3e-4, 3e-3, 1e-2] {
+                let p = [x, y, z * 16777216.0, 1.0];
+                let q: [f64; 4] = std::array::from_fn(|r| (0..4).map(|k| f_px[r][k] * p[k]).sum());
+                if q[3] > 1e-9 {
+                    m = m.max((q[0] / q[3] - x).abs()).max((q[1] / q[3] - y).abs());
+                }
+            }
+        }
+    }
+    (m.min(64.0) + 2.0).ceil() as f32
+}
+
+/// One tween draw (render_tween): the main target's matrix (hw.wgsl Tw) and the margin (tween_margin).
+struct TweenRun {
+    main_ndc: [[f64; 4]; 4],
+    margin: f32,
+}
+
+/// DL_DRAW_STATS (DRAW-6): the diag line's part of SegStats: record ms per part (and finish + submit per part with =split),
+/// tie draw calls, the D3D12 commands the field's encoding produced (and per part with =split).
+fn seg_line(s: &SegStats) -> String {
+    let v = |a: &[f32; SEGS]| SEG_NAMES.iter().zip(a).map(|(n, x)| format!("{n} {x:.2}")).collect::<Vec<_>>().join(" ");
+    let h = |a: &[u64; HAL_N]| format!("passes {} pipes {} bgroups {} draws {} barrier-calls {} barriers {} copies {}", a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
+    let mut out = format!(" | record by part: {} | tie calls {} | d3d12 {}", v(&s.rec), s.tie_calls, h(&s.hal));
+    if !s.core_passes.is_empty() {
+        let total: f32 = s.core_passes.iter().map(|p| p.1).sum();
+        out += &format!(" | core pass encode {total:.2} ms: {}", s.core_passes.iter().map(|(l, ms, n, c)| format!("'{l}' {ms:.2} ms {n} passes {c} cmds")).collect::<Vec<_>>().join(", "));
+    }
+    if s.split {
+        out += &format!(" | split finish+submit by part: {}", v(&s.fin));
+        for (k, n) in SEG_NAMES.iter().enumerate() {
+            if s.hal_by[k].iter().any(|&x| x != 0) {
+                out += &format!(" | {n}: {}", h(&s.hal_by[k]));
+            }
+        }
+    }
+    out
+}
+
+/// DL_DRAW_STATS=1: draw calls, state changes, merge potential and the split of the GPU encode time in the diag line.
+/// DL_DRAW_STATS=split (DRAW-6): also finish + submit per part of the field (each part submitted on its own: a diagnostic
+/// mode, slower, no encode worker).
+fn draw_stats_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DL_DRAW_STATS").is_some_and(|v| v != "0"))
+}
+
+/// A draw that must stay alone: it reads a target (a snapshot or another buffer), tests DATE, blends in the shader,
+/// or belongs to a feedback / shadow run.
+fn draw_alone(d: &Draw) -> bool {
+    d.tex <= -1000 || d.key.date != 0 || d.key.reads_blend_dst() || d.under || d.shadow_rov
+}
+
+/// Neighbours `a`, `b` could be one draw: same target, pipeline, scissor, blend constant and AFAIL pass, neither alone,
+/// both ordinary with contiguous vertices or both ties; `any_tex`: the texture may differ.
+fn draws_joinable(a: &Draw, b: &Draw, any_tex: bool) -> bool {
+    a.fbp == b.fbp && a.key == b.key && a.sc == b.sc && a.fix == b.fix && a.inst == b.inst
+        && !draw_alone(a) && !draw_alone(b)
+        && (any_tex || a.tex == b.tex)
+        && if a.tie == 0 { b.tie == 0 && a.first + a.n == b.first } else { b.tie != 0 }
+}
+
+/// DL_DRAW_STATS: draws left if neighbours merged, never across an upload barrier: (same texture, any texture).
+fn merge_potential(draws: &[Draw], barriers: &[(usize, usize)]) -> (u32, u32) {
+    let (mut same, mut any) = (0u32, 0u32);
+    for (k, d) in draws.iter().enumerate() {
+        let cut = k == 0 || barriers.iter().any(|b| b.0 == k);
+        same += (cut || !draws_joinable(&draws[k - 1], d, false)) as u32;
+        any += (cut || !draws_joinable(&draws[k - 1], d, true)) as u32;
+    }
+    (same, any)
+}
+
+/// The state index (as `V::st`) of a draw.
+fn draw_st(d: &Draw, verts: &[V], ties: &[tie_pass::TieDraw]) -> u32 {
+    if d.tie != 0 { ties[d.tie as usize - 1].params[0] } else { verts[d.first as usize].st }
 }
 
 struct DrawState {
@@ -212,6 +399,9 @@ struct DrawState {
     sc: [u32; 4],
     passes: [(u32, bool, u8); 2],
     pass_count: usize,
+    /// TEST: ATE, ATST
+    ate: bool,
+    atst: u64,
 }
 
 impl DrawState {
@@ -247,8 +437,87 @@ impl DrawState {
         }
         let fix = ((alpha >> 32) & 0xff) as f64 / 128.0;
         let sc = [(scissor & 0x7ff) as u32, ((scissor >> 32) & 0x7ff) as u32, ((scissor >> 16) & 0x7ff) as u32, ((scissor >> 48) & 0x7ff) as u32];
-        Self { blend, date, ztst, fix, sc, passes, pass_count }
+        Self { blend, date, ztst, fix, sc, passes, pass_count, ate, atst }
     }
+
+    /// DL_DRAW_EARLYZ: pass `inv` of this state can fail the alpha test (hw.wgsl discards). ATST ALWAYS passes every pixel
+    /// in the normal pass; the AFAIL pass (inv 1) always tests.
+    fn discards(&self, inv: u32) -> bool {
+        self.ate && !(inv == 0 && self.atst == 1)
+    }
+}
+
+/// DL_DRAW_FSCLASS=1 (DRAW-5, off by default): see `Key::cls`.
+/// None: off; Some(false) = 1: a class not compiled yet is compiled in the background (ClassWarm) and its draws keep the
+/// full shader meanwhile (ties too since DRAW-6); Some(true) = sync: compiled when first met, on the render thread
+/// (offline measurements; a new tie class costs ~0.9 s once).
+fn fs_class_mode() -> Option<bool> {
+    match std::env::var("DL_DRAW_FSCLASS").as_deref() {
+        Ok("1") => Some(false),
+        Ok("sync") => Some(true),
+        _ => None,
+    }
+}
+
+/// DL_DRAW_FSCLASS=1: class pipelines compiled on a background thread, so switching classes on adds no stall. Kind of
+/// pipeline: 0 the main one, 1 through the texture array.
+struct ClassWarm {
+    tx: std::sync::mpsc::Sender<(Key, u8, pipe_cache::Builder)>,
+    rx: std::sync::mpsc::Receiver<(Key, u8, wgpu::RenderPipeline)>,
+    asked: HashSet<(Key, u8)>,
+    /// keys whose class pipelines are all in place (checked once, then looked up here with the cheaper hash)
+    ready: draw_merge::FxMap<Key, ()>,
+}
+
+impl ClassWarm {
+    fn new() -> Option<ClassWarm> {
+        let (tx, jobs) = std::sync::mpsc::channel::<(Key, u8, pipe_cache::Builder)>();
+        let (done, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name("pipe-class".into()).spawn(move || {
+            let log = std::env::var_os("DL_HW_PSO_LOG").is_some_and(|v| v != "0");
+            for (k, kind, b) in jobs {
+                let t = std::time::Instant::now();
+                let p = build_pipeline_kind(&b, k, kind);
+                if log {
+                    eprintln!("hw pipeline: class thread kind {kind} {k:?} {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
+                }
+                if done.send((k, kind, p)).is_err() {
+                    return;
+                }
+            }
+        }).ok()?;
+        Some(ClassWarm { tx, rx, asked: HashSet::new(), ready: Default::default() })
+    }
+
+    fn ask(&mut self, k: Key, kind: u8, b: impl FnOnce() -> pipe_cache::Builder) {
+        if self.asked.insert((k, kind)) {
+            if std::env::var_os("DL_HW_PSO_LOG").is_some_and(|v| v != "0") {
+                eprintln!("hw pipeline: class thread asked kind {kind} {k:?}");
+            }
+            let _ = self.tx.send((k, kind, b()));
+        }
+    }
+}
+
+/// DL_DRAW_FSCLASS: how much of hw.wgsl a state needs, ordered so a draw of several states takes the largest:
+/// 1 no texture, 2 a game texture, 3 a game texture with an HD replacement, 4 everything (a target read as a texture,
+/// a palette through the target, the shadow pixel path, the shader blend).
+fn fs_class(s: &St) -> u8 {
+    let (fl, cw) = (s.0[0], s.0[11]);
+    if fl & (3 << 30) != 0 || cw & ((1 << 16) | (1 << 19)) != 0 {
+        4
+    } else if fl & 1 == 0 {
+        1
+    } else if cw & (1 << 22) != 0 {
+        3
+    } else {
+        2
+    }
+}
+
+/// DL_DRAW_EARLYZ=1 (DRAW-4, off by default): see `Key::nd`.
+fn early_z_on() -> bool {
+    std::env::var_os("DL_DRAW_EARLYZ").is_some_and(|v| v == "1")
 }
 
 fn boxes_overlap(a: &[f32; 4], b: &[f32; 4], margin: f32) -> bool {
@@ -1420,24 +1689,171 @@ pub struct Stats {
     /// runs of `Draw::under` draws sharing one snapshot
     pub under_runs: u32,
     pub shadow_rov_runs: u32,
+    /// DL_DRAW_STATS: draw calls and the pipeline / texture / scissor / blend constant / tie group 3 changes recorded
+    pub calls: u32,
+    pub set_pipe: u32,
+    pub set_tex: u32,
+    pub set_sc: u32,
+    pub set_fix: u32,
+    pub set_g3: u32,
+    /// DL_DRAW_STATS: the draws left if neighbours merged (`merge_potential`): same texture / any texture
+    pub merge_same: u32,
+    pub merge_any: u32,
+    /// DL_DRAW_STATS: draws actually merged away by DL_DRAW_MERGE this field
+    pub merged: u32,
+    /// DL_DRAW_MERGE (DRAW-2): texture array binds; textures of the field left without an array slot and their draws (old
+    /// path); slots taken from textures unused the longest
+    pub set_arr: u32,
+    pub slot_miss: u32,
+    pub slot_miss_draws: u32,
+    pub slot_evict: u32,
+    /// DL_DRAW_STATS (DRAW-2): what ended each `hw field` pass: field end, upload, other target, hero / relight, worker
+    /// split, the next draw reads its target (an "under" run / another frame read), DATE, shader blend
+    pub cuts: [u32; 9],
+    /// DL_PASS_MERGE: passes ended without resolving the whole MSAA target; rectangles resolved for a frame read
+    pub lazy_passes: u32,
+    pub part_resolves: u32,
+    /// DL_DRAW_STATS (DRAW-6): the encode split by part of the field
+    pub seg: SegStats,
+    /// DL_DRAW_MERGE: texture views in the array bind group (each one tracked by wgpu-core every time the group is set)
+    pub arr_bound: u32,
+}
+
+/// DL_DRAW_STATS (DRAW-6): parts of a field's GPU encode on the render thread: scene passes (ties' draws included), uploads
+/// into the target, ROV shadow runs, what a scene pass needs first (snapshot copy / rectangle resolve, DATE set-up, depth
+/// copy), the hero skin, relight, the end (timestamps, last submit).
+pub const SEG_NAMES: [&str; SEGS] = ["scene", "upload", "rov", "prep", "hero", "relight", "end"];
+pub const SEGS: usize = 7;
+const SEG_SCENE: usize = 0;
+const SEG_UPLOAD: usize = 1;
+const SEG_ROV: usize = 2;
+const SEG_PREP: usize = 3;
+const SEG_HERO: usize = 4;
+const SEG_RELIGHT: usize = 5;
+const SEG_END: usize = 6;
+const HAL_N: usize = 7;
+
+#[derive(Default, Debug, Clone)]
+pub struct SegStats {
+    /// recording per part, ms (finish and submit taken out)
+    pub rec: [f32; SEGS],
+    /// DL_DRAW_STATS=split only (each part finished and submitted on its own, no encode worker): finish + submit per part
+    pub fin: [f32; SEGS],
+    /// wgpu-hal DX12 counts of the field (wgpu::hal::dx12::port_counters: passes, pipelines, bind groups, draws, barrier
+    /// calls, barriers, copies; 0 on other backends), and per part with =split
+    pub hal: [u64; HAL_N],
+    pub hal_by: [[u64; HAL_N]; SEGS],
+    /// draw calls of native ties (in "scene")
+    pub tie_calls: u32,
+    pub split: bool,
+    /// wgpu-core's encoding of render passes at finish (wgpu::wgc::port_timing), by pass label: (label, ms, passes,
+    /// commands); covers every encoder finished since the last field (worker threads, present / OSD too)
+    pub core_passes: Vec<(String, f32, u32, u64)>,
+}
+
+fn hal_counts() -> [u64; HAL_N] {
+    #[cfg(windows)]
+    {
+        wgpu::hal::dx12::port_counters::read()
+    }
+    #[cfg(not(windows))]
+    {
+        [0; HAL_N]
+    }
+}
+
+struct SegProf {
+    on: bool,
+    split: bool,
+    cur: usize,
+    t: std::time::Instant,
+    fin_mark: f32,
+    hal_mark: [u64; HAL_N],
+    hal0: [u64; HAL_N],
+    s: SegStats,
+}
+
+impl SegProf {
+    fn new(on: bool, split: bool) -> SegProf {
+        #[cfg(windows)]
+        if on {
+            wgpu::hal::dx12::port_counters::enable();
+        }
+        if on {
+            wgpu::wgc::port_timing::enable();
+        }
+        let h = if on { hal_counts() } else { [0; HAL_N] };
+        SegProf { on, split, cur: SEG_PREP, t: std::time::Instant::now(), fin_mark: 0.0, hal_mark: h, hal0: h, s: SegStats::default() }
+    }
+
+    /// The time since the last switch goes to the current part; `fin_sub`: finish + submit time of the field so far.
+    fn close(&mut self, fin_sub: f32) {
+        let now = std::time::Instant::now();
+        let dfin = fin_sub - self.fin_mark;
+        self.s.rec[self.cur] += ((now - self.t).as_secs_f32() * 1e3 - dfin).max(0.0);
+        if self.split {
+            self.s.fin[self.cur] += dfin;
+            let h = hal_counts();
+            for k in 0..HAL_N {
+                self.s.hal_by[self.cur][k] += h[k] - self.hal_mark[k];
+            }
+            self.hal_mark = h;
+        }
+        (self.t, self.fin_mark) = (now, fin_sub);
+    }
+
+    fn switch(&mut self, next: usize, fin_sub: f32) {
+        if self.on && next != self.cur {
+            self.close(fin_sub);
+            self.cur = next;
+        }
+    }
+
+    fn done(mut self, fin_sub: f32) -> SegStats {
+        if self.on {
+            self.close(fin_sub);
+            let h = hal_counts();
+            self.s.hal = core::array::from_fn(|k| h[k] - self.hal0[k]);
+            self.s.split = self.split;
+            self.s.core_passes = wgpu::wgc::port_timing::take().into_iter().map(|(l, ns, n, c)| (l, ns as f32 / 1e6, n, c)).collect();
+            self.s.core_passes.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
+        self.s
+    }
 }
 
 type EncoderResult = std::sync::mpsc::Receiver<wgpu::CommandBuffer>;
 type EncoderJob = (wgpu::CommandEncoder, std::sync::mpsc::Sender<wgpu::CommandBuffer>);
 
+/// DL_DRAW_ENCODE_PARTS=n (DRAW-4; default 2, at most 8): a large field is recorded in n parts; the first n - 1 are finished
+/// (wgpu encodes a pass's commands at finish) on n - 1 `gs-gpu-encode` threads while the render thread records the next
+/// part, and all are submitted in order. 2 = one worker, as before.
+fn encode_parts() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("DL_DRAW_ENCODE_PARTS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).clamp(2, 8))
+}
+
 fn encoder_worker() -> Option<&'static std::sync::mpsc::SyncSender<EncoderJob>> {
     static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<EncoderJob>>> =
         std::sync::OnceLock::new();
     WORKER.get_or_init(|| {
-        if !std::env::var_os("DL_HW_ENCODER_WORKER").is_some_and(|v| v == "1") {
+        // DL_DRAW_MERGE turns it on too (and cuts the middle pass for it), unless DL_HW_ENCODER_WORKER=0
+        let env = std::env::var_os("DL_HW_ENCODER_WORKER");
+        if !(env.as_ref().is_some_and(|v| v == "1") || (draw_merge::requested() && !env.is_some_and(|v| v == "0"))) {
             return None;
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel::<EncoderJob>(1);
-        std::thread::Builder::new().name("gs-gpu-encode".into()).spawn(move || {
-            while let Ok((encoder, done)) = rx.recv() {
+        let workers = encode_parts() - 1;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<EncoderJob>(workers);
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        for k in 0..workers {
+            let rx = rx.clone();
+            std::thread::Builder::new().name(format!("gs-gpu-encode{}", if k == 0 { String::new() } else { k.to_string() })).spawn(move || loop {
+                // the lock is held only while taking a job: the workers finish their parts at the same time
+                let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok((encoder, done)) = job else { break };
                 let _ = done.send(encoder.finish());
-            }
-        }).ok()?;
+            }).ok()?;
+        }
         Some(tx)
     }).as_ref()
 }
@@ -1477,7 +1893,15 @@ struct RpShown {
 }
 
 fn mat_inv(m: &[[f32; 4]; 4]) -> Option<[[f64; 4]; 4]> {
-    let mut a: [[f64; 8]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| if c < 4 { m[r][c] as f64 } else if c - 4 == r { 1.0 } else { 0.0 }));
+    mat_inv64(&m.map(|r| r.map(|v| v as f64)))
+}
+
+pub(crate) fn mat_mul64(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
+    std::array::from_fn(|r| std::array::from_fn(|c| (0..4).map(|k| a[r][k] * b[k][c]).sum()))
+}
+
+pub(crate) fn mat_inv64(m: &[[f64; 4]; 4]) -> Option<[[f64; 4]; 4]> {
+    let mut a: [[f64; 8]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| if c < 4 { m[r][c] } else if c - 4 == r { 1.0 } else { 0.0 }));
     for col in 0..4 {
         let piv = (col..4).max_by(|&x, &y| a[x][col].abs().total_cmp(&a[y][col].abs()))?;
         if a[piv][col].abs() < 1e-12 {
@@ -1766,15 +2190,23 @@ pub struct PreparedFrame {
     /// (PCSX2's native scaling for this game). Their half-texel steps then add up as on the console instead of
     /// shifting the glow up and left at 2x (field 5100: 14 buffer pixels).
     native: std::collections::HashSet<u32>,
+    /// Native tie draws (Draw::tie).
+    ties: Vec<tie_pass::TieDraw>,
+    /// DL_TWEEN: the main scene's Z unit (1 / 2^24 for a 24-bit Z buffer)
+    tw_inv_z: f64,
 }
 
 /// Hero skin swap pass (path B, Doc): hero_pass.rs.
 pub mod hero_pass;
 /// RELIGHT-1 soft shadows (ambient occlusion): relight.rs.
 pub mod relight;
-/// On-screen FPS and game speed counters (DL_OSD=0 off, F10 toggles).
+/// On-screen FPS and game speed counters (hidden at start, DL_OSD=1 shows them, F10 toggles).
 pub mod osd;
 pub mod gpu_check;
+/// Native ties (DL_NATIVE_TIES): buffers and pipelines of the tie pass.
+mod tie_pass;
+mod draw_merge;
+mod gpu_timing;
 
 pub struct Hw {
     failed: Arc<std::sync::atomic::AtomicBool>,
@@ -1807,6 +2239,8 @@ pub struct Hw {
     layout: wgpu::PipelineLayout,
     bgl0: wgpu::BindGroupLayout,
     bgl1: wgpu::BindGroupLayout,
+    /// Anisotropic samplers for hw.wgsl group 0 bindings 3..6 (u, v wrap: repeat/repeat, repeat/clamp, clamp/repeat, clamp/clamp).
+    aniso_samplers: [wgpu::Sampler; 4],
     dummy_bg: wgpu::BindGroup,
     view_uniforms: HashMap<u32, wgpu::Buffer>,
     readback_pack: Option<wgpu::ComputePipeline>,
@@ -1846,11 +2280,31 @@ pub struct Hw {
     /// DATE set-up pipelines (DATM 0, 1): stencil 1 where the snapshot's alpha bit equals DATM.
     date_pipes: HashMap<u32, [wgpu::RenderPipeline; 2]>,
     ms_load: Option<wgpu::RenderPipeline>,
+    /// DL_PASS_MERGE: `fs_ms_resolve` (the MSAA target resolved inside a rectangle)
+    ms_resolve: Option<wgpu::RenderPipeline>,
     shadow_rov: Option<ShadowRov>,
     /// Z re-layout: a target drawn with the main scene's Z buffer (same ZBP, another FBW) gets that depth, pages rearranged.
     zcopy: Option<(wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
     blit: Option<(wgpu::BindGroupLayout, wgpu::RenderPipeline, wgpu::Sampler)>,
     pub stats: Stats,
+    /// Native ties (tie_pass.rs), made at the first field that has some.
+    tie: Option<tie_pass::TieGpu>,
+    /// DL_DRAW_MERGE (draw_merge.rs): texture array, merged draws, ties' group 3 without a dynamic offset
+    merge: Option<draw_merge::Merge>,
+    /// DL_DRAW_FSCLASS=1: the background compiler of class pipelines.
+    class_warm: Option<ClassWarm>,
+    /// DL_GPU_TIMING (gpu_timing.rs): pass timestamps
+    gts: Option<gpu_timing::GpuTiming>,
+    /// DL_TWEEN: hw.wgsl Tw switched off (every draw of an ordinary field)
+    tw_off: wgpu::Buffer,
+    /// DL_TWEEN: the targets tween draws go into (a second set, so the next field finds the GS buffers as the last
+    /// ordinary field left them), the hero and soft-shadow camera of the last ordinary field, the last tween's stats
+    tw_targets: HashMap<u32, Tg>,
+    tw_hero: Option<hero_pass::HeroFrame>,
+    tw_relight: Option<relight::Frame>,
+    pub tw_stats: Stats,
+    /// test: a tween draw leaves out what does not move (the gaps the moved world leaves show as the init picture)
+    pub tw_world_only: bool,
 }
 
 /// Index in a captured state of each GS register (0: not captured).
@@ -1874,30 +2328,54 @@ pub fn reg(st: &[u64; 33], r: usize) -> u64 {
 }
 
 fn is_shadow_volume(d: &Draw, verts: &[V], cap: &Capture, target: Target, size: [u32; 2], scale: u32) -> bool {
-    if d.fbp != target.fbp || d.tex != -(1000 + target.fbp as i32) || d.inst != 1
-        || d.key.mask != 8 || d.key.zw || d.key.date != 0 || d.key.ztst != 2
-    {
-        return false;
+    shadow_volume_check(d, verts, cap, target, size, scale).is_ok()
+}
+
+/// DL_SHADOW_ROV_SCALE=any: the ROV shadow path at every render scale; otherwise (or =2) at scale 2 only, as before DRAW-3.
+fn shadow_rov_scale_ok(scale: u32) -> bool {
+    scale == 2 || std::env::var_os("DL_SHADOW_ROV_SCALE").is_some_and(|v| v == "any")
+}
+
+/// Why a draw is not taken as a shadow volume: Err("not") for draws that are not alpha-only self-textured draws into the
+/// target at all, otherwise the first check that fails (DRAW-3 counts these).
+fn shadow_volume_check(d: &Draw, verts: &[V], cap: &Capture, target: Target, size: [u32; 2], scale: u32) -> Result<(), &'static str> {
+    if d.fbp != target.fbp || d.tex != -(1000 + target.fbp as i32) || d.key.mask != 8 {
+        return Err("not");
+    }
+    if d.inst != 1 || d.tie != 0 {
+        return Err("inst/tie");
+    }
+    if d.key.zw || d.key.date != 0 || d.key.ztst != 2 {
+        return Err("zw/date/ztst");
     }
     let vertices = &verts[d.first as usize..(d.first + d.n) as usize];
     let st = &cap.states[(vertices[0].st / 2) as usize];
     let at = st[0];
     let c = ((at >> 9) & 1) as usize;
     let tx = reg(st, 0x06 + c);
-    if !matches!(at & 7, 4 | 5) || at & 0x150 != 0x50
-        || reg(st, 0x4c + c) >> 24 != 0x00ff_ffff00
-        || tx & 0x3fff != u64::from(target.fbp * 32)
-        || (tx >> 14) & 63 != u64::from(target.fbw)
+    if !matches!(at & 7, 4 | 5) || at & 0x150 != 0x50 {
+        return Err("prim");
+    }
+    if reg(st, 0x4c + c) >> 24 != 0x00ff_ffff00 {
+        return Err("frame");
+    }
+    if tx & 0x3fff != u64::from(target.fbp * 32) || (tx >> 14) & 63 != u64::from(target.fbw)
         || (tx >> 20) & 63 != 0 || (tx >> 34) & 7 != 1
-        || reg(st, 0x47 + c) != 0x51001 || reg(st, 0x42 + c) != 0x8000000044
-        || reg(st, 0x14 + c) != 1 || reg(st, 0x08 + c) != 0 || reg(st, 0x4a + c) != 0
-        || reg(st, 0x46) != 1 || vertices.len() % 3 != 0
     {
-        return false;
+        return Err("tex0");
+    }
+    if reg(st, 0x47 + c) != 0x51001 || reg(st, 0x42 + c) != 0x8000000044 {
+        return Err("test/alpha");
+    }
+    if reg(st, 0x14 + c) != 1 || reg(st, 0x08 + c) != 0 || reg(st, 0x4a + c) != 0 || reg(st, 0x46) != 1 {
+        return Err("tex1/clamp/fba/pabe");
+    }
+    if vertices.len() % 3 != 0 {
+        return Err("count");
     }
     let tw = (1u32 << ((tx >> 26) & 15).min(10)) as f32;
     let th = (1u32 << ((tx >> 30) & 15).min(10)) as f32;
-    vertices.chunks_exact(3).all(|tri| {
+    let ok = vertices.chunks_exact(3).all(|tri| {
         let [_, _, q] = tri[0].stq;
         tri.iter().all(|v| {
             let native = |axis: usize| {
@@ -1908,7 +2386,8 @@ fn is_shadow_volume(d: &Draw, verts: &[V], cap: &Capture, target: Target, size: 
                 && (v.stq[0] / q * tw - native(0)).abs() < 0.125
                 && (v.stq[1] / q * th - native(1)).abs() < 0.125
         })
-    })
+    });
+    if ok { Ok(()) } else { Err("stq") }
 }
 
 /// f32 -> IEEE half (values here are small non-negative integers and fractions; round to nearest).
@@ -2061,6 +2540,906 @@ mod startup_tests {
     }
 }
 
+/// DRAW-1 offline: a recorded field (DL_PACKET_CAPTURE: vif1.bin, vif1_jobs.txt) through VIF1 with native ties, the GS
+/// capture and `Hw::prepare`; then drawn on a headless device (scale 3, MSAA 8) with DL_DRAW_STATS timings.
+/// cargo test --release -p dlhw field_draw_stats -- --ignored --nocapture (DL_DRAW_FIELDS=dir,dir: other fields)
+#[cfg(test)]
+pub(crate) mod draw_stats_tests {
+    use super::*;
+    use dlcore::gsfull::{gs::Gs, vif::{Out, Vif1}, vu1::Vu1};
+
+    /// `noise`: VRAM starts as pseudo-random bytes, so every texture resident from earlier fields differs (picture checks).
+    pub(crate) fn field_capture(dir: &str, noise: bool) -> (Capture, Target) {
+        field_capture_with(dir, noise, false)
+    }
+
+    /// `paths`: PATH1 ranges, the HUD start and the HUD flag as pipe::raster marks them in play (TWEEN-1).
+    pub(crate) fn field_capture_with(dir: &str, noise: bool, paths: bool) -> (Capture, Target) {
+        // a window capture (DL_GPU_CAPTURE_FIELD): the field's GS input as recorded, without native ties' geometry
+        if !std::path::Path::new(&format!("{dir}/vif1.bin")).exists() {
+            let b = std::fs::read(format!("{dir}/gs_field.bin")).expect("vif1.bin or gs_field.bin");
+            let mut out = Out::default();
+            out.qs = b.chunks_exact(16).map(|c| u128::from_le_bytes(c.try_into().unwrap())).collect();
+            for l in std::fs::read_to_string(format!("{dir}/gs_field_segs.txt")).expect("gs_field_segs.txt").lines() {
+                let v: Vec<u32> = l.split_whitespace().map(|x| x.parse().unwrap()).collect();
+                out.segs.push((v[0], v[1] as u8, v[2] as u8));
+            }
+            return capture_of(out, noise, paths);
+        }
+        let b = std::fs::read(format!("{dir}/vif1.bin")).expect("vif1.bin");
+        let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let t = std::fs::read_to_string(format!("{dir}/vif1_jobs.txt")).expect("vif1_jobs.txt");
+        let mut vif = Vif1::new();
+        vif.tie.on = 1;
+        let mut vu = Vu1::new(&[], &[]);
+        let mut out = Out::default();
+        for l in t.lines() {
+            let Some(rest) = l.split_once(" VIF1 word_offset ").map(|x| x.1) else { continue };
+            let mut it = rest.split_whitespace();
+            let off: usize = it.next().unwrap().parse().unwrap();
+            it.next();
+            let n: usize = it.next().unwrap().parse().unwrap();
+            let m = &l[l.find("marks [").unwrap() + 7..l.rfind(']').unwrap()];
+            let marks: Vec<(usize, u32)> = m.split("), (").map(|p| {
+                let p = p.trim_matches(|c| c == '(' || c == ')');
+                let (a, b) = p.split_once(", ").unwrap();
+                (a.parse().unwrap(), b.parse().unwrap())
+            }).collect();
+            vif.feed(&w[off..off + n], &marks, &mut vu, &mut out);
+        }
+        capture_of(out, noise, paths)
+    }
+
+    fn capture_of(out: Out, noise: bool, paths: bool) -> (Capture, Target) {
+        // pipe::raster without downloads (VRAM starts empty: textures resident from earlier fields read as blank)
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let vram = (0..4 << 20).map(|_| if noise { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 } else { 0 }).collect();
+        let mut g = Gs::new(vram, 0);
+        g.hw_only = true;
+        let mut cap = Capture::default();
+        cap.seq = 1;
+        g.tie_base = cap.ties.append(&out.ties);
+        g.capture = Some(cap);
+        let last1 = out.segs.iter().rposition(|s| s.1 == 1).map(|x| x as i64).unwrap_or(-1);
+        for (i, seg) in out.segs.iter().enumerate() {
+            if paths && last1 >= 0 && i as i64 == last1 + 1 {
+                let c = g.capture.as_mut().unwrap();
+                c.hud_start = Some(c.prims.len());
+            }
+            if seg.1 == dlcore::gsfull::pipe::PATH_DOWNLOAD {
+                continue;
+            }
+            if paths {
+                g.hud = (i as i64) > last1;
+            }
+            let end = out.segs.get(i + 1).map(|s| s.0 as usize).unwrap_or(out.qs.len());
+            g.path = seg.1;
+            g.prog = seg.2;
+            let before = g.capture.as_ref().unwrap().prims.len();
+            g.gif_slice(&out.qs[seg.0 as usize..end]);
+            if paths && seg.1 == 1 {
+                let c = g.capture.as_mut().unwrap();
+                let n = c.prims.len();
+                match c.path1.last_mut() {
+                    _ if n <= before => {}
+                    Some(r) if r.1 == before => r.1 = n,
+                    _ => c.path1.push((before, n)),
+                }
+            }
+        }
+        if paths && last1 >= 0 && last1 as usize + 1 == out.segs.len() {
+            let c = g.capture.as_mut().unwrap();
+            c.hud_start = Some(c.prims.len());
+        }
+        let mut cap = g.capture.take().unwrap();
+        // the main target: the one most prims draw into
+        let mut n: HashMap<u32, usize> = HashMap::new();
+        for &(_, _, si) in &cap.prims {
+            let st = &cap.states[si as usize];
+            *n.entry((reg(st, 0x4c + ((st[0] >> 9) & 1) as usize) & 0x1ff) as u32).or_default() += 1;
+        }
+        let fbp = n.into_iter().max_by_key(|x| x.1).map_or(dlcore::gsfull::MAIN_FBP, |x| x.0);
+        cap.main_fbp = Some(fbp);
+        let t = Target { fbp, fbw: dlcore::gsfull::MAIN_FBW, w: dlcore::gsfull::MAIN_W, h: dlcore::gsfull::main_height(fbp) };
+        (cap, t)
+    }
+
+    pub(crate) fn fields() -> Vec<String> {
+        std::env::var("DL_DRAW_FIELDS").map(|v| v.split(',').map(str::to_owned).collect()).unwrap_or_else(|_| {
+            ["f003500", "f003900"].iter().map(|f| format!("{}/../../run_watch/skin_depth/pk1_packets/{f}", env!("CARGO_MANIFEST_DIR"))).collect()
+        })
+    }
+
+    /// Every vertex in the same order with the same pipeline, pass, scissor, blend constant and target, and every tie
+    /// batch in place: merging only joins neighbours.
+    fn flat(draws: &[Draw]) -> Vec<(Key, u32, [u32; 4], u64, u32, u32, u32)> {
+        draws.iter().flat_map(|d| {
+            let one = |v: u32| (d.key, d.inst, d.sc, d.fix.to_bits(), d.fbp, d.tie, v);
+            if d.tie != 0 { vec![one(0)] } else { (d.first..d.first + d.n).map(one).collect() }
+        }).collect()
+    }
+
+
+
+
+    /// DRAW-4: modes on their own devices with the base flags of the game (DL_DRAW_MERGE, DL_PASS_MERGE, ROV at any scale,
+    /// DL_HW_UNDER_ORDER, DL_HW_RESOLVE_SNAPSHOT, MSAA 8, aniso 16, scale 3). DL_DRAW4_MODES="name:K=V,K=V;name2:..." (first =
+    /// reference picture); prints calls, pipeline changes, setup / record / finish / submit, GPU (with DL_GPU_TIMING=1) and the
+    /// picture difference against the first mode; DL_DRAW4_OUT=<dir> writes <mode>_<field>.ppm.
+    /// DL_DRAW_FIELDS=<dirs> WGPU_BACKEND=dx12 cargo test --release -p dlhw draw4 -- --ignored --nocapture --exact draw_stats_tests::draw4
+    #[test]
+    #[ignore]
+    fn draw4() {
+        for (k, v) in [("DL_DRAW_STATS", "1"), ("DL_MSAA", "8"), ("DL_DRAW_MERGE", "1"), ("DL_PASS_MERGE", "1"), ("DL_SHADOW_ROV_SCALE", "any"),
+            ("DL_HW_UNDER_ORDER", "1"), ("DL_HW_RESOLVE_SNAPSHOT", "1"), ("DL_NATIVE_TIES", "1"), ("DL_ANISO", "16")] {
+            if std::env::var_os(k).is_none() {
+                std::env::set_var(k, v);
+            }
+        }
+        let caps: Vec<(String, Capture, Target)> = fields().into_iter().map(|d| { let (c, t) = field_capture(&d, true); (d, c, t) }).collect();
+        let out = std::env::var("DL_DRAW4_OUT").ok();
+        let spec = std::env::var("DL_DRAW4_MODES").unwrap_or("base".into());
+        let reps: usize = std::env::var("DL_DRAW4_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(14);
+        let mut shots: Vec<(String, Vec<Vec<[u8; 4]>>)> = Vec::new();
+        let mut set: Vec<String> = Vec::new();
+        for m in spec.split(';') {
+            let (name, vars) = m.split_once(':').unwrap_or((m, ""));
+            for k in set.drain(..) {
+                std::env::remove_var(k);
+            }
+            for kv in vars.split(',').filter(|s| !s.is_empty()) {
+                let (k, v) = kv.split_once('=').unwrap();
+                std::env::set_var(k, v);
+                set.push(k.to_owned());
+            }
+            let Some(mut hw) = Hw::new() else { panic!("no device") };
+            let mut run = Vec::new();
+            for (dir, cap, t) in &caps {
+                let mut ms = Vec::new();
+                for k in 0..reps {
+                    let frame = Hw::prepare(cap, *t, 3, hw.sample_count());
+                    let t0 = std::time::Instant::now();
+                    hw.render_prepared(cap, frame, None, false);
+                    let total = t0.elapsed().as_secs_f32() * 1e3;
+                    hw.dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    if k >= 4 {
+                        let s = &hw.stats;
+                        ms.push([total, s.ms_render_setup, (s.ms_gpu - s.ms_render_setup - s.ms_encoder_finish - s.ms_submit).max(0.0), s.ms_encoder_finish, s.ms_submit,
+                            hw.gts.as_ref().map_or(0.0, |g| g.last.total), s.ms_gpu]);
+                    }
+                }
+                let med = |i: usize| { let mut v: Vec<f32> = ms.iter().map(|m| m[i]).collect(); v.sort_by(f32::total_cmp); v[v.len() / 2] };
+                // DL_DRAW4_TPUT=n (without DL_GPU_TIMING): n fields prepared beforehand, then drawn back to back with one wait at
+                // the end, the GPU kept busy as in play; best of 3 rounds, per field
+                let tput: usize = std::env::var("DL_DRAW4_TPUT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let mut per_field = f32::MAX;
+                for _ in 0..if tput > 0 { 3 } else { 0 } {
+                    let frames: Vec<PreparedFrame> = (0..tput).map(|_| Hw::prepare(cap, *t, 3, hw.sample_count())).collect();
+                    let t0 = std::time::Instant::now();
+                    for frame in frames {
+                        hw.render_prepared(cap, frame, None, false);
+                    }
+                    hw.dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    per_field = per_field.min(t0.elapsed().as_secs_f32() * 1e3 / tput as f32);
+                }
+                if tput > 0 {
+                    println!("   back to back: {per_field:.2} ms a field (best of 3 x {tput})");
+                }
+                let s = &hw.stats;
+                let short = std::path::Path::new(dir);
+                let short = format!("{}/{}", short.parent().and_then(|q| q.file_name()).unwrap_or_default().to_string_lossy(), short.file_name().unwrap().to_string_lossy());
+                println!("== {name} {short}: calls {} pipe {} passes {} | render_prepared {:.2} gpuenc {:.2}: setup {:.2} record {:.2} finish {:.2} submit {:.2} | GPU {:.2} (median of {})",
+                    s.calls, s.set_pipe, s.passes, med(0), med(6), med(1), med(2), med(3), med(4), med(5), ms.len());
+                if std::env::var_os("DL_DRAW4_DIAG").is_some() {
+                    println!("   {}", hw.diag());
+                } else if let Some(g) = &hw.gts {
+                    println!("   {}", g.last);
+                }
+                let frame = Hw::prepare(cap, *t, 3, hw.sample_count());
+                let px = hw.render_prepared(cap, frame, None, true).unwrap_or_default();
+                assert!(!hw.failed.load(std::sync::atomic::Ordering::Relaxed), "GPU error in {name}");
+                if let Some(out) = &out {
+                    let w = (t.w * 3) as usize;
+                    let h = px.len() / w.max(1);
+                    let mut b = format!("P6\n{w} {h}\n255\n").into_bytes();
+                    b.extend(px.iter().flat_map(|p| [p[0], p[1], p[2]]));
+                    std::fs::write(format!("{out}/{name}_{}.ppm", short.replace('/', "_")), b).unwrap();
+                }
+                run.push(px);
+            }
+            shots.push((name.to_owned(), run));
+        }
+        for k in set.drain(..) {
+            std::env::remove_var(k);
+        }
+        for (name, run) in shots.iter().skip(1) {
+            for (k, (dir, _, _)) in caps.iter().enumerate() {
+                let a = &shots[0].1[k];
+                let diff: Vec<i32> = a.iter().zip(&run[k]).map(|(x, y)| (0..4).map(|c| (x[c] as i32 - y[c] as i32).abs()).max().unwrap()).collect();
+                let n = diff.iter().filter(|&&d| d != 0).count();
+                let n8 = diff.iter().filter(|&&d| d > 8).count();
+                println!("picture {name} vs {}: {dir}: {} px, {n} differ ({n8} by more than 8), max {}", shots[0].0, diff.len(), diff.iter().max().copied().unwrap_or(0));
+            }
+        }
+    }
+
+/// TWEEN-1: each recorded triple (tw_L02/L04/L06_old, fields 3750 and 4000): field N drawn again with F(N -> N+1)
+    /// (port/run_watch/live_1228/tween1/F.txt from tween1_fit.py) against the real N+1, the plain repeat of N beside it;
+    /// F = identity against the ordinary N (0 px); the ordinary N+1 after a tween against N+1 after N alone (0 px); the gaps
+    /// the moved world leaves (only the moving draws, over a marker colour); time of the tween draw. Writes
+    /// tween1/<triple>.ppm (repeat | tween | real). DL_TWEEN_FIELDS=<dirs>: native-tie fields (identity check and a picture).
+    /// DXC in PATH, WGPU_BACKEND=dx12 cargo test --release -p dlhw tween1 -- --ignored --nocapture --exact draw_stats_tests::tween1
+    #[test]
+    #[ignore]
+    fn tween1() {
+        for (k, v) in [("DL_DRAW_STATS", "1"), ("DL_MSAA", "8"), ("DL_DRAW_MERGE", "1"), ("DL_PASS_MERGE", "1"), ("DL_SHADOW_ROV_SCALE", "any"),
+            ("DL_HW_UNDER_ORDER", "1"), ("DL_HW_RESOLVE_SNAPSHOT", "1"), ("DL_NATIVE_TIES", "1"), ("DL_ANISO", "16"), ("DL_DRAW_EARLYZ", "1"),
+            ("DL_DRAW_DATE_MASK", "1"), ("DL_DRAW_FSCLASS", "sync"), ("DL_SHADOW_ROV_LITE", "1"), ("DL_SHADER_CACHE", "1"), ("DL_TWEEN", "1")] {
+            if std::env::var_os(k).is_none() {
+                std::env::set_var(k, v);
+            }
+        }
+        let root = format!("{}/../../run_watch", env!("CARGO_MANIFEST_DIR"));
+        let out = format!("{root}/live_1228/tween1");
+        let ident: [[f64; 4]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| (r == c) as u32 as f64));
+        // tween_cam.py's H = ((X - 256) / 256, (Y - 224) / 224, Z / 2^23 - 1, 1) -> GS window pixels and raw Z
+        let mh = [[256.0, 0.0, 0.0, 256.0], [0.0, 224.0, 0.0, 224.0], [0.0, 0.0, 8388608.0, 8388608.0], [0.0, 0.0, 0.0, 1.0]];
+        let mhi = mat_inv64(&mh).unwrap();
+        let fs: Vec<(String, [[f64; 4]; 4])> = std::fs::read_to_string(format!("{out}/F.txt")).expect("F.txt (tween1_fit.py)").lines().filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let k = it.next()?.to_owned();
+            let v: Vec<f64> = it.map(|x| x.parse().unwrap()).collect();
+            let f: [[f64; 4]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| v[r * 4 + c]));
+            Some((k, mat_mul64(&mh, &mat_mul64(&f, &mhi))))
+        }).collect();
+        let diff = |a: &[[u8; 4]], b: &[[u8; 4]]| -> (f64, f64, usize) {
+            let mut sum = 0u64;
+            let (mut big, mut any) = (0usize, 0usize);
+            for (x, y) in a.iter().zip(b) {
+                let d: Vec<i32> = (0..3).map(|c| (x[c] as i32 - y[c] as i32).abs()).collect();
+                sum += d.iter().sum::<i32>() as u64;
+                big += (d.iter().max().copied().unwrap_or(0) > 24) as usize;
+                any += (x != y) as usize;
+            }
+            (sum as f64 / (a.len() * 3).max(1) as f64, 100.0 * big as f64 / a.len().max(1) as f64, any)
+        };
+        let ms = |v: &mut Vec<f32>| { v.sort_by(f32::total_cmp); v.get(v.len() / 2).copied().unwrap_or(0.0) };
+        let scale = 3u32;
+        let only = std::env::var("DL_TWEEN_ONLY").ok();
+        let timing = std::env::var_os("DL_TWEEN_NOTIME").is_none();
+        for (key, f) in fs.iter().filter(|(k, _)| only.as_ref().is_none_or(|o| o.split(',').any(|x| x == k))) {
+            let (l, fld) = key.split_once('_').unwrap();
+            let fld: u32 = fld.parse().unwrap();
+            let dir = |n: u32| format!("{root}/skin_depth/tw_{l}_old/window-capture-{n:06}");
+            let (c0, t0) = field_capture_with(&dir(fld), false, true);
+            let (c1, _) = field_capture_with(&dir(fld + 1), false, true);
+            // device A: N, then N+1 (the reference)
+            let mut a = Hw::new().expect("no device");
+            let mut f0 = Hw::prepare(&c0, t0, scale, a.sample_count());
+            let real0 = a.render_prepared_mut(&c0, &mut f0, None, true).unwrap();
+            let real1 = a.render(&c1, t0, None, scale, true).unwrap();
+            drop(a);
+            // device B: N, tween identity, tween F, then N+1
+            let mut b = Hw::new().expect("no device");
+            let mut f0 = Hw::prepare(&c0, t0, scale, b.sample_count());
+            let n0 = b.render_prepared_mut(&c0, &mut f0, None, true).unwrap();
+            let classes: [usize; 3] = std::array::from_fn(|k| f0.draws.iter().filter(|d| d.tw as usize == k).count());
+            if std::env::var_os("DL_TWEEN_DIAG").is_some() {
+                // main-target prims before the HUD outside PATH1, by (prim type, ZTE, ZTST, TME): count, summed box area
+                let mut agg: Vec<((u8, u64, u64, u64, bool), usize, f32, usize)> = Vec::new();
+                let hud = c0.hud_start.unwrap_or(0);
+                for (pi, &(ty, vs, si)) in c0.prims.iter().enumerate().take(hud) {
+                    let st = &c0.states[si as usize];
+                    let c = ((st[0] >> 9) & 1) as usize;
+                    if (reg(st, 0x4c + c) & 0x1ff) as u32 != t0.fbp {
+                        continue;
+                    }
+                    let p1 = c0.path1.iter().any(|r| r.0 <= pi && pi < r.1);
+                    let test = reg(st, 0x47 + c);
+                    let k = (ty as u8, (test >> 16) & 1, (test >> 17) & 3, (st[0] >> 4) & 1, p1);
+                    let n = if ty == 6 { 2 } else { 3 };
+                    let xo = (reg(st, 0x18 + c) & 0xffff) as f32;
+                    let yo = ((reg(st, 0x18 + c) >> 32) & 0xffff) as f32;
+                    let xs: Vec<f32> = vs[..n].iter().map(|v| (v.x as f32 - xo) / 16.0).collect();
+                    let ys: Vec<f32> = vs[..n].iter().map(|v| (v.y as f32 - yo) / 16.0).collect();
+                    let area = (xs.iter().copied().fold(f32::MIN, f32::max) - xs.iter().copied().fold(f32::MAX, f32::min)) * (ys.iter().copied().fold(f32::MIN, f32::max) - ys.iter().copied().fold(f32::MAX, f32::min));
+                    match agg.iter_mut().find(|a| a.0 == k) { Some(a) => { a.1 += 1; a.2 += area; a.3 = pi; } None => agg.push((k, 1, area, pi)) }
+                }
+                for a in &agg {
+                    println!("   diag (ty, zte, ztst, tme, path1) {:?}: {} prims, box area {:.0} ({:.1} screens), last prim {}", a.0, a.1, a.2, a.2 / (t0.w * t0.h) as f32, a.3);
+                }
+            }
+            let verts: [u32; 3] = std::array::from_fn(|k| f0.draws.iter().filter(|d| d.tw as usize == k && d.tie == 0).map(|d| d.n).sum());
+            let tid = b.render_tween(&c0, &mut f0, &ident, None, true).unwrap();
+            let tw = b.render_tween(&c0, &mut f0, f, None, true).unwrap();
+            assert!(!b.failed.load(std::sync::atomic::Ordering::Relaxed), "GPU error");
+            let next1 = b.render(&c1, t0, None, scale, true).unwrap();
+            // gaps: only the moving draws over a marker colour, F against identity
+            let marker = vec![0x80ff_00ffu32; (t0.w * t0.h) as usize];
+            b.tw_world_only = true;
+            let gi = b.render_tween(&c0, &mut f0, &ident, Some(&marker), true).unwrap();
+            let gf = b.render_tween(&c0, &mut f0, f, Some(&marker), true).unwrap();
+            b.tw_world_only = false;
+            let w = (t0.w * scale) as usize;
+            let h = real0.len() / w;
+            let is_m = |p: &[u8; 4]| p[0] == 255 && p[1] == 0 && p[2] == 255;
+            let gap: Vec<bool> = gf.iter().zip(&gi).map(|(x, y)| is_m(x) && !is_m(y)).collect();
+            let n_gap = gap.iter().filter(|&&g| g).count();
+            let run = |it: &mut dyn Iterator<Item = usize>| it.take_while(|&i| gap[i]).count();
+            let mut bands: [Vec<f32>; 4] = Default::default();
+            for y in 0..h {
+                bands[0].push(run(&mut (0..w).map(|x| y * w + x)) as f32 / scale as f32);
+                bands[1].push(run(&mut (0..w).rev().map(|x| y * w + x)) as f32 / scale as f32);
+            }
+            for x in 0..w {
+                bands[2].push(run(&mut (0..h).map(|y| y * w + x)) as f32 / scale as f32);
+                bands[3].push(run(&mut (0..h).rev().map(|y| y * w + x)) as f32 / scale as f32);
+            }
+            let band = |v: &Vec<f32>| { let mut s = v.clone(); let mx = s.iter().copied().fold(0f32, f32::max); (ms(&mut s), mx) };
+            // time: B draws N back to back, then N + its tween back to back (GPU kept busy), best of 3
+            let reps = 12usize;
+            let mut per = [f32::MAX; 2];
+            for _ in 0..if timing { 3 } else { 0 } {
+                for (m, p) in per.iter_mut().enumerate() {
+                    let t1 = std::time::Instant::now();
+                    for _ in 0..reps {
+                        b.render_prepared_mut(&c0, &mut f0, None, false);
+                        if m == 1 {
+                            b.render_tween(&c0, &mut f0, f, None, false);
+                        }
+                    }
+                    b.dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    *p = p.min(t1.elapsed().as_secs_f32() * 1e3 / reps as f32);
+                }
+            }
+            let (mut enc_n, mut enc_t, mut wall_t) = (Vec::new(), Vec::new(), Vec::new());
+            for _ in 0..if timing { reps } else { 0 } {
+                b.render_prepared_mut(&c0, &mut f0, None, false);
+                enc_n.push(b.stats.ms_gpu);
+                b.dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                let t1 = std::time::Instant::now();
+                b.render_tween(&c0, &mut f0, f, None, false);
+                wall_t.push(t1.elapsed().as_secs_f32() * 1e3);
+                enc_t.push(b.tw_stats.ms_gpu);
+                b.dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            }
+            let (rep, twd) = (diff(&real0, &real1), diff(&tw, &real1));
+            println!("== {key}: prims {} hud_start {:?} path1 {} ranges; draws stay/move/move+uv {classes:?} (verts {verts:?}), margin {} px", c0.prims.len(), c0.hud_start, c0.path1.len(), tween_margin(f, t0.w, t0.h));
+            println!("   repeat vs real N+1: mean {:.2}, >24: {:.2}% | tween vs real N+1: mean {:.2}, >24: {:.2}%", rep.0, rep.1, twd.0, twd.1);
+            println!("   identity tween vs ordinary N: {} px differ (ordinary N on A vs B: {}) | N+1 after a tween vs after N: {} px differ",
+                diff(&tid, &real0).2, diff(&n0, &real0).2, diff(&next1, &real1).2);
+            let (l_, r_, t_, b_) = (band(&bands[0]), band(&bands[1]), band(&bands[2]), band(&bands[3]));
+            let edge: f32 = bands[0].iter().chain(&bands[1]).sum::<f32>() * scale as f32;
+            println!("   gaps: {:.2}% of the screen ({:.2}% in bands from the left / right edge); edge band px (median, max): left {:?} right {:?} top {:?} bottom {:?}",
+                100.0 * n_gap as f64 / gap.len() as f64, 100.0 * edge as f64 / gap.len() as f64, l_, r_, t_, b_);
+            println!("   time: back to back N {:.2} ms, N + tween {:.2} ms -> tween {:.2} ms a field | gpuenc N {:.2}, tween {:.2} (render_tween call {:.2})",
+                per[0], per[1], per[1] - per[0], ms(&mut enc_n), ms(&mut enc_t), ms(&mut wall_t));
+            let mut ppm = format!("P6\n{} {h}\n255\n", w * 3).into_bytes();
+            for y in 0..h {
+                for img in [&real0, &tw, &real1] {
+                    ppm.extend(img[y * w..(y + 1) * w].iter().flat_map(|p| [p[0], p[1], p[2]]));
+                }
+            }
+            std::fs::write(format!("{out}/{key}.ppm"), ppm).unwrap();
+            let mut gp = format!("P6\n{w} {h}\n255\n").into_bytes();
+            gp.extend(gf.iter().zip(&gap).flat_map(|(p, &g)| if g { [255, 0, 255] } else { [p[0] / 2, p[1] / 2, p[2] / 2] }));
+            std::fs::write(format!("{out}/{key}_gaps.ppm"), gp).unwrap();
+        }
+        // native ties (pk1 fields): identity, and a picture with the L04 4000 turn
+        if let Some(dirs) = std::env::var("DL_TWEEN_FIELDS").ok().filter(|d| !d.is_empty()) {
+            let turn = fs.iter().find(|(k, _)| k == "L04_4000").map(|x| x.1).unwrap_or(ident);
+            for d in dirs.split(',') {
+                let (c, t) = field_capture_with(d, false, true);
+                let mut a = Hw::new().expect("no device");
+                let mut f = Hw::prepare(&c, t, scale, a.sample_count());
+                let ord = a.render_prepared_mut(&c, &mut f, None, true).unwrap();
+                drop(a);
+                let mut b = Hw::new().expect("no device");
+                let mut f = Hw::prepare(&c, t, scale, b.sample_count());
+                b.render_prepared_mut(&c, &mut f, None, true).unwrap();
+                let tid = b.render_tween(&c, &mut f, &ident, None, true).unwrap();
+                let tt = b.render_tween(&c, &mut f, &turn, None, true).unwrap();
+                let ties = f.draws.iter().filter(|d| d.tie != 0).count();
+                println!("== ties {d}: {ties} tie draws ({} moving), identity tween vs ordinary: {} px differ", f.draws.iter().filter(|d| d.tie != 0 && d.tw != 0).count(), diff(&tid, &ord).2);
+                let w = (t.w * scale) as usize;
+                let h = ord.len() / w;
+                let mut ppm = format!("P6\n{} {h}\n255\n", w * 2).into_bytes();
+                for y in 0..h {
+                    for img in [&ord, &tt] {
+                        ppm.extend(img[y * w..(y + 1) * w].iter().flat_map(|p| [p[0], p[1], p[2]]));
+                    }
+                }
+                let name = std::path::Path::new(d).file_name().unwrap().to_string_lossy().to_string();
+                std::fs::write(format!("{out}/ties_{name}.ppm"), ppm).unwrap();
+            }
+        }
+    }
+
+/// DRAW-6: the first field of each capture on a fresh device, all its pipelines compiled on this thread (what a field
+    /// meets with nothing warmed); with DL_SHADER_CACHE=1 run it twice: the second run takes the shaders from disk.
+    /// DL_SHADER_CACHE=1 DL_SHADER_CACHE_DIR=<dir> WGPU_BACKEND=dx12 cargo test --release -p dlhw draw6_first -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn draw6_first_field() {
+        for (k, v) in [("DL_MSAA", "8"), ("DL_DRAW_MERGE", "1"), ("DL_PASS_MERGE", "1"), ("DL_SHADOW_ROV_SCALE", "any"),
+            ("DL_HW_UNDER_ORDER", "1"), ("DL_HW_RESOLVE_SNAPSHOT", "1"), ("DL_NATIVE_TIES", "1"), ("DL_ANISO", "16")] {
+            if std::env::var_os(k).is_none() {
+                std::env::set_var(k, v);
+            }
+        }
+        let caps: Vec<(String, Capture, Target)> = fields().into_iter().map(|d| { let (c, t) = field_capture(&d, true); (d, c, t) }).collect();
+        let t0 = std::time::Instant::now();
+        let Some(mut hw) = Hw::new() else { panic!("no device") };
+        println!("draw6: device {:.0} ms", t0.elapsed().as_secs_f64() * 1000.0);
+        for (dir, cap, t) in &caps {
+            let frame = Hw::prepare(cap, *t, 3, hw.sample_count());
+            let t0 = std::time::Instant::now();
+            hw.render_prepared(cap, frame, None, false);
+            hw.dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let first = t0.elapsed().as_secs_f64() * 1000.0;
+            let frame = Hw::prepare(cap, *t, 3, hw.sample_count());
+            let t0 = std::time::Instant::now();
+            hw.render_prepared(cap, frame, None, false);
+            hw.dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let next = t0.elapsed().as_secs_f64() * 1000.0;
+            let ties = hw.tie.as_ref().map_or((0, 0), |g| (g.pipes.len(), g.m.as_ref().map_or(0, |m| m.pipes.len())));
+            println!("draw6: {dir}: first field {first:.0} ms, next {next:.1} ms; pipelines main {} array {} tie {} tie-array {}",
+                hw.pipes.len(), hw.merge.as_ref().map_or(0, |m| m.pipes.len()), ties.0, ties.1);
+        }
+        assert!(!hw.failed.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// DRAW-6: tie pipelines (both kinds) and main ones compiled off the render thread, by the warm-up thread from a list
+    /// and by the class thread on request, while this thread keeps submitting frames; each round on a fresh device (no
+    /// shader in memory), DL_DRAW6_ROUNDS (default 24). Fails when a round has not got every pipeline in DL_DRAW6_LIMIT_S
+    /// (default 900 s).
+    /// WGPU_BACKEND=dx12 cargo test --release -p dlhw draw6_background -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn draw6_background_ties() {
+        for (k, v) in [("DL_MSAA", "8"), ("DL_DRAW_MERGE", "1"), ("DL_ANISO", "16")] {
+            if std::env::var_os(k).is_none() {
+                std::env::set_var(k, v);
+            }
+        }
+        let rounds: usize = std::env::var("DL_DRAW6_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
+        let limit: u64 = std::env::var("DL_DRAW6_LIMIT_S").ok().and_then(|v| v.parse().ok()).unwrap_or(900);
+        let dir = std::env::temp_dir().join(format!("dl-draw6-{}", std::process::id()));
+        let mut worst = 0.0f64;
+        for round in 0..rounds {
+            let Some(mut hw) = Hw::new() else { panic!("no device") };
+            hw.ensure_tie_gpu();
+            assert!(hw.merge.is_some() && hw.tie.as_ref().is_some_and(|t| t.m.is_some()));
+            let s = hw.samples;
+            let key = |blend, ztst, nd, cls| Key { blend, shadow_count: false, ztst, zw: true, mask: 15, date: 0, samples: s, nd, cls };
+            // the warm-up list: full-shader states of every kind (the expensive compiles), varied a little each round
+            let blend = [None, Some((0, 1, 0, 1)), Some((0, 2, 0, 1))][round % 3];
+            let mut listed = Vec::new();
+            for kind in 0..pipe_cache::KINDS as u8 {
+                for nd in [false, true] {
+                    listed.push((key(blend, 2, nd, 0), kind));
+                }
+            }
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("keys.txt"), pipe_cache::format(&listed)).unwrap();
+            std::env::set_var("DL_PIPE_CACHE_DIR", &dir);
+            let b = pipe_cache::Builder { dev: hw.dev.clone(), layout: hw.layout.clone(), module: hw.module.clone(), anisotropy: hw.anisotropy, cache: None };
+            let builders = hw.kind_builders(&b);
+            let mut warm = pipe_cache::Warm::start(&hw.dev, &hw.adapter, s, builders, build_pipeline_kind);
+            // the class thread: tie class variants of both kinds, and main ones, as a field asks for them
+            let mut cw = ClassWarm::new().expect("class thread");
+            let mut asked = Vec::new();
+            for cls in 1..=3u8 {
+                for nd in [false, true] {
+                    let k = key(Some((0, 1, 0, 1)), 3, nd, cls);
+                    let tg = hw.tie.as_ref().unwrap();
+                    let m = hw.merge.as_ref().unwrap();
+                    cw.ask(k, pipe_cache::PK_TIE, || pipe_cache::Builder { layout: tg.layout.clone(), ..b.clone() });
+                    cw.ask(k, pipe_cache::PK_TIE_M, || pipe_cache::Builder { layout: tg.m.as_ref().unwrap().layout.clone(), ..m.builder(&b) });
+                    cw.ask(k, pipe_cache::PK_MAIN, || b.clone());
+                    asked.extend([(k, pipe_cache::PK_TIE), (k, pipe_cache::PK_TIE_M), (k, pipe_cache::PK_MAIN)]);
+                }
+            }
+            let want: Vec<(Key, u8)> = listed.iter().copied().chain(asked).collect();
+            let tex = hw.dev.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] });
+            let view = tex.create_view(&Default::default());
+            let started = std::time::Instant::now();
+            let (mut frames, mut gap) = (0u32, 0.0f64);
+            loop {
+                let t = std::time::Instant::now();
+                let mut enc = hw.dev.create_command_encoder(&Default::default());
+                drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor { color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })], ..Default::default() }));
+                hw.q.submit([enc.finish()]);
+                hw.dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                let mut got = Vec::new();
+                warm.poll(|k, kind, p| got.push((k, kind, p)));
+                got.extend(cw.rx.try_iter());
+                for (k, kind, p) in got {
+                    hw.take_pipe(k, kind, p);
+                }
+                gap = gap.max(t.elapsed().as_secs_f64() * 1000.0);
+                frames += 1;
+                let has = |&(k, kind): &(Key, u8)| match kind {
+                    pipe_cache::PK_MAIN => hw.pipes.contains_key(&k),
+                    pipe_cache::PK_ARR => hw.merge.as_ref().unwrap().pipes.contains_key(&k),
+                    pipe_cache::PK_TIE => hw.tie.as_ref().unwrap().pipes.contains_key(&k),
+                    _ => hw.tie.as_ref().unwrap().m.as_ref().unwrap().pipes.contains_key(&k),
+                };
+                let missing = want.iter().filter(|e| !has(e)).count();
+                if missing == 0 {
+                    break;
+                }
+                // FXC (no dxcompiler.dll on PATH) takes 10-40 s on a full or HD-class shader here: not a hang
+                assert!(started.elapsed().as_secs() < limit, "round {round}: {missing} of {} pipelines still not built after {limit} s", want.len());
+            }
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            worst = worst.max(ms);
+            println!("draw6 round {round}: {} pipelines (4 kinds, ties included) in {ms:.0} ms off the render thread; {frames} frames meanwhile, longest {gap:.1} ms", want.len());
+            assert!(!hw.failed.load(std::sync::atomic::Ordering::Relaxed), "GPU error in round {round}");
+        }
+        std::env::remove_var("DL_PIPE_CACHE_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("draw6: {rounds} rounds, none hung; slowest round {worst:.0} ms");
+    }
+
+    /// DRAW-6: what one render pass costs at command encoder finish (wgpu-core + D3D12), by kind: empty pass on one target,
+    /// ping-pong between two targets, MSAA 8 target with a resolve, read of the other target as a texture in between.
+    /// WGPU_BACKEND=dx12 cargo test --release -p dlhw draw6_pass_cost -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn draw6_pass_cost() {
+        let Some(hw) = Hw::new() else { panic!("no device") };
+        let mk = |samples: u32| hw.dev.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: 1920, height: 1344, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: samples, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | if samples == 1 { wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() }, view_formats: &[] });
+        let (a, b, ms) = (mk(1), mk(1), mk(8));
+        let (av, bv, msv) = (a.create_view(&Default::default()), b.create_view(&Default::default()), ms.create_view(&Default::default()));
+        let n = 200u32;
+        let run = |name: &str, f: &dyn Fn(&mut wgpu::CommandEncoder, u32)| {
+            let mut best = f64::MAX;
+            for _ in 0..8 {
+                let mut enc = hw.dev.create_command_encoder(&Default::default());
+                for i in 0..n {
+                    f(&mut enc, i);
+                }
+                let t = std::time::Instant::now();
+                let cb = enc.finish();
+                best = best.min(t.elapsed().as_secs_f64() * 1e6 / n as f64);
+                hw.q.submit([cb]);
+                hw.dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            }
+            println!("draw6 pass cost: {name}: {best:.1} us a pass at finish (best of 8 x {n})");
+        };
+        let pass = |enc: &mut wgpu::CommandEncoder, v: &wgpu::TextureView, resolve: Option<&wgpu::TextureView>| {
+            drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some("p"), color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: v, depth_slice: None, resolve_target: resolve, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })], ..Default::default() }));
+        };
+        run("empty, same target", &|e, _| pass(e, &av, None));
+        run("empty, two targets in turn", &|e, i| pass(e, if i % 2 == 0 { &av } else { &bv }, None));
+        run("MSAA 8, no resolve", &|e, _| pass(e, &msv, None));
+        run("MSAA 8 with resolve", &|e, _| pass(e, &msv, Some(&av)));
+        run("MSAA 8 with resolve, then a copy out of it", &|e, _| {
+            pass(e, &msv, Some(&av));
+            e.copy_texture_to_texture(a.as_image_copy(), b.as_image_copy(), wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 });
+        });
+    }
+
+    /// DRAW-4 p.1: which Key fields change between neighbouring draws of one target (CPU only, no device).
+    /// DL_DRAW_FIELDS=<dirs> cargo test --release -p dlhw draw4_keys -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn draw4_keys() {
+        for (k, v) in [("DL_MSAA", "8"), ("DL_DRAW_MERGE", "1"), ("DL_PASS_MERGE", "1"), ("DL_SHADOW_ROV_SCALE", "any"), ("DL_HW_UNDER_ORDER", "1"), ("DL_HW_RESOLVE_SNAPSHOT", "1")] {
+            if std::env::var_os(k).is_none() {
+                std::env::set_var(k, v);
+            }
+        }
+        for dir in fields() {
+            let (cap, t) = field_capture(&dir, false);
+            let frame = Hw::prepare(&cap, t, 3, 8);
+            let draws = &frame.draws;
+            let names = ["blend", "shadow_count", "ztst", "zw", "mask", "date", "samples", "tie"];
+            let mut field_n = [0u32; 8];
+            let mut changes = 0u32;
+            let mut pairs: HashMap<String, u32> = HashMap::new();
+            let mut combo: HashMap<String, u32> = HashMap::new();
+            let mut keys: HashMap<Key, u32> = HashMap::new();
+            for k in 1..draws.len() {
+                let (a, b) = (&draws[k - 1], &draws[k]);
+                *keys.entry(b.key).or_default() += 1;
+                if a.fbp != b.fbp || a.shadow_rov || b.shadow_rov {
+                    continue;
+                }
+                if a.key == b.key && (a.tie != 0) == (b.tie != 0) {
+                    continue;
+                }
+                changes += 1;
+                let d = [a.key.blend != b.key.blend, a.key.shadow_count != b.key.shadow_count, a.key.ztst != b.key.ztst, a.key.zw != b.key.zw,
+                    a.key.mask != b.key.mask, a.key.date != b.key.date, a.key.samples != b.key.samples, (a.tie != 0) != (b.tie != 0)];
+                let mut c = String::new();
+                for (i, &x) in d.iter().enumerate() {
+                    if x {
+                        field_n[i] += 1;
+                        c += names[i];
+                        c += "+";
+                    }
+                }
+                *combo.entry(c).or_default() += 1;
+                *pairs.entry(format!("{:?}/{} inst{} -> {:?}/{} inst{}", a.key, a.tie != 0, a.inst, b.key, b.tie != 0, b.inst)).or_default() += 1;
+            }
+            let dates: Vec<String> = draws.iter().filter(|d| d.key.date != 0).map(|d| format!("{:.0}x{:.0}", d.bb[2] - d.bb[0], d.bb[3] - d.bb[1])).collect();
+            println!("   DATE draws (box, GS px): {dates:?}");
+            let inst1 = draws.iter().filter(|d| d.inst == 1).count();
+            println!("== {dir}: {} draws ({} ties, {inst1} AFAIL inst 1), {} distinct keys, {changes} key changes between same-target neighbours", draws.len(), draws.iter().filter(|d| d.tie != 0).count(), keys.len());
+            for (i, n) in field_n.iter().enumerate() {
+                println!("   {:>12}: {n}", names[i]);
+            }
+            let mut v: Vec<_> = combo.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            for (c, n) in v.iter().take(8) {
+                println!("   combo {c}: {n}");
+            }
+            let mut v: Vec<_> = pairs.into_iter().collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1));
+            for (c, n) in v.iter().take(12) {
+                println!("   {n:>5} {c}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn merge_keeps_sequence() {
+        for dir in fields() {
+            let (cap, t) = field_capture(&dir, false);
+            let frame = Hw::prepare(&cap, t, 3, 8);
+            let (mut draws, mut barriers) = (frame.draws.clone(), frame.barriers.clone());
+            let merged = draw_merge::merge_draws(&mut draws, &mut barriers, |d| d.tex >= -1);
+            assert_eq!(flat(&frame.draws), flat(&draws), "{dir}");
+            assert_eq!(barriers.len(), frame.barriers.len());
+            println!("{dir}: {} draws -> {} ({merged} merged), sequence of {} vertices / tie batches identical", frame.draws.len(), draws.len(), flat(&draws).len());
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn field_draw_stats() {
+        std::env::set_var("DL_DRAW_STATS", "1");
+        if std::env::var_os("DL_MSAA").is_none() {
+            std::env::set_var("DL_MSAA", "8");
+        }
+        let modes: Vec<&str> = std::env::var("DL_DRAW_MODES").map(|v| v.split(',').map(|s| if s == "1" { "1" } else { "0" }).collect()).unwrap_or(vec!["0", "1"]);
+        let caps: Vec<(String, Capture, Target)> = fields().into_iter().map(|d| { let (c, t) = field_capture(&d, true); (d, c, t) }).collect();
+        let mut pictures: Vec<Vec<Vec<[u8; 4]>>> = Vec::new();
+        for mode in &modes {
+            std::env::set_var("DL_DRAW_MERGE", mode);
+            let Some(mut hw) = Hw::new() else { panic!("no device with DL_DRAW_MERGE={mode}") };
+            let mut shots = Vec::new();
+            for (dir, cap, t) in &caps {
+                let frame = Hw::prepare(cap, *t, 3, hw.sample_count());
+                let (same, any) = merge_potential(&frame.draws, &frame.barriers);
+                let ties = frame.draws.iter().filter(|d| d.tie != 0).count();
+                println!("== DL_DRAW_MERGE={mode} {dir}: target {:#x}, {} prims, {} textures, {} draws ({ties} ties), barriers {}; merging leaves same-tex {same}, any-tex {any}",
+                    t.fbp, cap.prims.len(), cap.textures.len(), frame.draws.len(), frame.barriers.len());
+                let mut ms = Vec::new();
+                for k in 0..14 {
+                    let frame = Hw::prepare(cap, *t, 3, hw.sample_count());
+                    let t0 = std::time::Instant::now();
+                    hw.render_prepared(cap, frame, None, false);
+                    let total = t0.elapsed().as_secs_f32() * 1e3;
+                    hw.dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    if k >= 4 {
+                        let s = &hw.stats;
+                        ms.push([total, s.ms_tex, s.ms_render_setup, (s.ms_gpu - s.ms_render_setup - s.ms_encoder_finish - s.ms_submit).max(0.0), s.ms_encoder_finish, s.ms_submit]);
+                    }
+                }
+                let med = |i: usize| { let mut v: Vec<f32> = ms.iter().map(|m| m[i]).collect(); v.sort_by(f32::total_cmp); v[v.len() / 2] };
+                println!("   render_prepared {:.2} ms (tex {:.2}, gpuenc: setup {:.2} record {:.2} finish {:.2} submit {:.2}), median of {}",
+                    med(0), med(1), med(2), med(3), med(4), med(5), ms.len());
+                println!("   {}", hw.diag());
+                let frame = Hw::prepare(cap, *t, 3, hw.sample_count());
+                shots.push(hw.render_prepared(cap, frame, None, true).unwrap_or_default());
+                assert!(!hw.failed.load(std::sync::atomic::Ordering::Relaxed), "GPU error with DL_DRAW_MERGE={mode}");
+            }
+            pictures.push(shots);
+        }
+        if pictures.len() == 2 {
+            for (k, (dir, _, _)) in caps.iter().enumerate() {
+                let (a, b) = (&pictures[0][k], &pictures[1][k]);
+                let diff: Vec<i32> = a.iter().zip(b).map(|(x, y)| (0..4).map(|c| (x[c] as i32 - y[c] as i32).abs()).max().unwrap()).collect();
+                let n = diff.iter().filter(|&&d| d != 0).count();
+                println!("picture {dir}: {} px, {n} differ, max {}", a.len(), diff.iter().max().copied().unwrap_or(0));
+                assert_eq!(a.len(), b.len());
+                assert_eq!(n, 0, "{dir}: the merged path must draw the same picture");
+            }
+        }
+    }
+
+    /// DRAW-2: DL_PASS_MERGE=0 against 1 (with DL_DRAW_MERGE=1, DL_HW_UNDER_ORDER=1 as replay.ps1 runs the game): timings,
+    /// GPU timestamps (DL_GPU_TIMING=1) and the picture difference.
+    /// DL_DRAW_FIELDS=<dirs> cargo test --release -p dlhw pass_merge -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn pass_merge() {
+        std::env::set_var("DL_DRAW_STATS", "1");
+        std::env::set_var("DL_DRAW_MERGE", "1");
+        for (k, v) in [("DL_MSAA", "8"), ("DL_HW_UNDER_ORDER", "1"), ("DL_GPU_TIMING", "1")] {
+            if std::env::var_os(k).is_none() {
+                std::env::set_var(k, v);
+            }
+        }
+        let caps: Vec<(String, Capture, Target)> = fields().into_iter().map(|d| { let (c, t) = field_capture(&d, true); (d, c, t) }).collect();
+        // one device per run, the same sequence of renders in each (targets keep earlier fields' pictures)
+        let mut shots: Vec<Vec<Vec<[u8; 4]>>> = Vec::new();
+        for mode in ["0", "0", "1"] {
+            std::env::set_var("DL_PASS_MERGE", mode);
+            let Some(mut hw) = Hw::new() else { panic!("no device") };
+            let mut run = Vec::new();
+            for (dir, cap, t) in &caps {
+                let mut ms = Vec::new();
+                for k in 0..14 {
+                    let frame = Hw::prepare(cap, *t, 3, hw.sample_count());
+                    let t0 = std::time::Instant::now();
+                    hw.render_prepared(cap, frame, None, false);
+                    let total = t0.elapsed().as_secs_f32() * 1e3;
+                    hw.dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    if k >= 4 {
+                        ms.push([total, hw.gts.as_ref().map_or(0.0, |g| g.last.total)]);
+                    }
+                }
+                let med = |i: usize| { let mut v: Vec<f32> = ms.iter().map(|m| m[i]).collect(); v.sort_by(f32::total_cmp); v[v.len() / 2] };
+                println!("== DL_PASS_MERGE={mode} {dir}: render_prepared {:.2} ms, GPU {:.2} ms (median of {})", med(0), med(1), ms.len());
+                println!("   {}", hw.diag());
+                let frame = Hw::prepare(cap, *t, 3, hw.sample_count());
+                run.push(hw.render_prepared(cap, frame, None, true).unwrap_or_default());
+                assert!(!hw.failed.load(std::sync::atomic::Ordering::Relaxed), "GPU error");
+            }
+            shots.push(run);
+        }
+        for (k, (dir, _, _)) in caps.iter().enumerate() {
+            for (m, what) in [(1, "old path again"), (2, "DL_PASS_MERGE=1")] {
+                let diff: Vec<i32> = shots[0][k].iter().zip(&shots[m][k]).map(|(x, y)| (0..4).map(|c| (x[c] as i32 - y[c] as i32).abs()).max().unwrap()).collect();
+                let n = diff.iter().filter(|&&d| d != 0).count();
+                let n8 = diff.iter().filter(|&&d| d > 8).count();
+                println!("picture {dir}, {what} vs old path: {} px, {n} differ ({n8} by more than 8), max {}", diff.len(), diff.iter().max().copied().unwrap_or(0));
+            }
+        }
+    }
+
+    /// DRAW-3: shadow volumes through the ROV path at render scale 3 (DL_SHADOW_ROV_SCALE=any) against the old scale-3 path
+    /// and against scale 2 (the reference look). Every mode on its own device. Prints passes, ROV runs, timings, why
+    /// alpha-only self-textured draws were not taken as volumes, and the picture difference of old and new scale 3;
+    /// DL_SHADOW_OUT=<dir> also writes each picture as <mode>_<field>.ppm.
+    /// DL_DRAW_FIELDS=<dirs> [DL_SHADOW_MODES=s2,s3,s3any,s1any,s3slow] cargo test --release -p dlhw shadow_scale -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn shadow_scale() {
+        std::env::set_var("DL_DRAW_STATS", "1");
+        for (k, v) in [("DL_MSAA", "8"), ("DL_GPU_TIMING", "1")] {
+            if std::env::var_os(k).is_none() {
+                std::env::set_var(k, v);
+            }
+        }
+        let caps: Vec<(String, Capture, Target)> = fields().into_iter().map(|d| { let (c, t) = field_capture(&d, true); (d, c, t) }).collect();
+        let out = std::env::var("DL_SHADOW_OUT").ok();
+        let modes: Vec<String> = std::env::var("DL_SHADOW_MODES").map(|v| v.split(',').map(str::to_owned).collect())
+            .unwrap_or(vec!["s2".into(), "s3".into(), "s3any".into()]);
+        let mut shots: HashMap<String, Vec<Vec<[u8; 4]>>> = HashMap::new();
+        for mode in &modes {
+            let scale: u32 = mode[1..2].parse().unwrap();
+            std::env::set_var("DL_SHADOW_ROV", if mode.ends_with("slow") { "0" } else { "1" });
+            if mode.ends_with("any") { std::env::set_var("DL_SHADOW_ROV_SCALE", "any") } else { std::env::remove_var("DL_SHADOW_ROV_SCALE") }
+            let Some(mut hw) = Hw::new() else { panic!("no device") };
+            let mut run = Vec::new();
+            for (dir, cap, t) in &caps {
+                let frame = Hw::prepare(cap, *t, scale, hw.sample_count());
+                let mut why: std::collections::BTreeMap<&str, usize> = Default::default();
+                let size = [t.w * scale, t.h * scale];
+                for d in &frame.draws {
+                    let r = shadow_volume_check(d, &frame.vertices, cap, *t, size, scale);
+                    let k = match r { Ok(()) => "ok", Err(e) => e };
+                    if k != "not" {
+                        if k != "ok" && !why.contains_key(k) {
+                            let st = &cap.states[(draw_st(d, &frame.vertices, &frame.ties) / 2) as usize];
+                            println!("   rejected ({k}): inst {} tie {} n {} key {:?} prim {:#x}", d.inst, d.tie, d.n, d.key, st[0]);
+                        }
+                        *why.entry(k).or_default() += 1;
+                    }
+                }
+                let mut ms = Vec::new();
+                for k in 0..14 {
+                    let frame = Hw::prepare(cap, *t, scale, hw.sample_count());
+                    let t0 = std::time::Instant::now();
+                    hw.render_prepared(cap, frame, None, false);
+                    let total = t0.elapsed().as_secs_f32() * 1e3;
+                    hw.dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    if k >= 4 {
+                        let s = &hw.stats;
+                        ms.push([total, s.ms_build, s.ms_gpu, hw.gts.as_ref().map_or(0.0, |g| g.last.total)]);
+                    }
+                }
+                let med = |i: usize| { let mut v: Vec<f32> = ms.iter().map(|m| m[i]).collect(); v.sort_by(f32::total_cmp); v[v.len() / 2] };
+                println!("== {mode} {dir}: render_prepared {:.2} ms, build {:.2}, gpuenc {:.2}, GPU {:.2} (median of {}); candidate draws {why:?}",
+                    med(0), med(1), med(2), med(3), ms.len());
+                println!("   {}", hw.diag());
+                let frame = Hw::prepare(cap, *t, scale, hw.sample_count());
+                let px = hw.render_prepared(cap, frame, None, true).unwrap_or_default();
+                assert!(!hw.failed.load(std::sync::atomic::Ordering::Relaxed), "GPU error in {mode}");
+                if let Some(out) = &out {
+                    let w = (t.w * scale) as usize;
+                    let h = px.len() / w.max(1);
+                    let p = std::path::Path::new(dir);
+                    let name = format!("{}_{}", p.parent().and_then(|q| q.file_name()).unwrap_or_default().to_string_lossy(), p.file_name().unwrap().to_string_lossy());
+                    let mut b = format!("P6\n{w} {h}\n255\n").into_bytes();
+                    b.extend(px.iter().flat_map(|p| [p[0], p[1], p[2]]));
+                    std::fs::write(format!("{out}/{mode}_{name}.ppm"), b).unwrap();
+                }
+                run.push(px);
+            }
+            shots.insert(mode.clone(), run);
+        }
+        std::env::remove_var("DL_SHADOW_ROV_SCALE");
+        if let (Some(a), Some(b)) = (shots.get("s3"), shots.get("s3any")) {
+            for (k, (dir, _, _)) in caps.iter().enumerate() {
+                let diff: Vec<i32> = a[k].iter().zip(&b[k]).map(|(x, y)| (0..4).map(|c| (x[c] as i32 - y[c] as i32).abs()).max().unwrap()).collect();
+                let n = diff.iter().filter(|&&d| d != 0).count();
+                let n8 = diff.iter().filter(|&&d| d > 8).count();
+                println!("picture {dir}, s3any vs s3: {} px, {n} differ ({n8} by more than 8), max {}", diff.len(), diff.iter().max().copied().unwrap_or(0));
+            }
+        }
+    }
+
+    /// DRAW-2: a texture array already full of live textures that this field does not use (Torval past ~4100 cached
+    /// textures). Modes: old path; array with slots kept (DL_DRAW_EVICT=0, DRAW-1); array with eviction. The picture must
+    /// equal the old path's; prints timings and the array binds / slotless draws per field.
+    /// DL_DRAW_FIELDS=<window-capture dirs> DL_DRAW_PREFILL=4000 cargo test --release -p dlhw slot_overflow -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn slot_overflow() {
+        std::env::set_var("DL_DRAW_STATS", "1");
+        if std::env::var_os("DL_MSAA").is_none() {
+            std::env::set_var("DL_MSAA", "8");
+        }
+        let prefill: usize = std::env::var("DL_DRAW_PREFILL").ok().and_then(|v| v.parse().ok()).unwrap_or(4000);
+        let caps: Vec<(String, Capture, Target)> = fields().into_iter().map(|d| { let (c, t) = field_capture(&d, true); (d, c, t) }).collect();
+        let mut pictures: Vec<Vec<Vec<[u8; 4]>>> = Vec::new();
+        for (mode, evict) in [("0", "1"), ("1", "0"), ("1", "1")] {
+            std::env::set_var("DL_DRAW_MERGE", mode);
+            std::env::set_var("DL_DRAW_EVICT", evict);
+            let Some(mut hw) = Hw::new() else { panic!("no device") };
+            let _hold = hw.merge.as_mut().map(|m| m.fill(&hw.dev, &hw.bgl1, prefill));
+            let mut shots = Vec::new();
+            for (dir, cap, t) in &caps {
+                let mut ms = Vec::new();
+                for k in 0..14 {
+                    let frame = Hw::prepare(cap, *t, 3, hw.sample_count());
+                    let t0 = std::time::Instant::now();
+                    hw.render_prepared(cap, frame, None, false);
+                    let total = t0.elapsed().as_secs_f32() * 1e3;
+                    hw.dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                    if k >= 4 {
+                        let s = &hw.stats;
+                        ms.push([total, s.ms_tex, s.ms_gpu, s.ms_encoder_finish]);
+                    }
+                }
+                let med = |i: usize| { let mut v: Vec<f32> = ms.iter().map(|m| m[i]).collect(); v.sort_by(f32::total_cmp); v[v.len() / 2] };
+                println!("== DL_DRAW_MERGE={mode} DL_DRAW_EVICT={evict} prefill {prefill} {dir}: {} textures; render_prepared {:.2} ms (tex {:.2}, gpu {:.2}, finish {:.2}), median of {}",
+                    cap.textures.len(), med(0), med(1), med(2), med(3), ms.len());
+                println!("   {}", hw.diag());
+                let frame = Hw::prepare(cap, *t, 3, hw.sample_count());
+                shots.push(hw.render_prepared(cap, frame, None, true).unwrap_or_default());
+                assert!(!hw.failed.load(std::sync::atomic::Ordering::Relaxed), "GPU error");
+            }
+            pictures.push(shots);
+        }
+        for m in 1..pictures.len() {
+            for (k, (dir, _, _)) in caps.iter().enumerate() {
+                let (a, b) = (&pictures[0][k], &pictures[m][k]);
+                let n = a.iter().zip(b).filter(|(x, y)| x != y).count();
+                println!("picture mode {m} vs old path {dir}: {} px, {n} differ", a.len());
+                assert_eq!(n, 0, "{dir}: mode {m} must draw the old path's picture");
+            }
+        }
+    }
+}
+
 fn gpu_scopes(dev: &wgpu::Device) -> [wgpu::ErrorScopeGuard; 3] {
     [dev.push_error_scope(wgpu::ErrorFilter::OutOfMemory),
      dev.push_error_scope(wgpu::ErrorFilter::Internal),
@@ -2189,7 +3568,27 @@ impl Hw {
             required_features |= wgpu::Features::PIPELINE_CACHE;
         }
         eprintln!("hw: MSAA {samples}x (requested {requested}x)");
-        let (dev, q) = pollster::block_on(ad.request_device(&wgpu::DeviceDescriptor { label: Some("hw gs"), required_features, ..Default::default() })).map_err(|e| format!("device: {e}"))?;
+        // DL_DRAW_MERGE: a non-uniformly indexed texture array; without it the old path, unchanged
+        let merge_dev = draw_merge::requested() && draw_merge::supported(&ad);
+        if draw_merge::requested() && !merge_dev {
+            eprintln!("hw: draw merge unavailable (texture binding arrays: {:?}, elements {}): old path", ad.features() & draw_merge::features(), ad.limits().max_binding_array_elements_per_shader_stage);
+        }
+        let mut required_limits = wgpu::Limits::default();
+        // DL_DRAW6_FULL_ARRAY=1 (probe): all 4096 views bound, as on adapters without partly bound arrays
+        let merge_partial = merge_dev && !draw_merge::partial(&ad).is_empty() && !std::env::var_os("DL_DRAW6_FULL_ARRAY").is_some_and(|v| v == "1");
+        if merge_dev {
+            required_features |= draw_merge::features() | draw_merge::partial(&ad);
+            required_limits.max_binding_array_elements_per_shader_stage = draw_merge::SLOTS;
+        }
+        // DRAW-2 (DL_GPU_TIMING=1): pass timestamps
+        if gpu_timing::requested() {
+            if ad.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+                required_features |= wgpu::Features::TIMESTAMP_QUERY;
+            } else {
+                eprintln!("hw: DL_GPU_TIMING: the adapter has no timestamp queries");
+            }
+        }
+        let (dev, q) = pollster::block_on(ad.request_device(&wgpu::DeviceDescriptor { label: Some("hw gs"), required_features, required_limits, ..Default::default() })).map_err(|e| format!("device: {e}"))?;
         let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let failure_wake: Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>> = Arc::new(std::sync::OnceLock::new());
         let errors = failed.clone();
@@ -2220,13 +3619,14 @@ impl Hw {
         if std::env::var_os("DL_SOFT_SHADOWS").is_some_and(|v| v == "1") {
             eprintln!("hw: soft shadows {}", if shadow_rov.is_some() { "on" } else { "off (they need the DX12 ROV shadow path)" });
         }
-        let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("hw.wgsl"), source: wgpu::ShaderSource::Wgsl(include_str!("hw.wgsl").into()) });
+        let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("hw.wgsl"), source: wgpu::ShaderSource::Wgsl(hw_wgsl()) });
         let bgl0 = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("hw states"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    // the vertex stage too: a tween draw moves texture coordinates by the state (hw.wgsl vs)
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
@@ -2242,6 +3642,17 @@ impl Hw {
                     ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
                     count: None,
                 },
+                aniso_sampler_entry(3),
+                aniso_sampler_entry(4),
+                aniso_sampler_entry(5),
+                aniso_sampler_entry(6),
+                // DL_TWEEN: hw.wgsl Tw
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
             ],
         });
         let bgl1 = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2249,7 +3660,7 @@ impl Hw {
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
                 visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
                 count: None,
             }],
         });
@@ -2264,6 +3675,10 @@ impl Hw {
             view_formats: &[],
         });
         let dummy_view = dummy.create_view(&Default::default());
+        let merge = merge_dev.then(|| draw_merge::Merge::new(&dev, &hw_wgsl(), &bgl0, &bgl1, dummy_view.clone(), merge_partial)).flatten();
+        if merge_dev {
+            eprintln!("hw: draw merge {}", if merge.is_some() { if merge_partial { "on (texture array, partly bound)" } else { "on (texture array of 4096)" } } else { "off: shader transform failed" });
+        }
         let dummy_bg = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hw dummy"),
             layout: &bgl1,
@@ -2278,12 +3693,31 @@ impl Hw {
             }],
         });
         let anisotropy = std::env::var("DL_ANISO").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(if windowed && !adapter_is_integrated() { 4 } else { 1 }).clamp(1, 16) as f64;
-        let mut hw = Hw { failed, failure_wake, movie: None, movie_active: false, movie_pipe: None, osd: None, osd_tex: None, osd_show: false, osd_blend: None, hero: None, hero_pass: Vec::new(), relight: None, relight_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, readback_pack_failed: false, ms_date_layout, instance: inst, window_handle, surface_recovery_attempted: false, surface: Arc::new(std::sync::Mutex::new(surface.map(|s| (s, None)))), repeat: None, field_camera: None, rp_field: 0, rp_mask: [0; 8], rp_hz: 59.94, rp: None, retained: None, adapter: ad, pipes: HashMap::new(), pipe_warm: None, texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), hd_async: std::env::var_os("DL_HD_ASYNC").is_some_and(|v| v == "1").then(hd_textures::AsyncLoader::new), hd_pending: HashSet::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default() };
+        let aniso_samplers = [(true, true), (true, false), (false, true), (false, false)].map(|(ru, rv)| {
+            let mode = |repeat: bool| if repeat { wgpu::AddressMode::Repeat } else { wgpu::AddressMode::ClampToEdge };
+            dev.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("hw aniso"),
+                address_mode_u: mode(ru),
+                address_mode_v: mode(rv),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                anisotropy_clamp: anisotropy as u16,
+                ..Default::default()
+            })
+        });
+        let gts = gpu_timing::requested().then(|| gpu_timing::GpuTiming::new(&dev, &q)).flatten();
+        let tw_off = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("hw tween off"), contents: &[0u8; 80], usage: wgpu::BufferUsages::UNIFORM });
+        let mut hw = Hw { gts, failed, failure_wake, movie: None, movie_active: false, movie_pipe: None, osd: None, osd_tex: None, osd_show: false, osd_blend: None, hero: None, hero_pass: Vec::new(), relight: None, relight_pass: None, anisotropy, samples, dev, q, module, layout, bgl0, bgl1, aniso_samplers, dummy_bg, view_uniforms: HashMap::new(), readback_pack: None, readback_pack_failed: false, ms_date_layout, instance: inst, window_handle, surface_recovery_attempted: false, surface: Arc::new(std::sync::Mutex::new(surface.map(|s| (s, None)))), repeat: None, field_camera: None, rp_field: 0, rp_mask: [0; 8], rp_hz: 59.94, rp: None, retained: None, adapter: ad, pipes: HashMap::new(), pipe_warm: None, texs: HashMap::new(), hd_texs: HashMap::new(), hd_pack: hd_textures::Pack::from_env(), hd_pngs: hd_textures::PngCache::new(), hd_async: std::env::var_os("DL_HD_ASYNC").is_some_and(|v| v == "1").then(hd_textures::AsyncLoader::new), hd_pending: HashSet::new(), frame: 0, targets: HashMap::new(), main_fbp: 0, date_pipes: HashMap::new(), ms_load: None, ms_resolve: None, shadow_rov, zcopy: None, blit: None, stats: Stats::default(), tie: None, merge, class_warm: None, tw_off, tw_targets: HashMap::new(), tw_hero: None, tw_relight: None, tw_stats: Stats::default(), tw_world_only: false };
         if windowed && pipe_cache::enabled() {
             let b = pipe_cache::Builder { dev: hw.dev.clone(), layout: hw.layout.clone(), module: hw.module.clone(), anisotropy: hw.anisotropy, cache: None };
-            hw.pipe_warm = Some(pipe_cache::Warm::start(&hw.dev, &hw.adapter, samples, b, build_pipeline));
+            // DRAW-6: the texture-array and tie pipelines are listed and warmed too (their layouts made now, not at the first
+            // field with ties)
+            hw.ensure_tie_gpu();
+            let builders = hw.kind_builders(&b);
+            hw.pipe_warm = Some(pipe_cache::Warm::start(&hw.dev, &hw.adapter, samples, builders, build_pipeline_kind));
         }
-        hw.ensure_pipeline(Key { blend: None, shadow_count: false, ztst: 1, zw: true, mask: 15, date: 0, samples });
+        hw.ensure_pipeline(Key { blend: None, shadow_count: false, ztst: 1, zw: true, mask: 15, date: 0, samples, nd: false, cls: 0 });
         hw.ensure_blit();
         let surface_result = hw.configure_window(640, 448);
         let errors = finish_gpu_scopes(scopes);
@@ -2295,15 +3729,44 @@ impl Hw {
 
     fn ensure_pipeline(&mut self, k: Key) {
         if !self.pipes.contains_key(&k) {
-            let compile = std::env::var_os("DL_HW_PSO_LOG").is_some_and(|v| v != "0");
-            let started = compile.then(std::time::Instant::now);
+            let started = std::time::Instant::now();
             let b = pipe_cache::Builder { dev: self.dev.clone(), layout: self.layout.clone(), module: self.module.clone(), anisotropy: self.anisotropy, cache: self.pipe_warm.as_ref().and_then(|w| w.cache().cloned()) };
             let p = build_pipeline(&b, k);
-            if let Some(started) = started {
-                eprintln!("hw pipeline: render {} {:?} {:.2} ms", self.frame, k, started.elapsed().as_secs_f64() * 1000.0);
-            }
-            if let Some(w) = &mut self.pipe_warm { w.met(k); }
+            report_render_compile(pipe_cache::PK_MAIN, k, started);
+            if let Some(w) = &mut self.pipe_warm { w.met(k, pipe_cache::PK_MAIN); }
             self.pipes.insert(k, p);
+        }
+    }
+
+    /// The native-tie GPU state (and its texture-array layout with DL_DRAW_MERGE), made once.
+    fn ensure_tie_gpu(&mut self) {
+        if self.tie.is_none() {
+            self.tie = Some(tie_pass::TieGpu::new(&self.dev, &self.bgl0, &self.bgl1));
+        }
+        if let (Some(tg), Some(m)) = (&mut self.tie, &self.merge) {
+            tg.enable_merge(&self.dev, &self.bgl0, &m.bgl, &self.bgl1);
+        }
+    }
+
+    /// The builder of each pipeline kind (pipe_cache::PK_*) from the main one `b`; None where that kind's layout is not made.
+    fn kind_builders(&self, b: &pipe_cache::Builder) -> [Option<pipe_cache::Builder>; pipe_cache::KINDS] {
+        let with = |b: &pipe_cache::Builder, layout: &wgpu::PipelineLayout| pipe_cache::Builder { layout: layout.clone(), ..b.clone() };
+        let arr = self.merge.as_ref().map(|m| m.builder(b));
+        let tie = self.tie.as_ref().map(|t| with(b, &t.layout));
+        let tie_m = match (&arr, self.tie.as_ref().and_then(|t| t.m.as_ref())) {
+            (Some(a), Some(m)) => Some(with(a, &m.layout)),
+            _ => None,
+        };
+        [Some(b.clone()), arr, tie, tie_m]
+    }
+
+    /// A pipeline compiled off the render thread (warm-up or class thread) into its kind's table; an existing one stays.
+    fn take_pipe(&mut self, k: Key, kind: u8, p: wgpu::RenderPipeline) {
+        match kind {
+            pipe_cache::PK_MAIN => { self.pipes.entry(k).or_insert(p); }
+            pipe_cache::PK_ARR => if let Some(m) = &mut self.merge { m.pipes.entry(k).or_insert(p); },
+            pipe_cache::PK_TIE => if let Some(t) = &mut self.tie { t.pipes.entry(k).or_insert(p); },
+            _ => if let Some(m) = self.tie.as_mut().and_then(|t| t.m.as_mut()) { m.pipes.entry(k).or_insert(p); },
         }
     }
 
@@ -2338,7 +3801,28 @@ impl Hw {
             s.zcopies,
             s.prims,
             s.shadow_rov_runs
-        )
+        ) + &if draw_stats_on() {
+            let record = (s.ms_gpu - s.ms_render_setup - s.ms_encoder_finish - s.ms_submit).max(0.0);
+            format!(" | draw-stats calls {} pipe {} tex {} sc {} fix {} g3 {} merged {} | could merge: same-tex {} any-tex {} | gpuenc setup {:.2} record {:.2} finish {:.2} submit {:.2} | array binds {} slotless tex {} draws {} evicted {}",
+                s.calls, s.set_pipe, s.set_tex, s.set_sc, s.set_fix, s.set_g3, s.merged, s.merge_same, s.merge_any,
+                s.ms_render_setup, record, s.ms_encoder_finish, s.ms_submit, s.set_arr, s.slot_miss, s.slot_miss_draws, s.slot_evict)
+                + &format!(" | pass cuts end/upload/target/hero-relight/split/under/fb-read/date/blend {:?} | pass merge: no resolve {} rect resolves {}", s.cuts, s.lazy_passes, s.part_resolves)
+                + &seg_line(&s.seg) + &format!(" | array views bound {}", s.arr_bound)
+        } else {
+            String::new()
+        } + &self.gts.as_ref().map_or(String::new(), |g| format!(" | {}", g.last))
+    }
+
+    /// Shader disk cache (DL_SHADER_CACHE=1, wgpu-hal): taken from disk, compiled, ms compiling, this run so far.
+    pub fn shader_cache_counts() -> (u32, u32, f64) {
+        #[cfg(windows)]
+        {
+            wgpu::hal::dx12::port_counters::shader_cache()
+        }
+        #[cfg(not(windows))]
+        {
+            (0, 0, 0.0)
+        }
     }
 
     /// Convert captured GS primitives to GPU vertices and draw state without accessing the device.
@@ -2348,6 +3832,7 @@ impl Hw {
         let align_shadow = std::env::var_os("DL_SHADOW_ALIGN").is_none_or(|v| v != "0");
         let count_shadow = std::env::var_os("DL_SHADOW_COUNT").is_some_and(|v| v != "0");
         let exact_shadow_feedback = std::env::var_os("DL_SHADOW_EXACT_FEEDBACK").is_some_and(|v| v == "1");
+        let early_z = early_z_on();
         // states: entry 2 i normal, 2 i + 1 with the alpha test inverted (AFAIL pass)
         let mut sts = Vec::with_capacity(cap.states.len() * 2);
         for st in &cap.states {
@@ -2462,6 +3947,14 @@ impl Hw {
                 main_z = Some((zb & 0x1ff) as u32);
             }
         }
+        // DL_TWEEN: the main scene's Z unit (its first depth-tested state; 1 / 2^24 for a 24-bit Z buffer)
+        let tw_inv_z = cap.states.iter().find_map(|st| {
+            let c = ((st[0] >> 9) & 1) as usize;
+            let (fr, zb, te) = (reg(st, 0x4c + c), reg(st, 0x4e + c), reg(st, 0x47 + c));
+            ((fr & 0x1ff) as u32 == t.fbp && (te >> 16) & 1 != 0).then(|| match (zb >> 24) & 0xf { 0 => 1.0 / 4294967296.0, 1 => 1.0 / 16777216.0, _ => 1.0 / 65536.0 })
+        }).unwrap_or(1.0 / 16777216.0);
+        let tween = tween_on();
+        let mut path1_at = 0usize;
         if let Some(mzbp) = main_z {
             for st in &cap.states {
                 let c = ((st[0] >> 9) & 1) as usize;
@@ -2491,6 +3984,81 @@ impl Hw {
         let hide_hud = hidden_hud(cap, t);
         let mut last_target_layout = [None; 512];
         let mut draw_state: Option<(u32, u64, DrawState)> = None;
+        // native ties (tie_pass.rs): a marker draws its batch where it stands in the prims, with the GS state of that point
+        let mut tie_draws: Vec<tie_pass::TieDraw> = Vec::new();
+        let mut mi = 0usize;
+        let mut tie_ns = 0u64;
+        macro_rules! tie_marks {
+            ($upto:expr) => {
+                while mi < cap.tie_marks.len() && cap.tie_marks[mi].0 as usize <= $upto {
+                    let tm = std::time::Instant::now();
+                    let (mark_pi, si, b) = cap.tie_marks[mi];
+                    mi += 1;
+                    // DL_TWEEN: a tie is world geometry
+                    let tie_tw = (tween && cap.hud_start.is_some_and(|h| (mark_pi as usize) < h)) as u8;
+                    let Some(&batch) = cap.ties.batches.get(b as usize) else { continue };
+                    let st = &cap.states[si as usize];
+                    let at = st[0];
+                    let c = ((at >> 9) & 1) as usize;
+                    let frame = reg(st, 0x4c + c);
+                    let fbp = (frame & 0x1ff) as u32;
+                    let Some((tfbw, trows)) = target_sizes[fbp as usize] else {
+                        stats.other_fb += 1;
+                        continue;
+                    };
+                    let layout = ((frame >> 24) & 0x3f, (frame >> 16) & 0x3f);
+                    if layout.0 > 1 {
+                        stats.other_fb += 1;
+                        continue;
+                    }
+                    let pscale = ts(fbp);
+                    let (gw, gh) = ((tfbw * 64 * pscale) as f32, (trows * pscale) as f32);
+                    let (test, zbuf, alpha, scissor, xyo) = (reg(st, 0x47 + c), reg(st, 0x4e + c), reg(st, 0x42 + c), reg(st, 0x40 + c), reg(st, 0x18 + c));
+                    let (zmax, inv_z) = match (zbuf >> 24) & 0xf {
+                        0 => (u32::MAX, 1.0 / 4294967296.0f64),
+                        1 => (0x00ff_ffff, 1.0 / 16777216.0),
+                        _ => (0xffff, 1.0 / 65536.0),
+                    };
+                    let tme = at & 0x10 != 0;
+                    let tex = if tme { cap.state_tex[si as usize].max(-1) } else { -1 };
+                    if tme && tex >= 0 {
+                        let t0 = &cap.textures[tex as usize];
+                        let mx = (t0.levels.len() as u32).min(32 - t0.levels[0].0.max(t0.levels[0].1).max(1).leading_zeros()) - 1;
+                        for k in 0..2 {
+                            let fl = &mut sts[si as usize * 2 + k].0[0];
+                            if (*fl >> 22) & 7 > mx {
+                                *fl = (*fl & !(7 << 22)) | (mx << 22);
+                            }
+                        }
+                    }
+                    last_target_layout[fbp as usize] = Some(layout);
+                    if draw_state.as_ref().is_none_or(|(previous, sc, _)| *previous != si || *sc != scissor) {
+                        draw_state = Some((si, scissor, DrawState::new(at, frame, test, zbuf, alpha, scissor)));
+                    }
+                    let state = &draw_state.as_ref().unwrap().2;
+                    if shader_blend(state.blend) {
+                        let flags = (1 << 16) | (((reg(st, 0x46) & 1) as u32) << 17) | (((reg(st, 0x49) & 1) as u32) << 18);
+                        sts[si as usize * 2].0[11] |= flags;
+                        sts[si as usize * 2 + 1].0[11] |= flags;
+                    }
+                    if let Some((_, d)) = pend.take() {
+                        draws.push(d);
+                    }
+                    // the whole target: snapshot and feedback logic stay conservative around a tie draw
+                    let bb = [0.0, 0.0, (tfbw * 64) as f32, trows as f32];
+                    let f = |x: f32| x.to_bits();
+                    for &(inv, zw, mask) in &state.passes[..state.pass_count] {
+                        let samples = if fbp == t.fbp { samples } else { 1 };
+                        let nd = early_z && zw && !state.discards(inv);
+                        let key = Key { blend: state.blend, shadow_count: false, ztst: state.ztst, zw, mask, date: state.date, samples, nd, cls: 0 };
+                        let params = [si * 2 + inv, zmax, 0, 0, f((xyo & 0xffff) as f32), f(((xyo >> 32) & 0xffff) as f32), f(pscale as f32), f(inv_z as f32), f(2.0 / gw), f(2.0 / gh), 0, 0];
+                        tie_draws.push(tie_pass::TieDraw { batch, params });
+                        draws.push(Draw { key, tex, sc: state.sc, fix: state.fix, first: 0, n: 0, inst: inv, bb, fbp, under: false, reorder_under: false, shadow_rov: false, multi_tex: false, tie: tie_draws.len() as u32, st_lo: si as u32, st_hi: si as u32, tw: tie_tw });
+                    }
+                    tie_ns += tm.elapsed().as_nanos() as u64;
+                }
+            };
+        }
         for (pi, &(ty, vs, si)) in cap.prims.iter().enumerate() {
             if pi >= prim_limit {
                 break;
@@ -2503,6 +4071,7 @@ impl Hw {
                 bar = draws.len();
                 next_up += 1;
             }
+            tie_marks!(pi);
             if hide_hud.get(pi).copied().unwrap_or(false) {
                 continue;
             }
@@ -2721,6 +4290,22 @@ impl Hw {
                 }
             }
             let n = verts.len() as u32 - first;
+            let twc = if tween {
+                while path1_at < cap.path1.len() && cap.path1[path1_at].1 <= pi {
+                    path1_at += 1;
+                }
+                let in_path1 = cap.path1.get(path1_at).is_some_and(|r| r.0 <= pi);
+                let nv = if ty == 6 { 2 } else { 3 };
+                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for v in &vs[..nv] {
+                    let (x, y) = ((v.x as f32 - ofx) / 16.0, (v.y as f32 - ofy) / 16.0);
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                }
+                tween_class(in_path1, fbp == t.fbp, cap.hud_start.is_some_and(|h| pi < h), ty, (test >> 16) & 1 != 0 && (test >> 17) & 3 != 1,
+                    (x1 - x0).max(0.0) * (y1 - y0).max(0.0), (tfbw * 64 * trows) as f32, tex == -(1000 + fbp as i32))
+            } else {
+                0
+            };
             if rp_mask_on && cap.hud_start.is_some_and(|start| pi >= start) && fbp == t.fbp
                 && !(at & 0x10 != 0 && tex0 & 0x3fff == u64::from(fbp * 32))
                 && !(at & 0x40 != 0 && (alpha >> 4) & 3 == 1) {
@@ -2819,16 +4404,18 @@ impl Hw {
             }
             for &(inv, zw, mask) in &state.passes[..state.pass_count] {
                 let samples = if fbp == t.fbp { samples } else { 1 };
-                let key = Key { blend, shadow_count, ztst, zw, mask, date, samples };
+                let nd = early_z && zw && !shadow_count && !state.discards(inv);
+                let key = Key { blend, shadow_count, ztst, zw, mask, date, samples, nd, cls: 0 };
                 // A shadow volume replaces alpha with a value sampled from the
                 // current target. Overlapping triangles must see earlier writes.
                 let ordered_alpha = exact_shadow_feedback && mask == 8 && tex == -(1000 + fbp as i32);
                 if inv == 1 {
                     // the fail pass draws the same vertices as instance 1 (state entry 2 i + 1), once per run of the state
                     match pend.as_mut() {
-                        Some((_, d)) if !reads_blend_dst && d.key == key && d.tex == tex && d.first + d.n == first
+                        Some((_, d)) if !reads_blend_dst && d.key == key && d.tex == tex && d.first + d.n == first && d.tw == twc
                             && (!ordered_alpha || !boxes_overlap(&d.bb, &bb, 1.0)) => {
                             d.n += n;
+                            (d.st_lo, d.st_hi) = (d.st_lo.min(si as u32), d.st_hi.max(si as u32));
                             d.bb = [d.bb[0].min(bb[0]), d.bb[1].min(bb[1]), d.bb[2].max(bb[2]), d.bb[3].max(bb[3])];
                             d.under &= under;
                             d.reorder_under &= movable;
@@ -2837,23 +4424,30 @@ impl Hw {
                             if let Some((_, d)) = pend.take() {
                                 draws.push(d);
                             }
-                            pend = Some((si, Draw { key, tex, sc, fix, first, n, inst: 1, bb, fbp, under, reorder_under: movable, shadow_rov: false }));
+                            pend = Some((si, Draw { key, tex, sc, fix, first, n, inst: 1, bb, fbp, under, reorder_under: movable, shadow_rov: false, multi_tex: false, tie: 0, st_lo: si as u32, st_hi: si as u32, tw: twc }));
                         }
                     }
                     continue;
                 }
                 let draws_len_gt_bar = draws.len() > bar;
                 match draws.last_mut() {
-                    Some(d) if !reads_blend_dst && draws_len_gt_bar && d.inst == 0 && d.fbp == fbp && d.key == key && d.tex == tex && d.sc == sc && d.fix == fix && d.first + d.n == first
+                    Some(d) if !reads_blend_dst && draws_len_gt_bar && d.inst == 0 && d.tie == 0 && d.fbp == fbp && d.key == key && d.tex == tex && d.sc == sc && d.fix == fix && d.first + d.n == first && d.tw == twc
                         && (!ordered_alpha || !boxes_overlap(&d.bb, &bb, 1.0)) => {
                         d.n += n;
+                        (d.st_lo, d.st_hi) = (d.st_lo.min(si as u32), d.st_hi.max(si as u32));
                         d.bb = [d.bb[0].min(bb[0]), d.bb[1].min(bb[1]), d.bb[2].max(bb[2]), d.bb[3].max(bb[3])];
                         d.under &= under;
                         d.reorder_under &= movable;
                     }
-                    _ => draws.push(Draw { key, tex, sc, fix, first, n, inst: 0, bb, fbp, under, reorder_under: movable, shadow_rov: false }),
+                    _ => draws.push(Draw { key, tex, sc, fix, first, n, inst: 0, bb, fbp, under, reorder_under: movable, shadow_rov: false, multi_tex: false, tie: 0, st_lo: si as u32, st_hi: si as u32, tw: twc }),
                 }
             }
+        }
+        if cap.prims.len() < prim_limit {
+            tie_marks!(usize::MAX);
+        }
+        if tie_ns > 0 {
+            dlcore::gsfull::ties::PASS_NS.fetch_add(tie_ns, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some((_, d)) = pend.take() {
             draws.push(d);
@@ -2870,7 +4464,7 @@ impl Hw {
         PreparedFrame {
             target: t, scale, stats, states: sts, palettes: cluts, vertices: verts, rp_mask, draws,
             dimensions: tdim, depth_remaps: zfix, barriers, limit: lim, show,
-            share_snapshots: run_under, exact_snapshots: exact_under, reorder_feedback: reorder_under, native,
+            share_snapshots: run_under, exact_snapshots: exact_under, reorder_feedback: reorder_under, native, ties: tie_draws, tw_inv_z,
         }
     }
 
@@ -2883,12 +4477,43 @@ impl Hw {
         self.render_prepared(cap, frame, init, readback)
     }
 
-    pub fn render_prepared(&mut self, cap: &Capture, frame: PreparedFrame, init: Option<&[u32]>, readback: bool) -> Option<Vec<[u8; 4]>> {
-        let PreparedFrame {
-            target: t, scale, stats, states: mut sts, palettes: mut cluts, vertices: verts, rp_mask,
-            mut draws, dimensions: tdim, depth_remaps: zfix, barriers, limit: lim, show,
-            share_snapshots: run_under, exact_snapshots: exact_under, reorder_feedback: reorder_under, native,
-        } = frame;
+    pub fn render_prepared(&mut self, cap: &Capture, mut frame: PreparedFrame, init: Option<&[u32]>, readback: bool) -> Option<Vec<[u8; 4]>> {
+        self.render_frame(cap, &mut frame, init, readback, None)
+    }
+
+    /// DL_TWEEN: render_prepared keeping the frame for render_tween.
+    pub fn render_prepared_mut(&mut self, cap: &Capture, frame: &mut PreparedFrame, init: Option<&[u32]>, readback: bool) -> Option<Vec<[u8; 4]>> {
+        self.render_frame(cap, frame, init, readback, None)
+    }
+
+    /// DL_TWEEN=1 (TWEEN-1): `frame` (drawn already by render_prepared_mut) drawn again with the world moved by `f_px` (GS
+    /// window pixels x, y, raw Z, 1 -> the same seen from another camera), into a second set of targets: the next field
+    /// finds the GS buffers as the ordinary fields left them. HUD, full-screen effects and 2D stay (tween_class); the
+    /// hero and soft shadows of the last ordinary field are drawn again. `init`: the tween main target's starting picture.
+    pub fn render_tween(&mut self, cap: &Capture, frame: &mut PreparedFrame, f_px: &[[f64; 4]; 4], init: Option<&[u32]>, readback: bool) -> Option<Vec<[u8; 4]>> {
+        let (t, scale) = (frame.target, frame.scale);
+        let (gw, gh) = (t.fbw * 64 * scale, t.h * scale);
+        let main_ndc = tween_ndc(f_px, gw, gh, scale, frame.tw_inv_z);
+        let margin = tween_margin(f_px, t.w, t.h);
+        if let Some(rov) = &self.shadow_rov {
+            self.q.write_buffer(&rov.tw[1], 0, bytemuck::cast_slice(&tween_uniform(&main_ndc, [1.0, 0.0, gw as f32, gh as f32])));
+        }
+        let run = TweenRun { main_ndc, margin };
+        std::mem::swap(&mut self.targets, &mut self.tw_targets);
+        let stats = std::mem::take(&mut self.stats);
+        let (main_fbp, rp_mask) = (self.main_fbp, self.rp_mask);
+        let r = self.render_frame(cap, frame, init, readback, Some(&run));
+        self.tw_stats = std::mem::replace(&mut self.stats, stats);
+        std::mem::swap(&mut self.targets, &mut self.tw_targets);
+        (self.main_fbp, self.rp_mask) = (main_fbp, rp_mask);
+        r
+    }
+
+    fn render_frame(&mut self, cap: &Capture, frame: &mut PreparedFrame, init: Option<&[u32]>, readback: bool, tween: Option<&TweenRun>) -> Option<Vec<[u8; 4]>> {
+        let (t, scale, stats, rp_mask, lim) = (frame.target, frame.scale, std::mem::take(&mut frame.stats), frame.rp_mask, frame.limit);
+        let (run_under, exact_under, reorder_under) = (frame.share_snapshots, frame.exact_snapshots, frame.reorder_feedback);
+        let (sts, cluts, verts, draws, barriers) = (&mut frame.states, &mut frame.palettes, &frame.vertices, &mut frame.draws, &mut frame.barriers);
+        let (tdim, zfix, show, native, tie_draws) = (&frame.dimensions, &frame.depth_remaps, frame.show.as_deref(), &frame.native, &frame.ties);
         let ts = |f: u32| if native.contains(&f) { 1 } else { scale };
         let (w, h) = (t.w * scale, t.h * scale);
         self.stats = stats;
@@ -2900,11 +4525,14 @@ impl Hw {
         let t1 = std::time::Instant::now();
         self.frame += 1;
         if let Some(w) = &mut self.pipe_warm {
-            let pipes = &mut self.pipes;
-            w.poll(|k, p| { pipes.entry(k).or_insert(p); });
+            let mut got = Vec::new();
+            w.poll(|k, kind, p| got.push((k, kind, p)));
+            for (k, kind, p) in got {
+                self.take_pipe(k, kind, p);
+            }
         }
         if let Some(loader) = &mut self.hd_async { loader.begin_frame(self.frame); }
-        for d in &draws {
+        for d in draws.iter() {
             let index = d.tex as usize;
             if d.tex >= 0 && gtex[index].is_none() {
                 let t = &cap.textures[index];
@@ -2981,6 +4609,9 @@ impl Hw {
                     }
                     let view = tx.create_view(&Default::default());
                     let bg = Arc::new(self.dev.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.bgl1, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }] }));
+                    if let Some(m) = &mut self.merge {
+                        m.add(&bg, view.clone());
+                    }
                     if let Some((key, _, _)) = matched.filter(|_| replacement.is_some()) {
                         self.hd_texs.insert(key.to_owned(), Arc::downgrade(&bg));
                     }
@@ -3014,21 +4645,46 @@ impl Hw {
         let f = self.frame;
         self.texs.retain(|key, e| f - e.1 < keep && (!self.hd_pending.contains(key) || f - e.1 < 120));
         self.hd_pending.retain(|key| self.texs.contains_key(key));
+        // DL_DRAW_MERGE: the array slot of every texture of the field (u32::MAX: none, that texture's draws keep group 1)
+        // and the state -> slot table the array shader reads (slot 0: the dummy, as the old path binds without a texture)
+        let mut tex_slot = Vec::new();
+        if let Some(m) = &mut self.merge {
+            m.prune();
+            tex_slot = (0..cap.textures.len()).map(|i| {
+                gtex[i].as_ref().and_then(|_| self.texs.get(&cap.textures[i].key)).and_then(|e| m.slot(&e.0)).unwrap_or(u32::MAX)
+            }).collect();
+            let table: Vec<u32> = (0..sts.len()).map(|j| {
+                let si = j / 2;
+                let tme = cap.states.get(si).is_some_and(|st| st[0] & 0x10 != 0);
+                match cap.state_tex.get(si) {
+                    Some(&ti) if tme && ti >= 0 => tex_slot.get(ti as usize).copied().filter(|&s| s != u32::MAX).unwrap_or(0),
+                    _ => 0,
+                }
+            }).collect();
+            m.write_slots(&self.dev, &self.q, &table);
+            self.stats.slot_miss = m.misses;
+            self.stats.slot_evict = m.evictions;
+            self.stats.arr_bound = m.bound;
+        }
         if f % 120 == 0 {
             self.hd_texs.retain(|_, texture| texture.strong_count() > 0);
         }
         self.stats.ms_tex = t1.elapsed().as_secs_f32() * 1e3;
         let t2 = std::time::Instant::now();
         static TRACE_RENDER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let trace_render = !readback && *TRACE_RENDER.get_or_init(|| {
+        let trace_render = !readback && (draw_stats_on() || *TRACE_RENDER.get_or_init(|| {
             std::env::var_os("DL_TRACE_SLOW_PRESENT").is_some_and(|v| v != "0")
-        });
-        let mut ms_encoder_finish = 0.0;
-        let mut ms_submit = 0.0;
-        let mut submit = |queue: &wgpu::Queue, encoder: wgpu::CommandEncoder, pending: Option<EncoderResult>| {
+        }));
+        let ms_encoder_finish = std::cell::Cell::new(0.0f32);
+        let ms_submit = std::cell::Cell::new(0.0f32);
+        let prof_on = draw_stats_on() && !readback;
+        let split = prof_on && std::env::var_os("DL_DRAW_STATS").is_some_and(|v| v == "split");
+        let mut prof = SegProf::new(prof_on, split);
+        let fin_sub = || ms_encoder_finish.get() + ms_submit.get();
+        let submit = |queue: &wgpu::Queue, encoder: wgpu::CommandEncoder, pending: Vec<EncoderResult>| {
             let finish = || {
                 let commands = encoder.finish();
-                let first = pending.map(|done| done.recv().expect("GS command encoder worker stopped"));
+                let first: Vec<wgpu::CommandBuffer> = pending.into_iter().map(|done| done.recv().expect("GS command encoder worker stopped")).collect();
                 first.into_iter().chain(std::iter::once(commands))
             };
             if trace_render {
@@ -3036,15 +4692,15 @@ impl Hw {
                 let commands = finish();
                 let finished = std::time::Instant::now();
                 queue.submit(commands);
-                ms_encoder_finish += (finished - start).as_secs_f32() * 1e3;
-                ms_submit += finished.elapsed().as_secs_f32() * 1e3;
+                ms_encoder_finish.set(ms_encoder_finish.get() + (finished - start).as_secs_f32() * 1e3);
+                ms_submit.set(ms_submit.get() + finished.elapsed().as_secs_f32() * 1e3);
             } else {
                 queue.submit(finish());
             }
         };
         let direct_snapshots = std::env::var_os("DL_HW_RESOLVE_SNAPSHOT").is_some_and(|v| v != "0");
         // targets: created (zeroed) when new or resized; the main one initialised from VRAM when `init` is given
-        for (&fbp, &(fbw, rows)) in &tdim {
+        for (&fbp, &(fbw, rows)) in tdim {
             let (tw_, th_) = (fbw * 64 * ts(fbp), rows.max(1) * ts(fbp));
             let samples = if fbp == t.fbp { self.samples } else { 1 };
             if self.targets.get(&fbp).is_some_and(|g| g.w == tw_ && g.h == th_ && g.depth.sample_count() == samples) {
@@ -3065,7 +4721,9 @@ impl Hw {
             let color = mk("hw target", wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING, 1);
             let ms_color = (samples > 1).then(|| mk("hw MSAA color", wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, samples));
             let depth = mk("hw depth", wgpu::TextureFormat::Depth24PlusStencil8, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, samples);
-            let snap = mk("hw snapshot", wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, 1);
+            // DL_PASS_MERGE: also the target of the rectangle resolves (without DL_HW_RESOLVE_SNAPSHOT)
+            let snap_rt = if std::env::var_os("DL_PASS_MERGE").is_some_and(|v| v == "1") { wgpu::TextureUsages::RENDER_ATTACHMENT } else { wgpu::TextureUsages::empty() };
+            let snap = mk("hw snapshot", wgpu::TextureFormat::Rgba16Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | snap_rt, 1);
             let color_view = color.create_view(&Default::default());
             let ms_color_view = ms_color.map(|tx| tx.create_view(&Default::default()));
             let depth_view = depth.create_view(&Default::default());
@@ -3117,7 +4775,7 @@ impl Hw {
                 wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             );
         }
-        let sbuf = self.dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("hw states"), contents: bytemuck::cast_slice(&sts), usage: wgpu::BufferUsages::STORAGE });
+        let sbuf = self.dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("hw states"), contents: bytemuck::cast_slice(&sts[..]), usage: wgpu::BufferUsages::STORAGE });
         // view uniforms: one for the scaled targets, one (scale 1) for the native bloom buffers
         for sc in [scale, 1] {
             if !self.view_uniforms.contains_key(&sc) {
@@ -3135,36 +4793,160 @@ impl Hw {
         if cluts.is_empty() {
             cluts.resize(256, 0); // a storage binding cannot be empty
         }
-        let cbuf = self.dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("hw palettes"), contents: bytemuck::cast_slice(&cluts), usage: wgpu::BufferUsages::STORAGE });
-        let bg0 = self.dev.create_bind_group(&wgpu::BindGroupDescriptor {
+        let cbuf = self.dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("hw palettes"), contents: bytemuck::cast_slice(&cluts[..]), usage: wgpu::BufferUsages::STORAGE });
+        let mk_bg0 = |view: &wgpu::Buffer, tw: &wgpu::Buffer| self.dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.bgl0,
             entries: &[
                 wgpu::BindGroupEntry { binding: 0, resource: sbuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: view.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: cbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.aniso_samplers[0]) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.aniso_samplers[1]) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.aniso_samplers[2]) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.aniso_samplers[3]) },
+                wgpu::BindGroupEntry { binding: 7, resource: tw.as_entire_binding() },
             ],
         });
-        let bg0_native = self.dev.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.bgl0,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: sbuf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: ubuf_native.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: cbuf.as_entire_binding() },
-            ],
-        });
+        let bg0 = mk_bg0(ubuf, &self.tw_off);
+        let bg0_native = mk_bg0(ubuf_native, &self.tw_off);
+        // DL_TWEEN: the main target's group 0 with the moved uniform (hw.wgsl Tw): [moves, moves with its texture coordinates]
+        let tw_bgs: HashMap<u32, [wgpu::BindGroup; 2]> = tween.map(|run| {
+            let (gw, gh) = (t.fbw * 64 * scale, t.h * scale);
+            let mk = |under: f32| {
+                let u = self.dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("hw tween"), contents: bytemuck::cast_slice(&tween_uniform(&run.main_ndc, [1.0, under, gw as f32, gh as f32])), usage: wgpu::BufferUsages::UNIFORM });
+                mk_bg0(ubuf, &u)
+            };
+            (t.fbp, [mk(0.0), mk(1.0)])
+        }).into_iter().collect();
         let vbuf = self.dev.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("hw verts"),
-            contents: if verts.is_empty() { &[0u8; 64] } else { bytemuck::cast_slice(&verts) },
+            contents: if verts.is_empty() { &[0u8; 64] } else { bytemuck::cast_slice(&verts[..]) },
             usage: wgpu::BufferUsages::VERTEX,
         });
+        if let Some(sync) = fs_class_mode() {
+            let cls_t0 = std::time::Instant::now();
+            if self.class_warm.is_none() && !sync {
+                self.class_warm = ClassWarm::new();
+            }
+            // what the class thread compiled meanwhile
+            let done: Vec<_> = self.class_warm.as_ref().map(|cw| cw.rx.try_iter().collect()).unwrap_or_default();
+            for (k, kind, p) in done {
+                if let Some(w) = &mut self.pipe_warm { w.met(k, kind); }
+                self.take_pipe(k, kind, p);
+            }
+            if !tie_draws.is_empty() {
+                self.ensure_tie_gpu();
+            }
+            let b = pipe_cache::Builder { dev: self.dev.clone(), layout: self.layout.clone(), module: self.module.clone(), anisotropy: self.anisotropy, cache: self.pipe_warm.as_ref().and_then(|w| w.cache().cloned()) };
+            // the class of each draw from its states (final here: HD and target flags are set above)
+            let rank: Vec<u8> = sts.iter().map(fs_class).collect();
+            let mut last: Option<(Key, bool)> = None;
+            for d in draws.iter_mut().filter(|d| !d.key.shadow_count) {
+                let r = if d.tie != 0 {
+                    rank.get(tie_draws[d.tie as usize - 1].params[0] as usize).copied().unwrap_or(4)
+                } else {
+                    // every state index in the draw's range (a superset of its states: never too small a class)
+                    rank.get(d.st_lo as usize * 2..=d.st_hi as usize * 2).map_or(4, |r| r.iter().step_by(2).copied().max().unwrap_or(4))
+                };
+                if r >= 4 {
+                    continue;
+                }
+                let k = Key { cls: r, ..d.key };
+                // without "sync" a class whose pipelines are not compiled yet keeps the full shader this field (no stall)
+                let ready = sync || match (&mut self.class_warm, d.tie) {
+                    (None, _) => false,
+                    (Some(_), 0) if last.is_some_and(|(lk, _)| lk == k) => last.unwrap().1,
+                    (Some(cw), 0) if cw.ready.contains_key(&k) => true,
+                    (Some(cw), 0) => {
+                        let main = self.pipes.contains_key(&k);
+                        if !main {
+                            cw.ask(k, pipe_cache::PK_MAIN, || b.clone());
+                        }
+                        let arr = self.merge.as_ref().is_none_or(|m| {
+                            let ok = m.pipes.contains_key(&k);
+                            if !ok {
+                                cw.ask(k, pipe_cache::PK_ARR, || m.builder(&b));
+                            }
+                            ok
+                        });
+                        last = Some((k, main && arr));
+                        if main && arr {
+                            cw.ready.insert(k, ());
+                        }
+                        main && arr
+                    }
+                    // ties (DRAW-6): both their pipelines (own group 3, and through the texture array with DL_DRAW_MERGE)
+                    // compiled on the class thread like the others; the full shader until both are in
+                    (Some(cw), _) => {
+                        let tg = self.tie.as_ref().expect("made above for a field with ties");
+                        let with = |b: pipe_cache::Builder, layout: &wgpu::PipelineLayout| pipe_cache::Builder { layout: layout.clone(), ..b };
+                        let own = tg.pipes.contains_key(&k);
+                        if !own {
+                            cw.ask(k, pipe_cache::PK_TIE, || with(b.clone(), &tg.layout));
+                        }
+                        let arr = match (&self.merge, &tg.m) {
+                            (Some(m), Some(tm)) => {
+                                let ok = tm.pipes.contains_key(&k);
+                                if !ok {
+                                    cw.ask(k, pipe_cache::PK_TIE_M, || with(m.builder(&b), &tm.layout));
+                                }
+                                ok
+                            }
+                            _ => true,
+                        };
+                        own && arr
+                    }
+                };
+                if ready {
+                    d.key.cls = r;
+                }
+            }
+            if std::env::var_os("DL_DRAW5_CLS").is_some() {
+                let mut h = [0u32; 4];
+                for d in draws.iter() {
+                    h[d.key.cls as usize] += 1;
+                }
+                eprintln!("fs classes (draws): full {} notex {} tex {} hd {}, {:.3} ms", h[0], h[1], h[2], h[3], cls_t0.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
         let mut last_key = None;
-        for draw in &draws {
-            if last_key != Some(draw.key) {
+        for draw in draws.iter() {
+            if draw.tie == 0 && last_key != Some(draw.key) {
                 self.ensure_pipeline(draw.key);
                 last_key = Some(draw.key);
             }
+        }
+        let mut tie_first: Vec<u32> = Vec::new();
+        if !tie_draws.is_empty() {
+            let started = std::time::Instant::now();
+            self.ensure_tie_gpu();
+            let b = pipe_cache::Builder { dev: self.dev.clone(), layout: self.layout.clone(), module: self.module.clone(), anisotropy: self.anisotropy, cache: self.pipe_warm.as_ref().and_then(|w| w.cache().cloned()) };
+            let tg = self.tie.as_mut().unwrap();
+            for d in draws.iter().filter(|d| d.tie != 0) {
+                if !tg.pipes.contains_key(&d.key) {
+                    let t = std::time::Instant::now();
+                    tg.ensure_pipeline(&b, d.key);
+                    report_render_compile(pipe_cache::PK_TIE, d.key, t);
+                    if let Some(w) = &mut self.pipe_warm { w.met(d.key, pipe_cache::PK_TIE); }
+                }
+            }
+            let per_draw = self.merge.is_none() || draws.iter().any(|d| d.tie != 0 && !(d.tex >= -1 && (d.tex < 0 || tex_slot.get(d.tex as usize).is_some_and(|&s| s != u32::MAX))));
+            tg.upload(&self.dev, &self.q, &cap.ties, &tie_draws, per_draw);
+            if let Some(m) = &self.merge {
+                tg.enable_merge(&self.dev, &self.bgl0, &m.bgl, &self.bgl1);
+                let mb = m.builder(&b);
+                for d in draws.iter().filter(|d| d.tie != 0) {
+                    if !tg.m.as_ref().is_some_and(|tm| tm.pipes.contains_key(&d.key)) {
+                        let t = std::time::Instant::now();
+                        tg.ensure_pipeline_merged(&mb, d.key);
+                        report_render_compile(pipe_cache::PK_TIE_M, d.key, t);
+                        if let Some(w) = &mut self.pipe_warm { w.met(d.key, pipe_cache::PK_TIE_M); }
+                    }
+                }
+                tie_first = tg.upload_merged(&self.dev, &self.q, &tie_draws);
+            }
+            dlcore::gsfull::ties::PASS_NS.fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         for samples in [1, self.samples] {
             if self.date_pipes.contains_key(&samples) {
@@ -3192,7 +4974,9 @@ impl Hw {
                     cache: None,
                 })
             };
-            let entries = if samples == 1 { ["fs_date0", "fs_date1"] } else { ["fs_date_ms0", "fs_date_ms1"] };
+            // DL_DRAW_DATE_MASK=1 (DRAW-4, off by default): MSAA set-up once per pixel with a sample mask, not once per sample
+            let per_pixel = std::env::var_os("DL_DRAW_DATE_MASK").is_some_and(|v| v == "1");
+            let entries = if samples == 1 { ["fs_date0", "fs_date1"] } else if per_pixel { ["fs_date_mask0", "fs_date_mask1"] } else { ["fs_date_ms0", "fs_date_ms1"] };
             self.date_pipes.insert(samples, entries.map(mk));
         }
         if !zfix.is_empty() && self.zcopy.is_none() {
@@ -3225,7 +5009,7 @@ impl Hw {
             self.zcopy = Some((bgl, pipe));
         }
         let mut zbgs: HashMap<u32, (wgpu::BindGroup, wgpu::Buffer)> = HashMap::new();
-        for (&f, &dfbw) in &zfix {
+        for (&f, &dfbw) in zfix {
             if f == t.fbp || !self.targets.contains_key(&f) {
                 continue;
             }
@@ -3249,9 +5033,9 @@ impl Hw {
         let src_of = |d: &Draw| if d.tex <= -1000 { Some((-d.tex - 1000) as u32) } else { None };
         let needs_snapshot = |d: &Draw| src_of(d) == Some(d.fbp) || d.key.date != 0 || d.key.reads_blend_dst();
         let omit_fb_sampling = std::env::var_os("DL_HW_NOFB").is_some();
-        if self.shadow_rov.is_some() && !omit_fb_sampling && scale == 2 && lim.is_none() && show.is_none() {
+        if self.shadow_rov.is_some() && !omit_fb_sampling && shadow_rov_scale_ok(scale) && lim.is_none() && show.is_none() {
             let g = &self.targets[&t.fbp];
-            for d in &mut draws {
+            for d in draws.iter_mut() {
                 d.shadow_rov = is_shadow_volume(d, &verts, cap, t, [g.w, g.h], scale);
             }
         }
@@ -3260,7 +5044,7 @@ impl Hw {
         if let Some(v) = show {
             let k: usize = v.parse().unwrap_or(0);
             if let Some(d) = draws.get(k) {
-                let st = &cap.states[(verts[d.first as usize].st / 2) as usize];
+                let st = &cap.states[(draw_st(d, &verts, &tie_draws) / 2) as usize];
                 eprintln!("draw {k}: key {:?} tex {} n {} inst {} fbp {:#x} st {:x?}", d.key, d.tex, d.n, d.inst, d.fbp, &st[..]);
             }
         }
@@ -3270,17 +5054,53 @@ impl Hw {
         // shared snapshots for runs of `Draw::under` draws (DL_HW_SNAPEACH=1: one per draw, as before)
         let is_under = |d: &Draw| d.under && !d.shadow_rov && d.key.date == 0 && !d.key.reads_blend_dst() && src_of(d) == Some(d.fbp);
         if reorder_under {
-            order_feedback_draws(&mut draws, &barriers, |d| d.reorder_under && is_under(d));
+            order_feedback_draws(&mut draws[..], &barriers[..], |d| d.reorder_under && is_under(d));
+        }
+        if draw_stats_on() {
+            (self.stats.merge_same, self.stats.merge_any) = merge_potential(&draws[..], &barriers[..]);
+        }
+        // DL_DRAW_MERGE: a draw goes through the texture array when its texture has a slot (or it has none); target reads
+        // (snapshots, other buffers) keep their own group 1
+        let merge_on = self.merge.is_some();
+        let arr_ok = |d: &Draw| merge_on && d.tex >= -1 && (d.tex < 0 || tex_slot.get(d.tex as usize).is_some_and(|&s| s != u32::MAX));
+        if merge_on {
+            self.stats.slot_miss_draws = draws.iter().filter(|d| d.tex >= 0 && tex_slot.get(d.tex as usize).is_some_and(|&s| s == u32::MAX)).count() as u32;
+        }
+        // Off by default: with DXC a joined draw sampled a neighbour's texture (Shaar fields 3800, 3900; FXC was right), and
+        // joining removes under 100 draws a field. The array itself is safe: one texture per draw.
+        if self.merge.is_some() && lim.is_none() && std::env::var_os("DL_DRAW_JOIN").is_some_and(|v| v == "1") {
+            self.stats.merged = draw_merge::merge_draws(draws, &mut barriers[..], arr_ok);
+        }
+        if let Some(m) = &mut self.merge {
+            let b = pipe_cache::Builder { dev: self.dev.clone(), layout: self.layout.clone(), module: self.module.clone(), anisotropy: self.anisotropy, cache: self.pipe_warm.as_ref().and_then(|w| w.cache().cloned()) };
+            let mb = m.builder(&b);
+            for d in draws.iter().filter(|d| d.tie == 0) {
+                if !m.pipes.contains_key(&d.key) {
+                    let started = std::time::Instant::now();
+                    let p = build_pipeline_for(&mb, d.key, &m.layout, "vs", "fs", true);
+                    report_render_compile(pipe_cache::PK_ARR, d.key, started);
+                    if let Some(w) = &mut self.pipe_warm { w.met(d.key, pipe_cache::PK_ARR); }
+                    m.pipes.insert(d.key, p);
+                }
+            }
         }
         let mut feedback_bounds = Vec::new();
-        let mut worker = (draws.len() >= 2048).then(encoder_worker).flatten();
-        let mut pending = None;
+        let worker = (draws.len() >= 2048 && !split).then(encoder_worker).flatten();
+        // DL_DRAW_MERGE: the pass running across a part boundary is cut there, so the worker threads really encode their
+        // parts of the field (wgpu records a pass's commands at finish; the scene pass held nearly all of them in one half)
+        let parts = if worker.is_some() { encode_parts() } else { 1 };
+        let splits: Vec<usize> = (1..parts).map(|k| draws.len() * k / parts).collect();
+        let cut_passes = self.merge.is_some() && worker.is_some();
+        let mut next_split = 0;
+        let mut pending: Vec<EncoderResult> = Vec::new();
         let lim_t = { let g = &self.targets[&t.fbp]; (g.w / scale, g.h / scale) };
         // hero skin (hero_pass.rs): drawn right after the last depth-tested, depth-writing draw into the main target
         // (the end of the 3D scene), so later effects and the HUD land on top; a field without one (menus) has no hero
-        let mut hero = self.hero.take();
+        let mut hero = if tween.is_some() { self.tw_hero.take() } else { self.hero.take() };
+        let mut hero_used: Option<hero_pass::HeroFrame> = None;
         // RELIGHT-1 (relight.rs): the soft shadows' camera this field (None: off)
-        let relight = self.relight.take().filter(|_| relight::mode() != 0);
+        let relight_frame = if tween.is_some() { self.tw_relight } else { self.relight.take() };
+        let relight = relight_frame.filter(|_| relight::mode() != 0);
         // ...but a menu drawn over the world (shop, skins, pause with a 3D preview) ends the scene: the first large
         // untested overlay after the world cuts the search, so the hero stays under the menu like the game's own models
         // RA-LOAD-2: a menu preview (hero_pass HeroFrame::clip, hud_moby_draw's window) goes last, cut to its window, with
@@ -3305,7 +5125,7 @@ impl Hw {
         // the hero lands in the GS context of the scene it is drawn into: its XYOFFSET, as the game set it this field
         // (1824 at the station's arena, 1840 on planet 6; not a constant)
         if let (Some(h), Some(k), false) = (hero.as_mut(), hero_at, menu_hero) {
-            let st = &cap.states[(verts[draws[k - 1].first as usize].st / 2) as usize];
+            let st = &cap.states[(draw_st(&draws[k - 1], &verts, &tie_draws) / 2) as usize];
             let xyo = reg(st, 0x18 + ((st[0] >> 9) & 1) as usize);
             // 12.4 fixed point (station 0x7000 / 0x7200, planet 6 0x7000 / 0x7300)
             (h.ofx, h.ofy) = ((xyo & 0xffff) as f32 / 16.0, ((xyo >> 32) & 0xffff) as f32 / 16.0);
@@ -3334,32 +5154,72 @@ impl Hw {
             eprintln!("relight: capture seq {} camera {} scene end {relight_at:?} of {} draws, target {:#x}", cap.seq, relight.is_some(), draws.len(), t.fbp);
         }
         let mut relight = relight.zip(relight_at).map(|(rl, k)| {
-            let st = &cap.states[(verts[draws[k - 1].first as usize].st / 2) as usize];
+            let st = &cap.states[(draw_st(&draws[k - 1], &verts, &tie_draws) / 2) as usize];
             let xyo = reg(st, 0x18 + ((st[0] >> 9) & 1) as usize);
             (rl, ((xyo & 0xffff) as f32 / 16.0, ((xyo >> 32) & 0xffff) as f32 / 16.0))
         });
+        // DL_PASS_MERGE (DRAW-2, off by default): a pass followed by another pass on the same MSAA target does not resolve the
+        // whole target (8x MSAA at scale 3: ~0.11 ms a pass, most of the GPU time of fields with hundreds of "under" passes);
+        // the next frame read resolves only the rectangle it copies (`fs_ms_resolve`). The last pass of a run, and the ones
+        // before an upload, the hero, relight or the ROV shadows, resolve as before.
+        let pass_merge = lim.is_none() && self.samples > 1 && std::env::var_os("DL_PASS_MERGE").is_some_and(|v| v == "1");
+        // a frame read can resolve its rectangle: into resolve snapshot 0, or into the copy's snapshot when that can be drawn to
+        let rect_ok = |g: &Tg| g.ms_date_bg.is_some() && (g.resolve_snapshots.is_some() || g.snap.usage().contains(wgpu::TextureUsages::RENDER_ATTACHMENT));
+        let mut unresolved = false;
+        if pass_merge && self.ms_resolve.is_none() {
+            let layout = self.dev.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("hw MSAA rect resolve"), bind_group_layouts: &[Some(&self.ms_date_layout)], immediate_size: 0 });
+            self.ms_resolve = Some(self.dev.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("hw MSAA rect resolve"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs_blit"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.module, entry_point: Some("fs_ms_resolve"), compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba16Float, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            }));
+        }
+        // DL_DRAW_STATS: part boundaries (between passes); =split finishes and submits what the part recorded there
+        macro_rules! seg_to {
+            ($next:expr) => {
+                if prof.on && prof.cur != $next {
+                    if prof.split {
+                        let e = std::mem::replace(&mut enc, self.dev.create_command_encoder(&Default::default()));
+                        submit(&self.q, e, std::mem::take(&mut pending));
+                    }
+                    prof.switch($next, fin_sub());
+                }
+            };
+        }
         while i < draws.len() || bi < barriers.len() {
             // an upload into the main target (a barrier at this draw): what was recorded so far runs first
             while bi < barriers.len() && barriers[bi].0 <= i {
+                seg_to!(SEG_UPLOAD);
                 let e = std::mem::replace(&mut enc, self.dev.create_command_encoder(&Default::default()));
-                submit(&self.q, e, pending.take());
+                submit(&self.q, e, std::mem::take(&mut pending));
                 write_upload(&self.q, &color, t, scale, lim_t, &cap.uploads[barriers[bi].1]);
                 self.seed_ms_color(&mut enc, t.fbp);
+                if let Some(g) = &mut self.gts {
+                    g.between |= gpu_timing::UPLOAD;
+                }
                 bi += 1;
             }
             if i >= draws.len() {
                 break;
             }
-            if i >= draws.len() / 2 {
-                if let Some(worker) = worker.take() {
-                    // Split only between render passes. Submit both buffers in
-                    // order, including before any intervening texture upload.
-                    let first = std::mem::replace(&mut enc, self.dev.create_command_encoder(&Default::default()));
-                    let (done, result) = std::sync::mpsc::channel();
-                    match worker.send((first, done)) {
-                        Ok(()) => pending = Some(result),
-                        Err(std::sync::mpsc::SendError((first, _))) => enc = first,
-                    }
+            if let Some(worker) = worker.filter(|_| splits.get(next_split).is_some_and(|&s| i >= s)) {
+                next_split += 1;
+                // Split only between render passes. Submit the buffers in
+                // order, including before any intervening texture upload.
+                let first = std::mem::replace(&mut enc, self.dev.create_command_encoder(&Default::default()));
+                let (done, result) = std::sync::mpsc::channel();
+                match worker.send((first, done)) {
+                    Ok(()) => pending.push(result),
+                    Err(std::sync::mpsc::SendError((first, _))) => enc = first,
                 }
             }
             let fbp = draws[i].fbp;
@@ -3373,8 +5233,13 @@ impl Hw {
                 while end < limit && draws[end].shadow_rov && draws[end].fbp == fbp {
                     end += 1;
                 }
-                self.shadow_rov.as_mut().unwrap().render(&self.dev, &mut enc, g, &vbuf, &draws[i..end], scale);
+                seg_to!(SEG_ROV);
+                self.shadow_rov.as_mut().unwrap().render(&self.dev, &mut enc, g, &vbuf, &draws[i..end], scale, tween.map(|r| (r.margin * scale as f32).ceil() as u32));
+                unresolved = false;
                 self.stats.shadow_rov_runs += 1;
+                if let Some(g) = &mut self.gts {
+                    g.between |= gpu_timing::ROV;
+                }
                 self.stats.passes += 2;
                 self.stats.ms_passes += 1;
                 // The alpha writeback resolves current MSAA color into the normal target.
@@ -3382,6 +5247,7 @@ impl Hw {
                 i = end;
                 continue;
             }
+            seg_to!(SEG_PREP);
             let mut run_end = i + 1;
             if needs_snapshot(&draws[i]) {
                 // snapshot the part of the target the draw can read (its box, with a margin)
@@ -3408,19 +5274,42 @@ impl Hw {
                     run_end = j;
                     self.stats.under_runs += 1;
                 }
-                let m = 4.0;
+                let m = 4.0 + tween.map_or(0.0, |r| r.margin);
                 let gs = ts(fbp);
                 let cx0 = ((bb[0] - m).max(0.0) as u32 * gs).min(g.w);
                 let cy0 = ((bb[1] - m).max(0.0) as u32 * gs).min(g.h);
                 let cx1 = (((bb[2] + m).max(0.0) as u32 + 1) * gs).min(g.w);
                 let cy1 = (((bb[3] + m).max(0.0) as u32 + 1) * gs).min(g.h);
-                if resolved_snapshot.is_none() && cx1 > cx0 && cy1 > cy0 && (src_of(d) == Some(fbp) || d.key.reads_blend_dst()) {
+                let rect_resolve = unresolved && rect_ok(g);
+                if resolved_snapshot.is_none() && cx1 > cx0 && cy1 > cy0 && (src_of(d) == Some(fbp) || d.key.reads_blend_dst()) && rect_resolve {
+                    // DL_PASS_MERGE: the target's samples are newer than its resolved images; resolve the rectangle the
+                    // copy would take into resolve snapshot 0 (or the copy's snapshot), which this pass then reads
+                    let snap_view = g.resolve_snapshots.is_none().then(|| g.snap.create_view(&Default::default()));
+                    let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("hw MSAA rect resolve"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: snap_view.as_ref().unwrap_or_else(|| &g.resolve_snapshots.as_ref().unwrap()[0].0), resolve_target: None, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: self.gts.as_mut().and_then(|g| g.writes(gpu_timing::PART_RESOLVE, false)),
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    rp.set_scissor_rect(cx0, cy0, cx1 - cx0, cy1 - cy0);
+                    rp.set_pipeline(self.ms_resolve.as_ref().unwrap());
+                    rp.set_bind_group(0, g.ms_date_bg.as_ref().unwrap(), &[]);
+                    rp.draw(0..3, 0..1);
+                    drop(rp);
+                    resolved_snapshot = g.resolve_snapshots.is_some().then_some(0);
+                    self.stats.part_resolves += 1;
+                } else if resolved_snapshot.is_none() && cx1 > cx0 && cy1 > cy0 && (src_of(d) == Some(fbp) || d.key.reads_blend_dst()) {
                     enc.copy_texture_to_texture(
                         wgpu::TexelCopyTextureInfo { texture: &g.color, mip_level: 0, origin: wgpu::Origin3d { x: cx0, y: cy0, z: 0 }, aspect: wgpu::TextureAspect::All },
                         wgpu::TexelCopyTextureInfo { texture: &g.snap, mip_level: 0, origin: wgpu::Origin3d { x: cx0, y: cy0, z: 0 }, aspect: wgpu::TextureAspect::All },
                         wgpu::Extent3d { width: cx1 - cx0, height: cy1 - cy0, depth_or_array_layers: 1 },
                     );
                     self.stats.fb_copies += 1;
+                    if let Some(g) = &mut self.gts {
+                        g.between |= gpu_timing::COPY;
+                    }
                 }
                 if d.key.date != 0 && cx1 > cx0 && cy1 > cy0 {
                     let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3431,7 +5320,7 @@ impl Hw {
                             depth_ops: Some(wgpu::Operations { load: if zclear.remove(&fbp) { wgpu::LoadOp::Clear(0.0) } else { wgpu::LoadOp::Load }, store: wgpu::StoreOp::Store }),
                             stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Store }),
                         }),
-                        timestamp_writes: None,
+                        timestamp_writes: self.gts.as_mut().and_then(|g| g.writes(gpu_timing::DATE, false)),
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
@@ -3452,7 +5341,7 @@ impl Hw {
                         depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
                         stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
                     }),
-                    timestamp_writes: None,
+                    timestamp_writes: self.gts.as_mut().and_then(|g| g.writes(gpu_timing::ZCOPY, false)),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -3467,18 +5356,37 @@ impl Hw {
             }
             let cview = g.ms_color_view.as_ref().unwrap_or(&g.color_view);
             let mut end = run_end;
-            while end < limit && draws[end].fbp == fbp && !needs_snapshot(&draws[end]) && Some(end) != hero_at && Some(end) != relight_at {
+            while end < limit && draws[end].fbp == fbp && !needs_snapshot(&draws[end]) && Some(end) != hero_at && Some(end) != relight_at && !(cut_passes && splits.contains(&end) && end - i >= 256) {
                 end += 1;
+            }
+            if draw_stats_on() {
+                let r = match draws.get(end) {
+                    None => 0,
+                    Some(_) if end == limit => 1,
+                    Some(n) if n.fbp != fbp => 2,
+                    Some(_) if Some(end) == hero_at || Some(end) == relight_at => 3,
+                    Some(n) if !needs_snapshot(n) => 4,
+                    Some(n) if src_of(n) == Some(n.fbp) => if is_under(n) { 5 } else { 6 },
+                    Some(n) if n.key.date != 0 => 7,
+                    Some(_) => 8,
+                };
+                self.stats.cuts[r] += 1;
             }
             // Resolve to alternating snapshots within one target's sequence of passes.
             // Publish the final resolve to color before an upload, target change or presentation.
             let next_snapshot = (end < limit && draws[end].fbp == fbp && g.resolve_snapshots.is_some())
                 .then(|| resolved_snapshot.map_or(0, |slot| 1 - slot));
-            let resolve = g.ms_color_view.as_ref().map(|_| {
+            let lazy = pass_merge && end < limit && draws[end].fbp == fbp && rect_ok(g) && Some(end) != hero_at && Some(end) != relight_at
+                && !draws[end].shadow_rov;
+            let resolve = g.ms_color_view.as_ref().filter(|_| !lazy).map(|_| {
                 next_snapshot.map_or(&g.color_view, |slot| &g.resolve_snapshots.as_ref().unwrap()[slot].0)
             });
             let snapshot_bg = resolved_snapshot.map_or(&g.snap_bg, |slot| &g.resolve_snapshots.as_ref().unwrap()[slot].1);
-            resolved_snapshot = next_snapshot;
+            resolved_snapshot = if lazy { None } else { next_snapshot };
+            unresolved = lazy;
+            self.stats.lazy_passes += lazy as u32;
+            seg_to!(SEG_SCENE);
+            let calls0 = self.stats.calls;
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hw field"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: cview, resolve_target: resolve, depth_slice: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
@@ -3487,16 +5395,22 @@ impl Hw {
                     depth_ops: Some(wgpu::Operations { load: if zclear.remove(&fbp) { wgpu::LoadOp::Clear(0.0) } else { wgpu::LoadOp::Load }, store: wgpu::StoreOp::Store }),
                     stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
                 }),
-                timestamp_writes: None,
+                timestamp_writes: self.gts.as_mut().and_then(|g| g.writes(gpu_timing::FIELD, resolve.is_some())),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
             pass.set_stencil_reference(1);
-            pass.set_bind_group(0, if ts(fbp) == 1 && scale > 1 { &bg0_native } else { &bg0 }, &[]);
+            let base0 = if ts(fbp) == 1 && scale > 1 { &bg0_native } else { &bg0 };
+            pass.set_bind_group(0, base0, &[]);
+            let (tw_pass, mut bound_tw) = (tw_bgs.get(&fbp), 0u8);
             pass.set_bind_group(2, snapshot_bg, &[]);
             pass.set_vertex_buffer(0, vbuf.slice(..));
             let mut wrote_depth = false;
             let (mut bound_key, mut bound_tex, mut bound_rect, mut bound_fix) = (None, None, None, None);
+            let mut bound_tie_m = false;
+            // DL_DRAW_MERGE: binding the array walks all its views in wgpu, so a short pass (the per-draw feedback passes
+            // of field 3900: 275 passes) keeps the single-texture binds; ties and merged draws always take the array
+            let pass_arr = end - i >= 8;
             while i < end {
                 let d = &draws[i];
                 let src = src_of(d);
@@ -3505,6 +5419,17 @@ impl Hw {
                     continue;
                 }
                 if src.is_some() && omit_fb_sampling {
+                    continue;
+                }
+                if self.tw_world_only && tween.is_some() && d.tw == 0 {
+                    continue;
+                }
+                // DL_DRAW_MERGE: through the texture array (and, for a tie, the merged group 3)
+                let arr = arr_ok(d) && (pass_arr || d.tie != 0 || d.multi_tex) && (d.tie == 0 || self.tie.as_ref().and_then(|g| g.m.as_ref()).is_some_and(|m| m.bg.is_some() && m.pipes.contains_key(&d.key)));
+                if d.tie != 0 && !arr && !self.tie.as_ref().is_some_and(|g| g.bg.is_some() && g.pipes.contains_key(&d.key) && g.drawable(&tie_draws[d.tie as usize - 1].batch)) {
+                    continue;
+                }
+                if d.tie != 0 && arr && !self.tie.as_ref().is_some_and(|g| g.drawable(&tie_draws[d.tie as usize - 1].batch)) {
                     continue;
                 }
                 let gs = ts(fbp);
@@ -3519,12 +5444,30 @@ impl Hw {
                 if bound_rect != Some(rect) {
                     pass.set_scissor_rect(rect.0, rect.1, rect.2, rect.3);
                     bound_rect = Some(rect);
+                    self.stats.set_sc += 1;
                 }
-                if bound_key != Some(d.key) {
-                    pass.set_pipeline(&self.pipes[&d.key]);
-                    bound_key = Some(d.key);
+                if let Some(b) = tw_pass.filter(|_| d.tw != bound_tw) {
+                    pass.set_bind_group(0, if d.tw == 0 { base0 } else { &b[d.tw as usize - 1] }, &[]);
+                    bound_tw = d.tw;
                 }
-                if bound_tex != Some(d.tex) {
+                if bound_key != Some((d.key, d.tie != 0, arr)) {
+                    match (d.tie != 0, arr) {
+                        (true, false) => pass.set_pipeline(&self.tie.as_ref().unwrap().pipes[&d.key]),
+                        (false, false) => pass.set_pipeline(&self.pipes[&d.key]),
+                        (true, true) => pass.set_pipeline(&self.tie.as_ref().unwrap().m.as_ref().unwrap().pipes[&d.key]),
+                        (false, true) => pass.set_pipeline(&self.merge.as_ref().unwrap().pipes[&d.key]),
+                    }
+                    bound_key = Some((d.key, d.tie != 0, arr));
+                    self.stats.set_pipe += 1;
+                }
+                if arr {
+                    if bound_tex != Some(draw_merge::ARRAY_BOUND) {
+                        pass.set_bind_group(1, self.merge.as_ref().unwrap().bg.as_ref(), &[]);
+                        bound_tex = Some(draw_merge::ARRAY_BOUND);
+                        self.stats.set_tex += 1;
+                        self.stats.set_arr += 1;
+                    }
+                } else if bound_tex != Some(d.tex) {
                     let tb = match src {
                         Some(s) if s == fbp => snapshot_bg,
                         Some(s) => self.targets.get(&s).map_or(&self.dummy_bg, |t| &t.color_bg),
@@ -3533,15 +5476,40 @@ impl Hw {
                     };
                     pass.set_bind_group(1, tb, &[]);
                     bound_tex = Some(d.tex);
+                    self.stats.set_tex += 1;
                 }
                 if bound_fix != Some(d.fix) {
                     pass.set_blend_constant(wgpu::Color { r: d.fix, g: d.fix, b: d.fix, a: d.fix });
                     bound_fix = Some(d.fix);
+                    self.stats.set_fix += 1;
                 }
-                pass.draw(d.first..d.first + d.n, d.inst..d.inst + 1);
+                if d.tie != 0 && arr {
+                    let b = tie_draws[d.tie as usize - 1].batch;
+                    if !bound_tie_m {
+                        pass.set_bind_group(3, self.tie.as_ref().unwrap().m.as_ref().unwrap().bg.as_ref(), &[]);
+                        bound_tie_m = true;
+                        self.stats.set_g3 += 1;
+                    }
+                    let first = tie_first[d.tie as usize - 1];
+                    pass.draw(b.tri_first * 3..(b.tri_first + b.tri_n) * 3, first..first + b.inst_n);
+                    prof.s.tie_calls += 1;
+                } else if d.tie != 0 {
+                    let b = tie_draws[d.tie as usize - 1].batch;
+                    pass.set_bind_group(3, self.tie.as_ref().unwrap().bg.as_ref(), &[(d.tie - 1) * tie_pass::PARAM_STRIDE as u32]);
+                    bound_tie_m = false;
+                    self.stats.set_g3 += 1;
+                    pass.draw(b.tri_first * 3..(b.tri_first + b.tri_n) * 3, b.inst_first..b.inst_first + b.inst_n);
+                    prof.s.tie_calls += 1;
+                } else {
+                    pass.draw(d.first..d.first + d.n, d.inst..d.inst + 1);
+                }
                 wrote_depth |= d.key.zw;
+                self.stats.calls += 1;
             }
             drop(pass);
+            if let Some(g) = &mut self.gts {
+                g.set_draws(self.stats.calls - calls0);
+            }
             if wrote_depth {
                 if fbp == t.fbp {
                     depth_copies.clear();
@@ -3552,27 +5520,49 @@ impl Hw {
             if hero_at.is_some_and(|k| i >= k) {
                 if let Some(h) = hero.take() {
                     if let (Some(hp), Some(tg)) = (self.hero_pass.get(h.asset).and_then(Option::as_ref), self.targets.get(&t.fbp)) {
-                        hp.draw(&self.dev, &mut enc, tg, ts(t.fbp), &h);
+                        seg_to!(SEG_HERO);
+                        hp.draw(&self.dev, &mut enc, tg, ts(t.fbp), &h, tween.map(|r| &r.main_ndc));
+                        if let Some(g) = &mut self.gts {
+                            g.between |= gpu_timing::EXTRA;
+                        }
                         depth_copies.clear();
                         resolved_snapshot = None; // the hero pass resolved into color: later frame reads copy from there
                     }
+                    hero_used = Some(h);
                 }
             }
             // RELIGHT-1: soft shadows over the scene and the hero, under effects and the HUD
             if relight_at.is_some_and(|k| i >= k) {
                 if let Some((rl, ofs)) = relight.take() {
-                    let mut flush = |q: &wgpu::Queue, e: wgpu::CommandEncoder| submit(q, e, pending.take());
+                    seg_to!(SEG_RELIGHT);
+                    let mut flush = |q: &wgpu::Queue, e: wgpu::CommandEncoder| submit(q, e, std::mem::take(&mut pending));
                     if self.relight_draw(&mut enc, &mut flush, t.fbp, ts(t.fbp), &rl, ofs, resolved_snapshot) {
                         resolved_snapshot = None;
+                    }
+                    if let Some(g) = &mut self.gts {
+                        g.between |= gpu_timing::EXTRA;
                     }
                 }
             }
         }
+        seg_to!(SEG_END);
+        if let Some(g) = &self.gts {
+            g.resolve(&mut enc);
+        }
+        // DL_TWEEN: the hero and soft-shadow camera stay for the next tween draw of this field
+        if tween_on() {
+            self.tw_hero = hero_used.or(hero);
+            self.tw_relight = relight_frame;
+        }
         if !readback {
             submit(&self.q, enc, pending);
-            self.stats.ms_encoder_finish = ms_encoder_finish;
-            self.stats.ms_submit = ms_submit;
+            self.stats.seg = prof.done(fin_sub());
+            self.stats.ms_encoder_finish = ms_encoder_finish.get();
+            self.stats.ms_submit = ms_submit.get();
             self.stats.ms_gpu = t2.elapsed().as_secs_f32() * 1e3;
+            if let Some(g) = &mut self.gts {
+                g.collect(&self.dev);
+            }
             return None;
         }
         let bpr = (w * 8).div_ceil(256) * 256;
@@ -3586,6 +5576,9 @@ impl Hw {
         rb.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         self.dev.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         self.stats.ms_gpu = t2.elapsed().as_secs_f32() * 1e3;
+        if let Some(g) = &mut self.gts {
+            g.collect(&self.dev);
+        }
         let data = rb.slice(..).get_mapped_range().unwrap();
         let mut out = vec![[0u8; 4]; (w * h) as usize];
         for y in 0..h {

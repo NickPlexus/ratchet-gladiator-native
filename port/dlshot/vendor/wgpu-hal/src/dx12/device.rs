@@ -203,6 +203,7 @@ impl super::Device {
             )
         };
 
+        let disk_cache = super::disk_cache::DiskCache::open(compiler_container.cache_tag());
         Ok(super::Device {
             raw: raw.clone(),
             present_queue,
@@ -227,6 +228,7 @@ impl super::Device {
             mem_allocator,
             compiler_container,
             shader_cache: Default::default(),
+            disk_cache,
             counters: Default::default(),
             limits: limits.clone(),
         })
@@ -424,14 +426,40 @@ impl super::Device {
             key.shader_model.to_str()
         );
 
-        let compiled_shader = self.compiler_container.compile(
-            self,
-            &key.source,
-            source_name,
-            &key.entry_point,
-            stage_bit,
-            &full_stage,
-        )?;
+        // PORT CHANGE (dl-shot DRAW-6): DL_SHADER_CACHE=1 looks on disk before compiling and keeps what it compiles
+        let disk = self.disk_cache.as_ref().map(|c| {
+            let caps = &self.shared.private_caps;
+            let settings = alloc::format!(
+                "debug {} no-debug-info {} 16bit {}",
+                caps.instance_flags.contains(wgt::InstanceFlags::DEBUG) as u8,
+                caps.workarounds.avoid_shader_debug_info as u8,
+                self.features.intersects(wgt::Features::SHADER_F16 | wgt::Features::SHADER_I16) as u8,
+            );
+            let e = c.entry(&settings, &full_stage, &key.entry_point, &key.source);
+            (c, e)
+        });
+        let cached = disk.as_ref().and_then(|(c, e)| c.get(e)).map(super::CompiledShader::Precompiled);
+        let compiled_shader = match cached {
+            Some(s) => s,
+            None => {
+                let started = Instant::now();
+                let s = self.compiler_container.compile(
+                    self,
+                    &key.source,
+                    source_name,
+                    &key.entry_point,
+                    stage_bit,
+                    &full_stage,
+                )?;
+                if let Some((c, e)) = &disk {
+                    let bc = s.create_native_shader();
+                    // SAFETY: the bytecode of the blob `s` holds, alive until `s` drops
+                    let body = unsafe { core::slice::from_raw_parts(bc.pShaderBytecode.cast::<u8>(), bc.BytecodeLength) };
+                    c.put(e, body, started.elapsed().as_secs_f64() * 1000.0);
+                }
+                s
+            }
+        };
 
         {
             let mut shader_cache = self.shader_cache.lock();

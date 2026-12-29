@@ -46,6 +46,12 @@ pub struct Vu0Aot {
     low: Option<LowProgram>,
     /// Micro memory from `vu0_prog9hi::BASE` holds prog9hi (checked with `ok`, independently of the low program).
     pub hi9: bool,
+    /// Micro memory from `vu0_prog9sin::BASE` holds prog9sin, the PAL sine / cosine starts below prog9hi (LOGIC-4; in every
+    /// PAL image seen, whatever the low program). DL_VU0_SIN=0: they stay in the interpreter.
+    pub sin9: bool,
+    sin_on: bool,
+    /// The run `vu0_exec_native` is handed is a prog9sin one (set by the dispatcher for that run only).
+    run_sin: bool,
     /// `ok` / `ok_gen` hold a verdict (`vu0_aot_check` ran once).
     pub checked: bool,
     /// Runs by the native code / by the interpreter (prog0 loaded but start address unknown) / skipped as no-ops.
@@ -67,7 +73,19 @@ pub struct Vu0Aot {
     pub prof: bool,
     pub ticks: [u64; 4],
     pub calls: [u64; 4],
+    /// DL_VU0_HIST=1: every run left to the interpreter goes to `crate::VU0_HIST` (start pc, why, micro memory image).
+    pub hist: bool,
+    /// (vu0m_gen, FNV-1a of micro memory) of the last image hashed for `hist`.
+    img: Option<(u32, u64)>,
+    /// A start or resume after micro memory changed re-checks it here first (the code bytes decide, as at VCALLMS), so a
+    /// program resumed after an upload elsewhere in micro memory stays native. DL_VU0_RECHECK=0: interpreted, as before.
+    recheck: bool,
 }
+
+/// Why a VU0 run went to the interpreter (`crate::VU0_HIST`).
+pub const WHY_GEN: u8 = 2;
+pub const WHY_NO_PROGRAM: u8 = 3;
+pub const WHY_ENTRY: u8 = 4;
 
 impl Vu0Aot {
     pub fn from_env() -> Vu0Aot {
@@ -81,9 +99,12 @@ impl Vu0Aot {
         let prof = std::env::var("VU0AOT_PROF").is_ok();
         let mut a = Vu0Aot { mode, prof, ..Default::default() };
         a.cov = vec![0; crate::vu0_prog0::NODES.max(crate::vu0_prog1::NODES)
-            .max(crate::vu0_prog2::NODES).max(crate::vu0_prog9hi::NODES)];
+            .max(crate::vu0_prog2::NODES).max(crate::vu0_prog9hi::NODES).max(crate::vu0_prog9sin::NODES)];
+        a.sin_on = std::env::var_os("DL_VU0_SIN").is_none_or(|v| v != "0");
         a.cov_on = mode == MODE_DIFF || std::env::var("VU0AOT_COV").is_ok();
         a.noshort = std::env::var("VU0AOT_NOSHORT").is_ok();
+        a.hist = std::env::var_os("DL_VU0_HIST").is_some_and(|v| v == "1");
+        a.recheck = std::env::var_os("DL_VU0_RECHECK").is_none_or(|v| v != "0");
         a.standard_math = !crate::fpu::vu_noclamp() && !crate::fpu::vu_ps2add()
             && std::env::var_os("DL_VU0_STANDARD").is_none_or(|value| value != "0");
         a
@@ -356,11 +377,25 @@ impl Cpu {
     }
 
     fn vu0_exec_dispatch(&mut self, pc: usize) -> Result<u64, String> {
+        if self.vu0_aot.recheck && self.vu0_aot.mode != MODE_OFF && self.vu0_aot.checked && self.vu0_aot.ok_gen != self.mem.vu0m_gen {
+            self.vu0_aot_check();
+        }
         let a = &self.vu0_aot;
+        // The sine / cosine starts (prog9sin) come before the pieces they straddle (0xc60 / 0xc78 lie in the low program's
+        // range, 0xc88 in prog9hi's): they need only their own bytes.
+        if a.sin9 && a.mode != MODE_OFF && a.checked && a.ok_gen == self.mem.vu0m_gen {
+            if let Some(node) = crate::vu0_prog9sin::entry_node(pc) {
+                self.vu0_aot.run_sin = true;
+                let r = self.vu0_exec_aot_mode(pc, node);
+                self.vu0_aot.run_sin = false;
+                return r;
+            }
+        }
         // A start in the prog9hi piece (its flow stays above BASE, the low programs' below it) needs only that piece.
         let hi = pc >= crate::vu0_prog9hi::BASE;
         if a.mode == MODE_OFF || !a.checked || a.ok_gen != self.mem.vu0m_gen || !(if hi { a.hi9 } else { a.low.is_some() }) {
-            return self.vu0_exec_interp_prof(pc);
+            let why = if a.mode == MODE_OFF { 1 } else if !a.checked || a.ok_gen != self.mem.vu0m_gen { WHY_GEN } else { WHY_NO_PROGRAM };
+            return self.vu0_interp_why(pc, why);
         }
         let entry = if hi {
             crate::vu0_prog9hi::entry_node(pc)
@@ -376,10 +411,43 @@ impl Cpu {
             Some(n) => n,
             None => {
                 self.vu0_aot.n_fallback += 1;
-                return self.vu0_exec_interp_prof(pc);
+                return self.vu0_interp_why(pc, WHY_ENTRY);
             }
         };
         self.vu0_exec_aot_mode(pc, node)
+    }
+
+    /// The interpreter for a run the native code does not take; DL_VU0_HIST=1 counts it (runs, pairs, rdtsc ticks) by
+    /// (start pc, why, micro memory image). DL_VU0_HIST_DIR=dir also writes each image counted there (img_<hash>.bin).
+    fn vu0_interp_why(&mut self, pc: usize, why: u8) -> Result<u64, String> {
+        if !self.vu0_aot.hist {
+            return self.vu0_exec_interp_prof(pc);
+        }
+        let gen = self.mem.vu0m_gen;
+        let img = match self.vu0_aot.img {
+            Some((g, h)) if g == gen => h,
+            _ => {
+                let h = self.mem.vu0m.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+                if let Some(dir) = std::env::var_os("DL_VU0_HIST_DIR") {
+                    let f = std::path::Path::new(&dir).join(format!("img_{h:016x}.bin"));
+                    if !f.exists() {
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = std::fs::write(&f, &self.mem.vu0m);
+                    }
+                }
+                self.vu0_aot.img = Some((gen, h));
+                h
+            }
+        };
+        let (p0, t0) = (self.vu0_stats[3], rdtsc());
+        let r = self.vu0_exec_interp_prof(pc);
+        let (pairs, ticks) = (self.vu0_stats[3].wrapping_sub(p0), rdtsc().wrapping_sub(t0));
+        let mut h = crate::VU0_HIST.lock().unwrap();
+        let e = h.entry((pc as u32, why, img)).or_insert((0, 0, 0));
+        e.0 += 1;
+        e.1 += pairs;
+        e.2 += ticks;
+        r
     }
 
     fn vu0_exec_aot_mode(&mut self, pc: usize, node: u32) -> Result<u64, String> {
@@ -394,7 +462,10 @@ impl Cpu {
         // A start or resume at a wait loop head whose branch is not taken: the interpreter runs the loop head, its
         // delay slot and the back branch, and parks again at the same address. Nothing else changes.
         let hi = pc >= crate::vu0_prog9hi::BASE;
-        let park = if hi {
+        let sin = self.vu0_aot.run_sin;
+        let park = if sin {
+            crate::vu0_prog9sin::park_reg(pc)
+        } else if hi {
             crate::vu0_prog9hi::park_reg(pc)
         } else {
             match self.vu0_aot.low {
@@ -423,6 +494,8 @@ impl Cpu {
         let t0 = if prof { rdtsc() } else { 0 };
         let _chop = crate::fpu::ChopGuard::new();
         let r = match (hi, self.vu0_aot.low, self.vu0_aot.cov_on) {
+            _ if sin && self.vu0_aot.cov_on => self.vu0_prog9sin_run::<true, false>(node),
+            _ if sin => self.vu0_prog9sin_run::<false, false>(node),
             (true, _, true) => self.vu0_prog9hi_run::<true, false>(node),
             (true, _, false) => self.vu0_prog9hi_run::<false, false>(node),
             (false, Some(LowProgram::Prog0), true) if self.vu0_aot.standard_math => {
@@ -549,6 +622,9 @@ impl Cpu {
         let (b, p9) = (crate::vu0_prog9hi::BASE, &crate::vu0_prog9hi::PROG9HI);
         self.vu0_aot.hi9 = self.mem.vu0d.len() == 0x1000 && !p9.is_empty() && self.mem.vu0m.len() >= b + p9.len()
             && self.mem.vu0m[b..b + p9.len()] == p9[..];
+        let (b, ps) = (crate::vu0_prog9sin::BASE, &crate::vu0_prog9sin::PROG9SIN);
+        self.vu0_aot.sin9 = self.vu0_aot.sin_on && self.mem.vu0d.len() == 0x1000 && self.mem.vu0m.len() >= b + ps.len()
+            && self.mem.vu0m[b..b + ps.len()] == ps[..];
         self.vu0_aot.ok_gen = self.mem.vu0m_gen;
     }
 }

@@ -71,6 +71,38 @@ extern crate wgpu_types as wgt;
 
 mod as_hal;
 pub mod binding_model;
+
+/// PORT CHANGE (dl-shot DRAW-6): time wgpu-core spends encoding each render pass at command encoder finish, by pass label
+/// (DL_DRAW_STATS in dl-shot). Nothing is timed until `enable`; nothing else changes.
+#[cfg(feature = "std")]
+pub mod port_timing {
+    use alloc::{string::String, vec::Vec};
+    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static ON: AtomicBool = AtomicBool::new(false);
+    /// (label, ns, passes, commands)
+    static T: std::sync::Mutex<Vec<(String, u64, u32, u64)>> = std::sync::Mutex::new(Vec::new());
+    pub fn enable() {
+        ON.store(true, Relaxed);
+    }
+    pub(crate) fn on() -> bool {
+        ON.load(Relaxed)
+    }
+    pub(crate) fn add(label: &str, ns: u64, commands: u64) {
+        let Ok(mut t) = T.lock() else { return };
+        match t.iter_mut().find(|e| e.0 == label) {
+            Some(e) => {
+                e.1 += ns;
+                e.2 += 1;
+                e.3 += commands;
+            }
+            None => t.push((String::from(label), ns, 1, commands)),
+        }
+    }
+    /// What was timed since the last call: (label, ns, passes, commands).
+    pub fn take() -> Vec<(String, u64, u32, u64)> {
+        T.lock().map(|mut t| core::mem::take(&mut *t)).unwrap_or_default()
+    }
+}
 pub mod command;
 mod conv;
 pub mod device;

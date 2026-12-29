@@ -8010,6 +8010,7 @@ pub fn f_50c258(c: &mut Cpu) {
 
 pub fn f_50c260(c: &mut Cpu) {
     if c.hand(0x50c260) { return; }
+    let ra0 = c.g(31) as u32;
     'm_50c3bc: {
         'm_50c350: {
             'b: {
@@ -8211,7 +8212,7 @@ pub fn f_50c260(c: &mut Cpu) {
             
             c.icount = t + 6; c.pc = j; c.npc = j.wrapping_add(4);
         }
-        c.tail(); return;
+        if c.pc == ra0 { return; } c.tail(); return;
     }
 }
 

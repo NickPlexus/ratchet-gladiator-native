@@ -115,6 +115,9 @@ pub struct Capture {
     tex_index: HashMap<u64, i32>,
     // (destination block, width, height, primitive count) of the last indexed upload at the origin.
     indexed_upload: Option<(u32, u32, u32, usize)>,
+    /// Native ties (DL_NATIVE_TIES) of the fields in this capture, and their markers: (first prim after it, state, batch).
+    pub ties: super::ties::TieField,
+    pub tie_marks: Vec<(u32, u32, u32)>,
 }
 
 impl Capture {
@@ -135,6 +138,8 @@ impl Capture {
         self.state_tex.clear();
         self.tex_index.clear();
         self.indexed_upload = None;
+        self.ties.clear();
+        self.tie_marks.clear();
     }
 }
 
@@ -232,6 +237,8 @@ pub struct Gs {
     pub hud_squeeze: f32,
     /// Deadlocked GPU-GS work: when set, every primitive is also recorded with a snapshot of its GS state.
     pub capture: Option<Capture>,
+    /// Batch index base of the field being fed (native tie markers carry field-relative indices).
+    pub tie_base: u32,
     /// GPU renderer mode: prims are captured, not rasterized (uploads, copies and CLUT loads still update VRAM).
     pub hw_only: bool,
     /// GS -> memory downloads read so far (EE address, bytes), for the host to write into EE RAM at the vblank.
@@ -306,6 +313,7 @@ impl Gs {
             last_fb_info: None,
             hud_squeeze: 1.0,
             capture: None,
+            tie_base: 0,
             hw_only: false,
             downloads: Vec::new(),
             cap_dirty: true,
@@ -364,6 +372,9 @@ impl Gs {
             self.tag = Tag { nloop, flg, nreg: if nreg == 0 { 16 } else { nreg }, regs: (q >> 64) as u64, j: 0 };
             if pre && flg == 0 {
                 self.reg(0, prim);
+            }
+            if nloop == 0 && (q >> 96) as u64 == super::ties::MAGIC >> 32 {
+                self.tie_marker((q >> 64) as u32);
             }
             return;
         }
@@ -561,6 +572,72 @@ impl Gs {
                 }
             }
         }
+    }
+
+    /// The capture's state index for a prim (or a tie marker) drawn now: snapshots the registers and decodes the texture
+    /// when they changed.
+    fn cap_state(&mut self, at: u64) -> u32 {
+        let cap = self.capture.as_mut().unwrap();
+        if self.cap_dirty || cap.states.is_empty() {
+            self.cap_dirty = false;
+            let mut st = [0u64; 33];
+            st[0] = at;
+            for (k, &r) in CAP_REGS.iter().enumerate() {
+                st[k + 1] = self.r[r];
+            }
+            st[32] = self.r[0x4f];
+            if cap.states.last() != Some(&st) {
+                cap.states.push(st);
+                cap.state_tex.push(-1);
+            }
+        }
+        let mut si = cap.states.len() - 1;
+        let previous_tex = cap.state_tex[si];
+        let texture_version = (self.upload_epoch, self.clut_hash);
+        // -2 marks a direct GPU read. There is no CPU texture version to update.
+        if at & 0x10 != 0 && previous_tex != -2
+            && (previous_tex == -1 || self.cap_texture_version != texture_version)
+        {
+            let ctx = ((at >> 9) & 1) as usize;
+            let tx = self.r[0x06 + ctx];
+            if self.skip_target_snapshot && self.hw_only && (tx >> 20) & 63 <= 1
+                && cap.main_fbp.is_some_and(|fbp| tx & 0x3fff == u64::from(fbp * 32))
+            {
+                cap.state_tex[si] = -2;
+            } else {
+                let t = std::time::Instant::now();
+                let tex = self.texture(ctx);
+                TEX_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+                TEX_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let cap = self.capture.as_mut().unwrap();
+                let i = *cap.tex_index.entry(tex.key).or_insert_with(|| {
+                    cap.textures.push(tex);
+                    cap.textures.len() as i32 - 1
+                });
+                // Keep the previous state for primitives already captured with it.
+                if previous_tex >= 0 && previous_tex != i {
+                    cap.states.push(cap.states[si]);
+                    cap.state_tex.push(i);
+                    si += 1;
+                } else {
+                    cap.state_tex[si] = i;
+                }
+                self.cap_texture_version = texture_version;
+            }
+        }
+        si as u32
+    }
+
+    /// A native tie marker (ties.rs): the batch is drawn here with the GS state of this point.
+    fn tie_marker(&mut self, local: u32) {
+        if self.capture.is_none() {
+            return;
+        }
+        let at = self.attrs();
+        let si = self.cap_state(at);
+        let cap = self.capture.as_mut().unwrap();
+        let at_prim = cap.prims.len() as u32;
+        cap.tie_marks.push((at_prim, si, self.tie_base + local));
     }
 
     #[inline]
@@ -1413,55 +1490,9 @@ impl Gs {
             }
         }
         self.stats.prims[ty as usize] += 1;
-        if let Some(cap) = self.capture.as_mut() {
-            if self.cap_dirty || cap.states.is_empty() {
-                self.cap_dirty = false;
-                let mut st = [0u64; 33];
-                st[0] = at;
-                for (k, &r) in CAP_REGS.iter().enumerate() {
-                    st[k + 1] = self.r[r];
-                }
-                st[32] = self.r[0x4f];
-                if cap.states.last() != Some(&st) {
-                    cap.states.push(st);
-                    cap.state_tex.push(-1);
-                }
-            }
-            let mut si = cap.states.len() - 1;
-            let previous_tex = cap.state_tex[si];
-            let texture_version = (self.upload_epoch, self.clut_hash);
-            // -2 marks a direct GPU read. There is no CPU texture version to update.
-            if at & 0x10 != 0 && previous_tex != -2
-                && (previous_tex == -1 || self.cap_texture_version != texture_version)
-            {
-                let ctx = ((at >> 9) & 1) as usize;
-                let tx = self.r[0x06 + ctx];
-                if self.skip_target_snapshot && self.hw_only && (tx >> 20) & 63 <= 1
-                    && cap.main_fbp.is_some_and(|fbp| tx & 0x3fff == u64::from(fbp * 32))
-                {
-                    cap.state_tex[si] = -2;
-                } else {
-                    let t = std::time::Instant::now();
-                    let tex = self.texture(ctx);
-                    TEX_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-                    TEX_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let cap = self.capture.as_mut().unwrap();
-                    let i = *cap.tex_index.entry(tex.key).or_insert_with(|| {
-                        cap.textures.push(tex);
-                        cap.textures.len() as i32 - 1
-                    });
-                    // Keep the previous state for primitives already captured with it.
-                    if previous_tex >= 0 && previous_tex != i {
-                        cap.states.push(cap.states[si]);
-                        cap.state_tex.push(i);
-                        si += 1;
-                    } else {
-                        cap.state_tex[si] = i;
-                    }
-                    self.cap_texture_version = texture_version;
-                }
-            }
-            self.capture.as_mut().unwrap().prims.push((ty as u8, vs, si as u32));
+        if self.capture.is_some() {
+            let si = self.cap_state(at);
+            self.capture.as_mut().unwrap().prims.push((ty as u8, vs, si));
         }
         if self.hw_only {
             return;

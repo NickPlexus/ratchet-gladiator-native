@@ -61,6 +61,8 @@ pub struct Field {
     /// The EE field number (0 = the first field run in this session).
     pub field: u64,
     pub timing: Option<super::gs::FieldTiming>,
+    /// Native ties of this field (their markers are in `qs`).
+    pub ties: super::ties::TieField,
 }
 
 /// [PC] (speed) The qword buffers of fields already drawn: a field's GS stream is megabytes, and allocating it fresh every
@@ -325,9 +327,11 @@ impl Pipe {
                     // [PC] (speed) VIF1 appends to the field's qwords in place (segment starts are then absolute) instead of
                     // building them apart and copying them over.
                     std::mem::swap(&mut self.out.qs, &mut f.qs);
+                    std::mem::swap(&mut self.out.ties, &mut f.ties);
                     self.out.segs.clear();
                     self.vif.feed(&w, &marks, &mut self.vu, &mut self.out);
                     std::mem::swap(&mut self.out.qs, &mut f.qs);
+                    std::mem::swap(&mut self.out.ties, &mut f.ties);
                     ee_oracle::gs::recycle_words(w);
                     f.segs.extend_from_slice(&self.out.segs);
                 }
@@ -368,11 +372,16 @@ pub fn raster(g: &mut Gs, f: &Field) {
         capture.main_fbp = Some(f.main_fbp);
     }
     let last1 = f.segs.iter().rposition(|s| s.1 == 1).map(|x| x as i64).unwrap_or(-1);
+    let mut tie_base = 0;
     if let Some(capture) = g.capture.as_mut() {
         capture.hud_start = None;
         capture.field_start = capture.prims.len();
         capture.path1.clear();
+        if !f.ties.is_empty() {
+            tie_base = capture.ties.append(&f.ties);
+        }
     }
+    g.tie_base = tie_base;
     let mut dl = f.downloads.iter();
     for (i, seg) in f.segs.iter().enumerate() {
         if last1 >= 0 && i as i64 == last1 + 1 {
@@ -698,6 +707,10 @@ pub fn start(state: &str, early_jobs: Option<Receiver<Job>>, gpu: bool) -> Optio
     // An empty `state` (cold boot): blank local memory, as the console's GS after the BIOS.
     let vram = if state.is_empty() { Some(vec![0u8; super::gs_mem::VRAM_SIZE]) } else { Gs::load_vram(&format!("{state}/GS.bin")) }?;
     let mut pipe = Pipe::new(state)?;
+    // native ties draw on the GPU only
+    if !gpu {
+        pipe.vif.tie.on = 0;
+    }
     let wide = super::wide::enabled();
     let no_frame_drop = gpu && std::env::var_os("DL_GPU_NO_FRAME_DROP").is_some_and(|v| v == "1");
     let shared = Arc::new(GsFull { wide, gpu, no_frame_drop, ..Default::default() });

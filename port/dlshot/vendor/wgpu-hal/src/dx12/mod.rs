@@ -84,6 +84,43 @@ mod dcomp;
 mod descriptor;
 mod device;
 mod device_creation;
+mod disk_cache;
+
+/// PORT CHANGE (dl-shot DRAW-6): what the command encoding did, for DL_DRAW_STATS. Counted only once `enable` was called
+/// (nothing else changes): render passes, pipelines set, bind groups set, draws, ResourceBarrier calls, barriers in them,
+/// copies. Encoding happens when a command encoder is finished (wgpu-core replays the passes into the D3D12 list then).
+/// Also the shader disk cache's counts (disk_cache.rs).
+pub mod port_counters {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    static ON: AtomicBool = AtomicBool::new(false);
+    static C: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+    pub const N: usize = 7;
+    pub const NAMES: [&str; N] = ["passes", "pipelines", "bind groups", "draws", "barrier calls", "barriers", "copies"];
+    pub(super) const PASSES: usize = 0;
+    pub(super) const PIPELINES: usize = 1;
+    pub(super) const BIND_GROUPS: usize = 2;
+    pub(super) const DRAWS: usize = 3;
+    pub(super) const BARRIER_CALLS: usize = 4;
+    pub(super) const BARRIERS: usize = 5;
+    pub(super) const COPIES: usize = 6;
+    #[inline(always)]
+    pub(super) fn add(i: usize, n: u64) {
+        if ON.load(Relaxed) {
+            C[i].fetch_add(n, Relaxed);
+        }
+    }
+    pub fn enable() {
+        ON.store(true, Relaxed);
+    }
+    /// Running totals since `enable`.
+    pub fn read() -> [u64; N] {
+        core::array::from_fn(|i| C[i].load(Relaxed))
+    }
+    /// Shaders taken from the disk cache, shaders compiled (while the cache was on), ms spent compiling them.
+    pub fn shader_cache() -> (u32, u32, f64) {
+        (super::disk_cache::HITS.load(Relaxed), super::disk_cache::MISSES.load(Relaxed), super::disk_cache::COMPILE_US.load(Relaxed) as f64 / 1000.0)
+    }
+}
 mod instance;
 mod pipeline_desc;
 mod sampler;
@@ -782,6 +819,8 @@ pub struct Device {
     mem_allocator: Allocator,
     compiler_container: Arc<shader_compilation::CompilerContainer>,
     shader_cache: Mutex<ShaderCache>,
+    /// PORT CHANGE (dl-shot DRAW-6): DL_SHADER_CACHE=1, compiled shaders kept on disk (disk_cache.rs)
+    disk_cache: Option<disk_cache::DiskCache>,
     counters: Arc<wgt::HalCounters>,
     limits: wgt::Limits,
 }

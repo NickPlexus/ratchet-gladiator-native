@@ -53,6 +53,17 @@ pub struct HeroPass {
     has_mat: Vec<bool>,
     ubgl: wgpu::BindGroupLayout,
     samples: u32,
+    /// The asset's triangles (they never change): built on the first draw, rebuilt only if the submeshes change.
+    indices: std::sync::Mutex<Option<HeroIndices>>,
+}
+
+struct HeroIndices {
+    /// per submesh: its index list (Arc address) and vertex count
+    key: Vec<(usize, u32)>,
+    /// None: no triangle at all
+    buf: Option<wgpu::Buffer>,
+    /// per submesh: first and end index (indices are local to the submesh: drawn with its base vertex)
+    spans: Vec<(u32, u32)>,
 }
 
 const SLOT: u64 = 256;
@@ -475,11 +486,11 @@ impl HeroPass {
                 })
             })
             .collect();
-        HeroPass { pipe, groups, has_mat, ubgl, samples }
+        HeroPass { pipe, groups, has_mat, ubgl, samples, indices: std::sync::Mutex::new(None) }
     }
 
     /// Records the hero into target `tg` (scale `pscale`, `gw` x `gh` pixels).
-    pub(crate) fn draw(&self, dev: &wgpu::Device, enc: &mut wgpu::CommandEncoder, tg: &Tg, pscale: u32, frame: &HeroFrame) {
+    pub(crate) fn draw(&self, dev: &wgpu::Device, enc: &mut wgpu::CommandEncoder, tg: &Tg, pscale: u32, frame: &HeroFrame, tween: Option<&[[f64; 4]; 4]>) {
         // DL_HERO_ZBIAS: GS Z units added to the hero's depth (bigger = nearer), a diagnostic for depth fights
         static ZBIAS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
         let zbias = *ZBIAS.get_or_init(|| std::env::var("DL_HERO_ZBIAS").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0));
@@ -489,27 +500,64 @@ impl HeroPass {
         // RA-EYES: the eye with depth (light_eye2); DL_RA_EYES=0 the old flat one
         static EYES: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
         let eyes = *EYES.get_or_init(|| std::env::var("DL_RA_EYES").map_or(1.0, |v| (v.trim() != "0") as u32 as f32));
-        let mut verts: Vec<f32> = Vec::new();
-        let mut idx: Vec<u32> = Vec::new();
-        // (texture, first index, end, kind, eye, fur sub)
-        let mut ranges = Vec::new();
-        for sub in &frame.subs {
-            let base = (verts.len() / 13) as u32;
-            for v in &sub.verts {
-                verts.extend_from_slice(v);
-            }
-            let first = idx.len() as u32;
-            let n = sub.verts.len() as u32;
-            for tri in sub.idx.chunks_exact(3) {
-                if tri.iter().all(|&i| i < n) {
-                    idx.extend(tri.iter().map(|i| i + base));
+        use wgpu::util::DeviceExt;
+        let key: Vec<(usize, u32)> = frame.subs.iter().map(|s| (std::sync::Arc::as_ptr(&s.idx) as usize, s.verts.len() as u32)).collect();
+        let mut indices = self.indices.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(&*indices, Some(c) if c.key == key) {
+            // triangles with an index past the submesh's vertices are dropped once here
+            let mut idx: Vec<u32> = Vec::new();
+            let mut spans = Vec::with_capacity(key.len());
+            for (sub, &(_, n)) in frame.subs.iter().zip(&key) {
+                let first = idx.len() as u32;
+                for tri in sub.idx.chunks_exact(3) {
+                    if tri.iter().all(|&i| i < n) {
+                        idx.extend_from_slice(tri);
+                    }
                 }
+                spans.push((first, idx.len() as u32));
             }
-            ranges.push((sub.tex as usize, first, idx.len() as u32, sub.kind, sub.eye, sub.verts.iter().any(|v| v[11] > 0.0)));
+            let buf = (!idx.is_empty()).then(|| dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("hero skin indices"), contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX }));
+            *indices = Some(HeroIndices { key, buf, spans });
         }
-        if idx.is_empty() || verts.iter().any(|v| !v.is_finite()) {
+        let Some(HeroIndices { buf: Some(ib), spans, .. }) = &*indices else { return };
+        if frame.subs.iter().any(|s| s.verts.as_flattened().iter().any(|v| !v.is_finite())) {
             return;
         }
+        // DL_TWEEN (hw.rs Tween): the hero moved like the scene. The shader maps clip c to the target's NDC (y down) by A
+        // below; the tween matrix f acts on that NDC, so the projection becomes VP (A^-1 f A)^T.
+        let tw_vp = tween.and_then(|f| {
+            let (s, w, h) = (pscale as f64, tg.w as f64, tg.h as f64);
+            let a = [
+                [2048.0 * s / w, 0.0, 0.0, ((2048.0 - frame.ofx as f64) * s + 0.5) * 2.0 / w - 1.0],
+                [0.0, 1664.0 * s / h, 0.0, ((2048.0 - frame.ofy as f64) * s + 0.5) * 2.0 / h - 1.0],
+                [0.0, 0.0, -8388079.5 / 16777216.0, (8388112.5 + zbias as f64) / 16777216.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            let g = super::mat_mul64(&super::mat_inv64(&a)?, &super::mat_mul64(f, &a));
+            Some(std::array::from_fn(|r| std::array::from_fn(|j| (0..4).map(|k| frame.vp[r][k] as f64 * g[j][k]).sum::<f64>() as f32)))
+        }).unwrap_or(frame.vp);
+        // (texture, first index, end, kind, eye, fur sub, base vertex)
+        let mut ranges = Vec::with_capacity(frame.subs.len());
+        let mut base = 0i32;
+        for (sub, &(first, end)) in frame.subs.iter().zip(spans) {
+            ranges.push((sub.tex as usize, first, end, sub.kind, sub.eye, sub.verts.iter().any(|v| v[11] > 0.0), base));
+            base += sub.verts.len() as i32;
+        }
+        let vbytes = base as u64 * 52;
+        if vbytes == 0 {
+            return;
+        }
+        let vb = dev.create_buffer(&wgpu::BufferDescriptor { label: Some("hero skin vertices"), size: vbytes, usage: wgpu::BufferUsages::VERTEX, mapped_at_creation: true });
+        {
+            let Ok(mut map) = vb.slice(..).get_mapped_range_mut() else { return };
+            let mut at = 0usize;
+            for sub in &frame.subs {
+                let b: &[u8] = bytemuck::cast_slice(sub.verts.as_flattened());
+                map.slice(at..at + b.len()).copy_from_slice(b);
+                at += b.len();
+            }
+        }
+        vb.unmap();
         // one parameter slot per draw: every submesh, then the fur shells
         let layers = frame.fur_layers.min(32);
         let mut draws: Vec<(usize, u32, u32, f32)> = ranges.iter().enumerate().map(|(k, r)| (k, r.1, r.2, 0.0)).collect();
@@ -523,7 +571,7 @@ impl HeroPass {
             let r = &ranges[k];
             let e = r.4.unwrap_or([[0.0; 3]; 3]);
             let has_mat = self.has_mat.get(r.0).copied().unwrap_or(false);
-            let vp = &frame.vp;
+            let vp = &tw_vp;
             let p: [[f32; 4]; 12] = [
                 vp[0], vp[1], vp[2], vp[3],
                 [frame.eye[0], frame.eye[1], frame.eye[2], frame.glow[0]],
@@ -538,9 +586,6 @@ impl HeroPass {
             let at = d * SLOT as usize;
             params[at..at + 192].copy_from_slice(bytemuck::cast_slice(&p));
         }
-        use wgpu::util::DeviceExt;
-        let vb = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("hero skin vertices"), contents: bytemuck::cast_slice(&verts), usage: wgpu::BufferUsages::VERTEX });
-        let ib = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("hero skin indices"), contents: bytemuck::cast_slice(&idx), usage: wgpu::BufferUsages::INDEX });
         let ub = dev.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("hero skin params"), contents: &params, usage: wgpu::BufferUsages::UNIFORM });
         let ug = dev.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("hero skin params"),
@@ -586,7 +631,7 @@ impl HeroPass {
                 if a < b {
                     pass.set_bind_group(0, &ug, &[(d as u64 * SLOT) as u32]);
                     pass.set_bind_group(1, g, &[]);
-                    pass.draw_indexed(a..b, 0, 0..1);
+                    pass.draw_indexed(a..b, ranges[k].6, 0..1);
                 }
             }
         }

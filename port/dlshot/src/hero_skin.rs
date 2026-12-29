@@ -453,6 +453,26 @@ pub fn snapshot_why(ram: &[u8], a: &Addrs) -> String {
         vp2.iter().flatten().all(|v| v.is_finite()), eye_of(&vp2).is_some(), a.view_proj(), vp[3])
 }
 
+/// TWEEN-1 (DL_GPU_CAPTURE_FIELD camera.txt): the world -> clip matrix this field is drawn with, as `snapshot` picks it
+/// (the game's shared camera, else the camera record with the stored projection); None in a menu.
+pub fn frame_camera(ram: &[u8], a: &Addrs) -> Option<[[f32; 4]; 4]> {
+    if rd_u32(ram, a.menu_flag()) != 0 {
+        return None;
+    }
+    let moby_word = rd_u32(ram, a.moby_ptr());
+    let stored: [[f32; 4]; 4] = std::array::from_fn(|r| std::array::from_fn(|c| rd_f32(ram, a.view_proj() + 16 * r + 4 * c)));
+    let rec = camera_record(ram, moby_word);
+    let frame = if std::env::var_os("DL_RA_FRAME_VIEW").is_some_and(|v| v == "0") { None } else { frame_view(ram, rec, stored) };
+    let mut vp = camera_vp(ram, rec, stored);
+    if frame.is_none() && eye_of(&vp).is_none() {
+        if let Some(m) = camera_snapshot(ram) {
+            vp = camera_vp(ram, rec, m);
+        }
+    }
+    let vp = frame.unwrap_or(vp);
+    vp.iter().flatten().all(|v| v.is_finite()).then_some(vp)
+}
+
 pub fn snapshot(ram: &[u8], a: &Addrs) -> Option<Pose> {
     // the game's menu flag (pause, skins, shop: 1; play, ledge hang, arena: 0); the menus draw their own previews and
     // the hero must not be drawn over them (hud_snapshot: the menus' own previews)
@@ -468,20 +488,25 @@ pub fn snapshot(ram: &[u8], a: &Addrs) -> Option<Pose> {
     }
     let rec = camera_record(ram, moby_word);
     let stored = vp;
+    // RA-VIEW: the game's shared camera first (DL_RA_FRAME_VIEW=0: the old path only)
+    let frame = if std::env::var_os("DL_RA_FRAME_VIEW").is_some_and(|v| v == "0") { None } else { frame_view(ram, rec, stored) };
     let mut vp = camera_vp(ram, rec, vp);
     // the stored matrix of this level's row can be another one (Kronos after a menu: not invertible): the world -> clip
     // matrix camera_snapshot finds near it
-    if eye_of(&vp).is_none() {
+    if frame.is_none() && eye_of(&vp).is_none() {
         if let Some(m) = camera_snapshot(ram) {
             vp = camera_vp(ram, rec, m);
         }
+    }
+    if let Some(m) = frame {
+        vp = m;
     }
     if std::env::var_os("DL_RA_CAM_LOG").is_some() {
         let moby = moby_word as usize & 0x01ff_ffff;
         if (0x100000..ram.len() - 0x20).contains(&moby) {
             let h = [rd_f32(ram, moby + 0x10), rd_f32(ram, moby + 0x14), rd_f32(ram, moby + 0x18), 1.0];
             let c: [f32; 4] = std::array::from_fn(|k| (0..4).map(|i| h[i] * vp[i][k]).sum());
-            eprintln!("ra cam: {} eye {:?} hero clip x/w {:.2} y/w {:.2} w {:.1}", if vp == stored { "stored" } else { "record+proj" }, eye_of(&vp), c[0] / c[3], c[1] / c[3], c[3]);
+            eprintln!("ra cam: {} eye {:?} hero clip x/w {:.2} y/w {:.2} w {:.1}", if frame.is_some() { "frame view" } else if vp == stored { "stored" } else { "record+proj" }, eye_of(&vp), c[0] / c[3], c[1] / c[3], c[3]);
         }
     }
     moby_pose(ram, moby_word, vp)
@@ -742,6 +767,69 @@ fn camera_vp(ram: &[u8], record: Option<usize>, stored: [[f32; 4]; 4]) -> [[f32;
         Some(p) => std::array::from_fn(|i| std::array::from_fn(|c| (0..4).map(|k| view[i][k] * p[k][c]).sum())),
         None => stored,
     }
+}
+
+/// Camera player count (u32); the frame view is single-player only.
+const PLAYERS: usize = 0x1721f4;
+
+/// RA-VIEW: the matrix the frame is really drawn with, rebuilt from the game's shared camera (OpenRAC
+/// camera_update_view_matrix): every camera (player, cutscene, arrival shot) publishes itself there before drawing, while
+/// the player record and the stored view_proj can both be stale. g = record - 0x2c0: eye at g, forward / left / up at
+/// g + 0x20 / 0x30 / 0x40, tan of the half angles X / Y at g + 0xfd30 / 0xfd34. None when it does not look valid.
+fn frame_view(ram: &[u8], rec: Option<usize>, stored: [[f32; 4]; 4]) -> Option<[[f32; 4]; 4]> {
+    // w scale and depth terms of the game's own projection (matches the live view_proj within 0.01)
+    const W: f32 = 32.0;
+    const DEPTH: f32 = 1.000061;
+    if PLAYERS + 4 > ram.len() || rd_u32(ram, PLAYERS) >= 2 {
+        return None;
+    }
+    let g = rec?.checked_sub(0x2c0)?;
+    if g + 0xfd38 > ram.len() {
+        return None;
+    }
+    let v3 = |at: usize| -> [f32; 3] { std::array::from_fn(|c| rd_f32(ram, at + 4 * c)) };
+    let (eye, fwd, left, up) = (v3(g), v3(g + 0x20), v3(g + 0x30), v3(g + 0x40));
+    let (tan_x, tan_y) = (rd_f32(ram, g + 0xfd30), rd_f32(ram, g + 0xfd34));
+    if !eye.iter().chain(&fwd).chain(&left).chain(&up).all(|v| v.is_finite()) || !(0.05..3.0).contains(&tan_y) {
+        return None;
+    }
+    let axes = [fwd, left, up];
+    if axes.iter().any(|&a| (dot3(a, a) - 1.0).abs() > 0.02)
+        || dot3(fwd, left).abs() > 0.02
+        || dot3(fwd, up).abs() > 0.02
+        || dot3(left, up).abs() > 0.02
+    {
+        return None;
+    }
+    let sy = W / (4.0 * tan_y);
+    // the screen mode's aspect (sy / sx) is right even in a stale view_proj: column lengths across its w column
+    let col = |c: usize| -> [f32; 3] { std::array::from_fn(|i| stored[i][c]) };
+    let wc = col(3);
+    let wl = len3(wc);
+    let across = |c: [f32; 3]| {
+        let k = dot3(c, wc) / (wl * wl);
+        len3([c[0] - k * wc[0], c[1] - k * wc[1], c[2] - k * wc[2]])
+    };
+    let (ssx, ssy) = if wl.is_finite() && wl > 1e-3 { (across(col(0)), across(col(1))) } else { (0.0, 0.0) };
+    let sx = if ssx.is_finite() && ssy.is_finite() && ssx > 1e-6 && (0.2..5.0).contains(&(ssy / ssx)) {
+        sy / (ssy / ssx)
+    } else if (0.05..3.0).contains(&tan_x) {
+        W / (4.0 * tan_x)
+    } else {
+        return None;
+    };
+    let mut m = [[0f32; 4]; 4];
+    for i in 0..3 {
+        m[i][0] = -sx * left[i];
+        m[i][1] = -sy * up[i];
+        m[i][3] = W * fwd[i];
+        m[i][2] = DEPTH * m[i][3];
+    }
+    for c in [0, 1, 3] {
+        m[3][c] = -(eye[0] * m[0][c] + eye[1] * m[1][c] + eye[2] * m[2][c]);
+    }
+    m[3][2] = DEPTH * m[3][3] - 2.0;
+    m.iter().flatten().all(|v| v.is_finite()).then_some(m)
 }
 
 fn mul3(d: &[[f32; 3]; 3], x: [f32; 3]) -> [f32; 3] {
@@ -1332,6 +1420,11 @@ fn menu_head(rig: &Rig, out: &mut [([f32; 3], [[f32; 3]; 3])]) {
 
 /// Skins every submesh into world space (the rig is posed once for all of them). Also gives the posed joints.
 pub fn skin_all(subs: &[Sub], pose: &Pose, look: &Look) -> (Vec<Vec<WVert>>, Vec<([f32; 3], [[f32; 3]; 3])>) {
+    skin_all_with(subs, pose, look, true)
+}
+
+/// `par`: submeshes and vertices on the rayon pool (every vertex is computed alone, so the result is the same bit for bit).
+fn skin_all_with(subs: &[Sub], pose: &Pose, look: &Look, par: bool) -> (Vec<Vec<WVert>>, Vec<([f32; 3], [[f32; 3]; 3])>) {
     let Some(first) = subs.first() else { return (Vec::new(), Vec::new()) };
     let mut scene_look;
     let look = if pose.scene {
@@ -1357,11 +1450,16 @@ pub fn skin_all(subs: &[Sub], pose: &Pose, look: &Look) -> (Vec<Vec<WVert>>, Vec
     if pose.clip.is_some() {
         menu_head(&first.rig, &mut rig);
     }
-    let out = subs.iter().map(|s| skin(s, &rig, pose, look)).collect();
+    let out = if par {
+        use rayon::prelude::*;
+        subs.par_iter().map(|s| skin(s, &rig, pose, look, true)).collect()
+    } else {
+        subs.iter().map(|s| skin(s, &rig, pose, look, false)).collect()
+    };
     (out, rig)
 }
 
-fn skin(sub: &Sub, rig: &[([f32; 3], [[f32; 3]; 3])], pose: &Pose, look: &Look) -> Vec<WVert> {
+fn skin(sub: &Sub, rig: &[([f32; 3], [[f32; 3]; 3])], pose: &Pose, look: &Look, par: bool) -> Vec<WVert> {
     let k = pose.scale / 1024.0;
     let binds = &sub.rig.joints;
     let r = &pose.rows;
@@ -1400,10 +1498,7 @@ fn skin(sub: &Sub, rig: &[([f32; 3], [[f32; 3]; 3])], pose: &Pose, look: &Look) 
         let ctr: [f32; 3] = std::array::from_fn(|c| sub.verts.iter().map(|v| v.p[c]).sum::<f32>() / n);
         (t[(ctr[1] >= 0.0) as usize], ctr)
     });
-    sub.verts
-        .iter()
-        .enumerate()
-        .map(|(vi, v)| {
+    let one = |(vi, v): (usize, &Vert)| -> WVert {
             let (vp_, vn_) = extra.get(vi).map_or((v.p, v.n), |e| (add3(v.p, e.0), add3(v.n, e.1)));
             let (vp_, vn_) = match eye_turn {
                 Some((t, c)) => (add3(c, mul3(&t, sub3(vp_, c))), mul3(&t, vn_)),
@@ -1450,8 +1545,13 @@ fn skin(sub: &Sub, rig: &[([f32; 3], [[f32; 3]; 3])], pose: &Pose, look: &Look) 
                 o[12] = sub.ao.get(vi).copied().unwrap_or(1.0);
             }
             o
-        })
-        .collect()
+    };
+    if par {
+        use rayon::prelude::*;
+        sub.verts.par_iter().enumerate().map(one).collect()
+    } else {
+        sub.verts.iter().enumerate().map(one).collect()
+    }
 }
 
 /// Clip coordinates of a world point (row vectors).
@@ -1539,7 +1639,7 @@ pub const GS_OFY: f32 = 1824.0;
 /// Skins and projects every vertex of `sub` (GS window coordinates, the moby VU1 program's mapping). Tests and debugging.
 pub fn project(sub: &Sub, pose: &Pose) -> Vec<GsVert> {
     let rig = rig_pose(&sub.rig, pose);
-    skin(sub, &rig, pose, &Look::default())
+    skin(sub, &rig, pose, &Look::default(), false)
         .iter()
         .zip(&sub.verts)
         .map(|(v, src)| {
@@ -1616,6 +1716,126 @@ mod tests {
             assert!(len3(sub3(mul3(&rotation, a), b)) < 1e-5);
             assert!((len3(mul3(&rotation, [0.0, 1.0, 0.0])) - 1.0).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn frame_view_centres_the_point_ahead() {
+        let mut ram = vec![0u8; 0x241000];
+        let put = |ram: &mut Vec<u8>, at: usize, v: &[f32]| {
+            for (k, x) in v.iter().enumerate() {
+                ram[at + 4 * k..at + 4 * k + 4].copy_from_slice(&x.to_le_bytes());
+            }
+        };
+        let rec = CAMERA;
+        let g = rec - 0x2c0;
+        let eye = [10.0, 20.0, 5.0];
+        put(&mut ram, g, &eye);
+        put(&mut ram, g + 0x20, &[0.0, 1.0, 0.0]); // forward
+        put(&mut ram, g + 0x30, &[-1.0, 0.0, 0.0]); // left
+        put(&mut ram, g + 0x40, &[0.0, 0.0, 1.0]); // up
+        put(&mut ram, g + 0xfd30, &[0.6, 0.45]);
+        let m = frame_view(&ram, Some(rec), [[0.0; 4]; 4]).expect("frame view");
+        let clip = |p: [f32; 3]| -> [f32; 3] {
+            let c: [f32; 4] = std::array::from_fn(|k| p[0] * m[0][k] + p[1] * m[1][k] + p[2] * m[2][k] + m[3][k]);
+            assert!(c[3] > 0.0);
+            [c[0] / c[3], c[1] / c[3], c[3]]
+        };
+        let ahead = clip([10.0, 120.0, 5.0]);
+        assert!(ahead[0].abs() < 1e-4 && ahead[1].abs() < 1e-4);
+        assert!(clip([0.0, 120.0, 5.0])[0] < ahead[0]); // to the left
+        assert!(clip([10.0, 120.0, 15.0])[1] < ahead[1]); // above
+        // a perspective view_proj gives the aspect: the rebuilt matrix keeps it
+        let again = frame_view(&ram, Some(rec), m).expect("frame view");
+        assert!(again.iter().flatten().zip(m.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-3));
+        // two players or a broken camera: the old path
+        put(&mut ram, g + 0x30, &[-1.0, 0.5, 0.0]);
+        assert!(frame_view(&ram, Some(rec), m).is_none());
+        put(&mut ram, g + 0x30, &[-1.0, 0.0, 0.0]);
+        ram[PLAYERS..PLAYERS + 4].copy_from_slice(&2u32.to_le_bytes());
+        assert!(frame_view(&ram, Some(rec), m).is_none());
+    }
+
+    #[test]
+    fn parallel_skinning_matches_sequential_bit_for_bit() {
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let identity4: [[f32; 4]; 4] = std::array::from_fn(|row| std::array::from_fn(|col| if row == col { 1.0 } else { 0.0 }));
+        let rig = std::sync::Arc::new(Rig {
+            joints: vec![(-1, 0, [0.0; 3]), (0, 1, [1.0, 2.0, 3.0]), (1, 2, [-4.0, 0.5, 7.0])],
+            grow: vec![1.0; 3],
+            blend: vec![(0, 0.0); 3],
+            dl_s: vec![identity; JOINTS],
+            dl_bind: vec![[0.0; 3]; JOINTS],
+            ik: Vec::new(),
+            names: Vec::new(),
+            anim: None,
+            sceneface: None,
+        });
+        // a cheap deterministic pseudo-random stream
+        let mut seed = 0x1234_5678u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed as f32 / u32::MAX as f32) * 2.0 - 1.0
+        };
+        let sub = |kind: u32, n: usize, rnd: &mut dyn FnMut() -> f32| {
+            let verts: Vec<Vert> = (0..n)
+                .map(|i| Vert {
+                    j: [(i % 3) as u32, ((i + 1) % 3) as u32, 0, 2],
+                    w: [0.5 + 0.25 * rnd(), 0.3, 0.0, 0.2 * rnd().abs()],
+                    p: [100.0 * rnd(), 100.0 * rnd(), 100.0 * rnd()],
+                    n: [rnd(), rnd(), rnd()],
+                    uv: [rnd(), rnd()],
+                })
+                .collect();
+            let fur = (kind != KIND_ARMOR).then(|| std::sync::Arc::new((0..n).map(|_| [rnd().abs(), rnd(), rnd(), rnd(), rnd().abs()]).collect::<Vec<_>>()));
+            Sub {
+                tex: 0,
+                kind,
+                idx: std::sync::Arc::new((0..n as u32).collect()),
+                rig: rig.clone(),
+                fur,
+                blink: (0..n as u32).step_by(7).map(|v| (v, [0.1, -0.2, 0.3], [0.01, 0.02, -0.03])).collect(),
+                face: (0..n as u32).step_by(5).map(|v| (v, [-0.3, 0.2, 0.1], [0.0, 0.01, 0.0])).collect(),
+                scene: Vec::new(),
+                iris: None,
+                ao: (0..n).map(|_| rnd().abs()).collect(),
+                verts,
+            }
+        };
+        let subs = vec![sub(KIND_ARMOR, 5000, &mut rnd), sub(KIND_EYE, 300, &mut rnd), sub(KIND_FUR, 7000, &mut rnd)];
+        let mut joints = vec![identity4; JOINTS];
+        joints[1][0] = [0.8, 0.6, 0.0, 0.0];
+        joints[1][1] = [-0.6, 0.8, 0.0, 0.0];
+        joints[2][3] = [3.0, -2.0, 9.0, 1.0];
+        let pose = Pose {
+            joints,
+            rows: [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            pos: [1000.0, -250.0, 37.5],
+            scale: 1300.0,
+            vp: identity4,
+            eye: [0.0; 3],
+            light: None,
+            field: 0,
+            clip: None,
+            glow: None,
+            xyoffset: None,
+            anim: 0,
+            phase: 0.0,
+            ra: None,
+            scene: false,
+            scene_head: 0,
+        };
+        let look = Look { blink: 0.4, smile: 0.7, ears: [0.0; 2], scene: [0.0; SCENE_SHAPES], eye_turn: Some([identity, identity]) };
+        let (a, ja) = skin_all_with(&subs, &pose, &look, false);
+        let (b, jb) = skin_all_with(&subs, &pose, &look, true);
+        assert_eq!(ja, jb);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.len(), y.len());
+            assert!(x.iter().flatten().zip(y.iter().flatten()).all(|(p, q)| p.to_bits() == q.to_bits()));
+        }
+        assert!(a.iter().flatten().flatten().any(|v| *v != 0.0));
     }
 
     /// DL_HERO_SKIN_TEST=<asset dir>,<ramdump of field N-1>: the projected hero lands where the offline prototype put it

@@ -113,6 +113,7 @@ use ee_core::fpu;
 
 pub fn f_580fb0(c: &mut Cpu) {
     if c.hand(0x580fb0) { return; }
+    let ra0 = c.g(31) as u32;
     'b: {
         if !c.poll(4) { if c.pc != 0x580fb0 || !c.slow(0x580fbc, 0x0) { return; } break 'b; }
         let t = c.icount;
@@ -121,7 +122,7 @@ pub fn f_580fb0(c: &mut Cpu) {
         
         c.icount = t + 4; c.pc = j; c.npc = j.wrapping_add(4);
     }
-    c.tail(); return;
+    if c.pc == ra0 { return; } c.tail(); return;
 }
 
 pub fn f_580fc0(c: &mut Cpu) {

@@ -495,6 +495,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
 
         if !self.temp.barriers.is_empty() {
+            super::port_counters::add(super::port_counters::BARRIER_CALLS, 1);
+            super::port_counters::add(super::port_counters::BARRIERS, self.temp.barriers.len() as u64);
             unsafe {
                 self.list
                     .as_ref()
@@ -594,6 +596,8 @@ impl crate::CommandEncoder for super::CommandEncoder {
         }
 
         if !self.temp.barriers.is_empty() {
+            super::port_counters::add(super::port_counters::BARRIER_CALLS, 1);
+            super::port_counters::add(super::port_counters::BARRIERS, self.temp.barriers.len() as u64);
             unsafe {
                 self.list
                     .as_ref()
@@ -646,6 +650,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) where
         T: Iterator<Item = crate::TextureCopy>,
     {
+        super::port_counters::add(super::port_counters::COPIES, 1);
         let list = self.list.as_ref().unwrap();
 
         for r in regions {
@@ -687,6 +692,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) where
         T: Iterator<Item = crate::BufferTextureCopy>,
     {
+        super::port_counters::add(super::port_counters::COPIES, 1);
         let offset_alignment = self.shared.private_caps.texture_data_placement_alignment();
 
         for naive_copy_region in regions {
@@ -892,6 +898,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         &mut self,
         desc: &crate::RenderPassDescriptor<super::QuerySet, super::TextureView>,
     ) -> Result<(), crate::DeviceError> {
+        super::port_counters::add(super::port_counters::PASSES, 1);
         unsafe { self.begin_pass(super::PassKind::Render, desc.label) };
 
         // Start timestamp if any (before all other commands but after debug marker)
@@ -1127,6 +1134,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         group: &super::BindGroup,
         dynamic_offsets: &[wgt::DynamicOffset],
     ) {
+        super::port_counters::add(super::port_counters::BIND_GROUPS, 1);
         let info = layout.bind_group_infos[index as usize].as_ref().unwrap();
         let mut root_index = info.base_root_index as usize;
 
@@ -1236,6 +1244,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     }
 
     unsafe fn set_render_pipeline(&mut self, pipeline: &super::RenderPipeline) {
+        super::port_counters::add(super::port_counters::PIPELINES, 1);
         let list = self.list.clone().unwrap();
 
         if self.pass.layout.signature != pipeline.layout.signature {
@@ -1331,6 +1340,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
         first_instance: u32,
         instance_count: u32,
     ) {
+        super::port_counters::add(super::port_counters::DRAWS, 1);
         unsafe { self.prepare_draw(first_vertex as i32, first_instance) };
         unsafe {
             self.list.as_ref().unwrap().DrawInstanced(

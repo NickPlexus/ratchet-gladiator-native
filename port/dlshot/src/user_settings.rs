@@ -21,7 +21,7 @@ pub struct Settings {
     pub scale: Option<u32>,
     /// DL_DISPLAY_GAIN in percent, 50..200 step 5.
     pub brightness: u32,
-    /// DL_OSD (false = "0").
+    /// DL_OSD (true = "1"; the counters start hidden otherwise).
     pub fps_counter: bool,
     /// DL_DBG_MENU.
     pub debug_menu: bool,
@@ -45,7 +45,7 @@ impl Default for Settings {
             aniso: None,
             scale: None,
             brightness: 120,
-            fps_counter: true,
+            fps_counter: false,
             debug_menu: true,
             mouse_sens: 100,
             mouse_invert_y: false,
@@ -232,7 +232,7 @@ impl Settings {
             ("DL_ANISO", self.aniso.map(|n| n.to_string())),
             ("DL_RENDER_SCALE", self.scale.map(|n| n.to_string())),
             ("DL_DISPLAY_GAIN", Some(pct(self.brightness))),
-            ("DL_OSD", (!self.fps_counter).then(|| "0".into())),
+            ("DL_OSD", self.fps_counter.then(|| "1".into())),
             ("DL_DBG_MENU", Some(if self.debug_menu { "1" } else { "0" }.into())),
             ("DL_MOUSE", Some(pct(self.mouse_sens))),
         ];
@@ -337,7 +337,7 @@ mod tests {
         s.aniso = Some(16);
         s.scale = Some(3);
         s.brightness = 155;
-        s.fps_counter = false;
+        s.fps_counter = true;
         s.debug_menu = false;
         s.mouse_sens = 250;
         s.mouse_invert_y = true;
@@ -368,11 +368,11 @@ mod tests {
         assert!(!v.iter().any(|(k, _)| *k == "DL_MSAA" || *k == "DL_ANISO" || *k == "DL_OSD"));
         let mut s = s;
         s.msaa = Some(4);
-        s.fps_counter = false;
+        s.fps_counter = true;
         let env = |k: &str| (k == "DL_MSAA" || k == "DL_DISPLAY_GAIN").then(|| "2".to_string());
         let v = s.env_vars(env);
         assert!(!v.iter().any(|(k, _)| *k == "DL_MSAA" || *k == "DL_DISPLAY_GAIN"));
-        assert!(v.contains(&("DL_OSD", "0".into())));
+        assert!(v.contains(&("DL_OSD", "1".into())));
         assert!(enabled(|k| (k == "DL_USER_SETTINGS").then(|| "1".into())));
         assert!(!enabled(none));
     }

@@ -7606,6 +7606,7 @@ pub fn f_60bd90(c: &mut Cpu) {
 
 pub fn f_60d588(c: &mut Cpu) {
     if c.hand(0x60d588) { return; }
+    let ra0 = c.g(31) as u32;
     'b: {
         if !c.poll(5) { if c.pc != 0x60d588 || !c.slow(0x60d598, 0x0) { return; } break 'b; }
         let t = c.icount;
@@ -7630,7 +7631,7 @@ pub fn f_60d588(c: &mut Cpu) {
             
             c.icount = t + 6; c.pc = j; c.npc = j.wrapping_add(4);
         }
-        c.tail(); return;
+        if c.pc == ra0 { return; } c.tail(); return;
     }
 }
 
@@ -8407,6 +8408,43 @@ pub fn f_60dd70(c: &mut Cpu) {
     }
 }
 
+pub fn f_60d5c4_x(c: &mut Cpu) {
+    if c.hand(0x60d5c4) { return; }
+    loop {
+        match c.pc {
+            0x60d5c4 => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x60d5c4 || !c.slow(0x60d5c8, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let j = (c.g(31) as u32);
+                    c.s(2, sx32(0u32.wrapping_add(0x3)));
+                    c.icount = t + 2; c.pc = j; c.npc = j.wrapping_add(4);
+                }
+                return;
+            }
+            0x60d5cc => {
+                'b: {
+                    if !c.poll(2) { if c.pc != 0x60d5cc || !c.slow(0x60d5d0, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    let j = (c.g(31) as u32);
+                    c.s(2, 0u64.wrapping_add(0u64));
+                    c.icount = t + 2; c.pc = j; c.npc = j.wrapping_add(4);
+                }
+                return;
+            }
+            0x60d5d4 => {
+                'b: {
+                    if !c.poll(1) { if c.pc != 0x60d5d4 || !c.slow(0x60d5d4, 0x0) { return; } break 'b; }
+                    let t = c.icount;
+                    c.icount = t + 1; c.pc = 0x60d5d8; c.npc = 0x60d5dc;
+                }
+                continue;
+            }
+            _ => { c.tail(); return; }
+        }
+    }
+}
+
 pub static FNS: &[ee_core::rec::Fn] = &[
     ee_core::rec::Fn { entry: 0x609f40, end: 0x60a210, hash: 0x8165cd181015a3e2, labels: &[0x609f40], f: f_609f40 },
     ee_core::rec::Fn { entry: 0x60a210, end: 0x60a410, hash: 0xc691e793ba57cb9d, labels: &[0x60a210], f: f_60a210 },
@@ -8431,4 +8469,5 @@ pub static FNS: &[ee_core::rec::Fn] = &[
     ee_core::rec::Fn { entry: 0x60da30, end: 0x60dcc8, hash: 0x442a7dc15a783fdd, labels: &[0x60da30], f: f_60da30 },
     ee_core::rec::Fn { entry: 0x60dcc8, end: 0x60dd70, hash: 0xd5dc34698de5638c, labels: &[0x60dcc8], f: f_60dcc8 },
     ee_core::rec::Fn { entry: 0x60dd70, end: 0x60de00, hash: 0xf1860ab131d80bec, labels: &[0x60dd70], f: f_60dd70 },
+    ee_core::rec::Fn { entry: 0x60d5c4, end: 0x60d5d8, hash: 0xa0c5fbda501e7979, labels: &[0x60d5cc], f: f_60d5c4_x },
 ];

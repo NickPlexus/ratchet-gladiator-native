@@ -16,6 +16,15 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 
 const HEADER: &str = "dl-pipes 1";
+
+/// Kinds of pipeline the list holds (DRAW-6; older lists hold only the main kind): the main one, the main one through
+/// DL_DRAW_MERGE's texture array, a native tie's (tie_pass.rs), a native tie's through the array. A line of another kind
+/// ends with " k<kind>".
+pub(crate) const PK_MAIN: u8 = 0;
+pub(crate) const PK_ARR: u8 = 1;
+pub(crate) const PK_TIE: u8 = 2;
+pub(crate) const PK_TIE_M: u8 = 3;
+pub(crate) const KINDS: usize = 4;
 /// More lines than this = not our file.
 const MAX_KEYS: usize = 4096;
 
@@ -31,16 +40,32 @@ fn dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Gladiator").join("pipelines"))
 }
 
-fn key_line(k: &Key) -> String {
+fn key_line(&(ref k, kind): &(Key, u8)) -> String {
     let blend = match k.blend {
         Some((a, b, c, d)) => format!("{a}.{b}.{c}.{d}"),
         None => "-".into(),
     };
-    format!("{blend} {} {} {} {} {} {}", k.shadow_count as u8, k.ztst, k.zw as u8, k.mask, k.date, k.samples)
+    // DL_DRAW_EARLYZ variants end with " nd", DL_DRAW_FSCLASS ones with " c<class>" (older lists have neither: those lines
+    // still parse)
+    let cls = if k.cls != 0 { format!(" c{}", k.cls) } else { String::new() };
+    let kind = if kind != PK_MAIN { format!(" k{kind}") } else { String::new() };
+    format!("{blend} {} {} {} {} {} {}{}{cls}{kind}", k.shadow_count as u8, k.ztst, k.zw as u8, k.mask, k.date, k.samples, if k.nd { " nd" } else { "" })
 }
 
-fn parse_line(line: &str) -> Option<Key> {
+fn parse_line(line: &str) -> Option<(Key, u8)> {
     let f: Vec<&str> = line.split_whitespace().collect();
+    let (f, kind) = match f[..] {
+        [.., c] if c.starts_with('k') => (&f[..f.len() - 1], c[1..].parse::<u8>().ok().filter(|&c| (c as usize) < KINDS && c != PK_MAIN)?),
+        _ => (&f[..], PK_MAIN),
+    };
+    let (f, cls) = match f[..] {
+        [.., c] if c.starts_with('c') => (&f[..f.len() - 1], c[1..].parse::<u8>().ok().filter(|c| (1..=3).contains(c))?),
+        _ => (&f[..], 0),
+    };
+    let (f, nd) = match f[..] {
+        [.., "nd"] => (&f[..f.len() - 1], true),
+        _ => (&f[..], false),
+    };
     let [blend, sc, ztst, zw, mask, date, samples] = f[..] else { return None };
     let blend = if blend == "-" {
         None
@@ -56,20 +81,20 @@ fn parse_line(line: &str) -> Option<Key> {
     };
     let (ztst, mask, date, samples) = (ztst.parse::<u8>().ok()?, mask.parse::<u8>().ok()?, date.parse::<u8>().ok()?, samples.parse::<u32>().ok()?);
     (ztst <= 3 && mask <= 15 && date <= 2 && matches!(samples, 1 | 2 | 4 | 8 | 16))
-        .then_some(Key { blend, shadow_count: flag(sc)?, ztst, zw: flag(zw)?, mask, date, samples })
+        .then_some((Key { blend, shadow_count: flag(sc)?, ztst, zw: flag(zw)?, mask, date, samples, nd, cls }, kind))
 }
 
 /// The list in `text`; None when the header or any line is wrong.
-pub(crate) fn parse(text: &str) -> Option<Vec<Key>> {
+pub(crate) fn parse(text: &str) -> Option<Vec<(Key, u8)>> {
     let mut lines = text.lines();
     if lines.next()?.trim() != HEADER {
         return None;
     }
-    let keys: Vec<Key> = lines.filter(|l| !l.trim().is_empty()).map(parse_line).collect::<Option<_>>()?;
+    let keys: Vec<(Key, u8)> = lines.filter(|l| !l.trim().is_empty()).map(parse_line).collect::<Option<_>>()?;
     (keys.len() <= MAX_KEYS).then_some(keys)
 }
 
-pub(crate) fn format(keys: &[Key]) -> String {
+pub(crate) fn format(keys: &[(Key, u8)]) -> String {
     let mut lines: Vec<String> = keys.iter().map(key_line).collect();
     lines.sort();
     let mut s = String::from(HEADER);
@@ -107,14 +132,14 @@ pub(crate) struct Builder {
 }
 
 pub(crate) struct Warm {
-    /// Every state met or listed (written back with the new ones).
-    keys: HashSet<Key>,
+    /// Every state met or listed, with its kind (written back with the new ones).
+    keys: HashSet<(Key, u8)>,
     dirty: bool,
     last_save: Instant,
     path: Option<PathBuf>,
     /// Vulkan's driver cache and its file.
     driver: Option<(wgpu::PipelineCache, PathBuf)>,
-    rx: Option<Receiver<(Key, wgpu::RenderPipeline, f64)>>,
+    rx: Option<Receiver<(Key, u8, wgpu::RenderPipeline, f64)>>,
     started: Instant,
     warmed: u32,
     warm_ms: f64,
@@ -131,12 +156,12 @@ impl Warm {
     }
 
     /// Reads the list (and on Vulkan the driver cache) and starts compiling the listed states of this run's sample count on a
-    /// background thread. `build` compiles one state.
-    pub(crate) fn start(dev: &wgpu::Device, ad: &wgpu::Adapter, samples: u32, mut b: Builder, build: fn(&Builder, Key) -> wgpu::RenderPipeline) -> Warm {
+    /// background thread. `builders`: one per kind (`PK_*`; None: that kind is not warmed); `build` compiles one state.
+    pub(crate) fn start(dev: &wgpu::Device, ad: &wgpu::Adapter, samples: u32, mut builders: [Option<Builder>; KINDS], build: fn(&Builder, Key, u8) -> wgpu::RenderPipeline) -> Warm {
         let dir = dir();
         let path = dir.as_ref().map(|d| d.join("keys.txt"));
         let listed = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
-        let keys: Vec<Key> = match listed.as_deref().map(parse) {
+        let keys: Vec<(Key, u8)> = match listed.as_deref().map(parse) {
             Some(Some(k)) => k,
             Some(None) => {
                 eprintln!("hw pipelines: {} is not a pipeline list; ignored", path.as_ref().unwrap().display());
@@ -155,16 +180,25 @@ impl Warm {
             eprintln!("hw pipelines: driver cache {} ({} bytes)", file.display(), data.len());
             Some((cache, file))
         }).flatten();
-        b.cache = driver.as_ref().map(|d| d.0.clone());
+        for b in builders.iter_mut().flatten() {
+            b.cache = driver.as_ref().map(|d| d.0.clone());
+        }
         // the window's targets use the run's sample count, off-screen targets 1
-        let todo: Vec<Key> = keys.iter().copied().filter(|k| k.samples == samples || k.samples == 1).collect();
-        eprintln!("hw pipelines: {} listed, {} to warm ({}x MSAA) in the background", keys.len(), todo.len(), samples);
+        let mut todo: Vec<(Key, u8)> = keys.iter().copied().filter(|(k, kind)| (k.samples == samples || k.samples == 1) && builders[*kind as usize].is_some()).collect();
+        // one state of each shader variant first: those compile the shaders (FXC ~1 s each), the rest only make pipelines
+        // from shaders already compiled, so a state the field meets meanwhile more likely finds its shaders ready
+        let mut seen = HashSet::new();
+        let first: HashSet<(Key, u8)> = todo.iter().copied().filter(|(k, kind)| seen.insert((*kind, k.shadow_count, k.nd, k.cls, k.reads_blend_dst()))).collect();
+        todo.sort_by_key(|e| !first.contains(e));
+        let by_kind: [usize; KINDS] = core::array::from_fn(|i| todo.iter().filter(|e| e.1 as usize == i).count());
+        eprintln!("hw pipelines: {} listed, {} to warm ({}x MSAA; by kind {:?}, {} shader variants first) in the background", keys.len(), todo.len(), samples, by_kind, first.len());
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = !todo.is_empty() && std::thread::Builder::new().name("pipe-warm".into()).spawn(move || {
-            for k in todo {
+            for (k, kind) in todo {
+                let Some(b) = &builders[kind as usize] else { continue };
                 let t = Instant::now();
-                let p = build(&b, k);
-                if tx.send((k, p, t.elapsed().as_secs_f64() * 1000.0)).is_err() {
+                let p = build(b, k, kind);
+                if tx.send((k, kind, p, t.elapsed().as_secs_f64() * 1000.0)).is_err() {
                     return;
                 }
             }
@@ -174,7 +208,7 @@ impl Warm {
 
     /// Once per field on the render thread: takes the pipelines compiled meanwhile (`insert` keeps a state the field
     /// compiled itself), and every few seconds writes the list (and the driver cache) back when it grew.
-    pub(crate) fn poll(&mut self, mut insert: impl FnMut(Key, wgpu::RenderPipeline)) {
+    pub(crate) fn poll(&mut self, mut insert: impl FnMut(Key, u8, wgpu::RenderPipeline)) {
         if let Some(rx) = &self.rx {
             let now = Instant::now();
             if let Some(last) = self.last_poll.replace(now) {
@@ -183,8 +217,8 @@ impl Warm {
             self.polls += 1;
             loop {
                 match rx.try_recv() {
-                    Ok((k, p, ms)) => {
-                        insert(k, p);
+                    Ok((k, kind, p, ms)) => {
+                        insert(k, kind, p);
                         self.warmed += 1;
                         self.warm_ms += ms;
                         self.warm_max = self.warm_max.max(ms);
@@ -222,9 +256,9 @@ impl Warm {
         }
     }
 
-    /// A state compiled during play: listed for the next start.
-    pub(crate) fn met(&mut self, k: Key) {
-        self.dirty |= self.keys.insert(k);
+    /// A state compiled during play (of kind `PK_*`): listed for the next start.
+    pub(crate) fn met(&mut self, k: Key, kind: u8) {
+        self.dirty |= self.keys.insert((k, kind));
     }
 }
 
@@ -235,9 +269,16 @@ mod tests {
     #[test]
     fn list_round_trip_and_rejects() {
         let keys = vec![
-            Key { blend: None, shadow_count: false, ztst: 1, zw: true, mask: 15, date: 0, samples: 8 },
-            Key { blend: Some((0, 1, 0, 1)), shadow_count: true, ztst: 2, zw: false, mask: 7, date: 2, samples: 1 },
+            Key { blend: None, shadow_count: false, ztst: 1, zw: true, mask: 15, date: 0, samples: 8, nd: false, cls: 0 },
+            Key { blend: Some((0, 1, 0, 1)), shadow_count: true, ztst: 2, zw: false, mask: 7, date: 2, samples: 1, nd: false, cls: 0 },
+            Key { blend: None, shadow_count: false, ztst: 2, zw: true, mask: 15, date: 0, samples: 8, nd: true, cls: 0 },
+            Key { blend: None, shadow_count: false, ztst: 2, zw: true, mask: 15, date: 0, samples: 8, nd: true, cls: 2 },
+            Key { blend: Some((0, 1, 0, 1)), shadow_count: false, ztst: 2, zw: false, mask: 7, date: 0, samples: 8, nd: false, cls: 1 },
         ];
+        let mut keys: Vec<(Key, u8)> = keys.into_iter().map(|k| (k, PK_MAIN)).collect();
+        keys.push((Key { blend: None, shadow_count: false, ztst: 2, zw: true, mask: 15, date: 0, samples: 8, nd: true, cls: 2 }, PK_TIE));
+        keys.push((Key { blend: None, shadow_count: false, ztst: 2, zw: true, mask: 15, date: 0, samples: 8, nd: false, cls: 0 }, PK_TIE_M));
+        keys.push((Key { blend: Some((0, 1, 0, 1)), shadow_count: false, ztst: 2, zw: false, mask: 7, date: 0, samples: 8, nd: false, cls: 0 }, PK_ARR));
         let text = format(&keys);
         let mut back = parse(&text).unwrap();
         back.sort_by_key(key_line);
@@ -248,6 +289,10 @@ mod tests {
         assert!(parse(&(text.clone() + "- 0 1 1 15 0 3\n")).is_none());
         assert!(parse(&(text + "garbage\n")).is_none());
         assert_eq!(parse("dl-pipes 1\n").unwrap().len(), 0);
+        // a list written before kinds existed still reads (all main), an unknown kind does not
+        assert_eq!(parse("dl-pipes 1\n- 0 1 1 15 0 8 nd c2\n").unwrap()[0].1, PK_MAIN);
+        assert!(parse("dl-pipes 1\n- 0 1 1 15 0 8 k4\n").is_none());
+        assert!(parse("dl-pipes 1\n- 0 1 1 15 0 8 k0\n").is_none());
     }
 
     /// Whether compiling pipelines on the warm-up thread holds up the render thread's device work (a clear pass, submit and
@@ -262,7 +307,7 @@ mod tests {
             for ztst in 0..4 {
                 for zw in [false, true] {
                     for mask in [15, 7] {
-                        keys.push(Key { blend, shadow_count: false, ztst, zw, mask, date: 0, samples: hw.samples });
+                        keys.push(Key { blend, shadow_count: false, ztst, zw, mask, date: 0, samples: hw.samples, nd: false, cls: 0 });
                     }
                 }
             }
