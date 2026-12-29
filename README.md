@@ -26,6 +26,8 @@
 3. **Pick an empty folder** and press **Install**. Setup checks the image and copies it into the game folder.
 4. Press **Close and Play**, or start **Ratchet꞉ Gladiator** from the desktop shortcut later.
 
+**No setup program?** Take [GladiatorPC-2026.12.29.zip](../../releases/download/v2026.12.29/GladiatorPC-2026.12.29.zip), unpack it, run `Setup.bat`, choose your ISO and play with `Play.bat`. Same game, and every script opens in Notepad.
+
 **New in v2026.12.29:** a much faster renderer and game logic, shaders prepared in the background from the first launch, 25 character skins, and a fix for a graphics memory limit that could close the game.
 
 **Earlier, in v2026.12.23:**
